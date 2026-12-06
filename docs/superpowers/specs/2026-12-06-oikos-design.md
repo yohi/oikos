@@ -1,6 +1,6 @@
 # Oikos — initial design decision record
 
-Date: 2026-12-06 (JST) | R0.1.1 | Status: proposed specification for owner review
+Initial date: 2026-12-06 (JST) | Decision update: 2026-12-07 (JST) | R0.1.2
 
 This record consolidates the initial Japanese brainstorming draft and subsequent owner decisions into an English historical rationale. [SPEC.md](../../../SPEC.md) is the technical source of truth; this record does not duplicate its contracts. The original draft was a static OSS investigation, not an execution test. No upstream packages have been installed or audited end to end.
 
@@ -28,11 +28,11 @@ Domestic exchange assessment: bitbank has unauthenticated market endpoints and p
 
 ## Approaches considered
 
-### A. CLI-first — selected
+### A. CLI-first — original selection
 
 Use the existing bitbank CLI where its contracts match the evaluation modes. Add a small deterministic coordinator, strategy selector, guard, journal and comparative reporting. This reduces time to the first paper result. The key drawback is the simplified upstream fill model and potential inability to inject historical observations. Use conservative accounting and a reproducible simulator where the CLI cannot support it. Never label approximate fills as live execution.
 
-### B. Thin engine with CCXT or official SDK — conditional fallback
+### B. Thin engine with CCXT or official SDK — originally conditional fallback
 
 Control simulated clock, fills, independent portfolios and persistence directly. More engineering and verification burden, but useful for historical replay or when CLI paper semantics cannot meet the specification. Reuse only the minimum exchange adapter; do not implement two equivalent SDK layers.
 
@@ -40,7 +40,7 @@ Control simulated clock, fills, independent portfolios and persistence directly.
 
 Mature execution and backtest engine, but domestic exchange compatibility and license implications must first be established. A proof of compatibility would be needed before choosing this path. Current evidence does not justify that effort for the first simulation.
 
-The owner accepted A and the simulation-first direction on 2026-12-06. A does not mean blindly reusing CLI paper fills for every evaluation mode: the historical modes need an independent simulated clock and may require the B-style narrow simulator. This refinement is an engineering proposal for owner review.
+The owner accepted A and the simulation-first direction on 2026-12-06. A does not mean blindly reusing CLI paper fills for every evaluation mode: the historical modes need an independent simulated clock and may require the B-style narrow simulator. The subsequent feasibility disposition supersedes this provisional backend selection.
 
 ## Design decisions and unresolved items
 
@@ -79,6 +79,26 @@ The source references below are the prior brainstorming investigation's public r
 - S23 [GMO Coin API](https://api.coin.z.com/docs/)
 - S24 [SBI VC Trade FAQ](https://www.sbivc.co.jp/faqs/content/5c0nv5540jm3)
 
+## Feasibility disposition and accepted Hybrid decision
+
+PR #1 was merged at [8687683e54a1](https://github.com/yohi/oikos/commit/8687683e54a1b5d0af0689e66fa8bcc7545d021b). The review identified F-001 (paper backend and state ownership) as an implementation blocker, not a document defect. The owner authorized limited feasibility, then accepted Hybrid and authorized this documentation-only update and plan.
+
+The assessed release was [v0.7.0](https://github.com/bitbankinc/bitbank-lab-cli/releases/tag/v0.7.0), source [ea8eea5a0036d594b7b075486390327d92296641](https://github.com/bitbankinc/bitbank-lab-cli/commit/ea8eea5a0036d594b7b075486390327d92296641). The following is the preceding feasibility report, not a new execution by this documentation task.
+
+| ID | Evidence and limitation | Disposition |
+| --- | --- | --- |
+| FV-01 | Release tag and source match; package not retrieved | Source pinned; artifact/runtime identity open |
+| FV-02 | Public HTTP paths inspected; DNS blocked execution | Public adapter qualification outstanding |
+| FV-03 | State path override and file locks; runtime not run | Upstream portfolio state excluded |
+| FV-04 | Internal injection hooks, no equivalent CLI inputs; wall time and random IDs | Upstream paper unsuitable for deterministic replay |
+| FV-05 | Last-price full market fills, candle-cross full limit fills, Number and EPS; reported 2/2 helper blobs and 11/11 isolated assertions | Independent Decimal simulator; not a full CLI test |
+| FV-06 | Lock, temporary file, sync and rename inspected; crash/restart not run | One SQLite authority; test Oikos recovery |
+| FV-07 | Shared public/private API host; network namespace creation denied | Method/path enforcement proof gates public data |
+
+Fixed-source evidence: [paper handlers](https://github.com/bitbankinc/bitbank-lab-cli/blob/ea8eea5a0036d594b7b075486390327d92296641/cli/commands/paper-handlers.ts), [spot execution](https://github.com/bitbankinc/bitbank-lab-cli/blob/ea8eea5a0036d594b7b075486390327d92296641/cli/commands/paper/create-order.ts#L174-L253), [limit fills](https://github.com/bitbankinc/bitbank-lab-cli/blob/ea8eea5a0036d594b7b075486390327d92296641/cli/paper-fill.ts#L236-L294), [precision](https://github.com/bitbankinc/bitbank-lab-cli/blob/ea8eea5a0036d594b7b075486390327d92296641/cli/paper-precision.ts), [state](https://github.com/bitbankinc/bitbank-lab-cli/blob/ea8eea5a0036d594b7b075486390327d92296641/cli/paper-state.ts), [locking](https://github.com/bitbankinc/bitbank-lab-cli/blob/ea8eea5a0036d594b7b075486390327d92296641/cli/paper-state-mutate.ts), [HTTP](https://github.com/bitbankinc/bitbank-lab-cli/blob/ea8eea5a0036d594b7b075486390327d92296641/cli/http.ts).
+
+Hybrid retains CLI-first public data reuse conditionally; Oikos owns virtual execution and clock and SQLite owns virtual state. F-001's architecture decision is resolved by owner acceptance; runtime verification remains incomplete. No additional CLI paper qualification is necessary. Unexecuted checks are neither passed nor failed. The helper tests reported previously are not independently reproduced here.
+
 ## Checkpoint
 
-Approach and simulation-only initial scope accepted; detailed revised specification proposed. Owner authorized creating the documentation PR, not product implementation or actual trades. Independent review and runtime validation are not performed. Stop at owner review; no automatic follow-on implementation, repeated review, or merge.
+The [implementation plan](../plans/2026-12-07-oikos-implementation.md) separates historical MVP, gated public adapter, optional AI and evaluation. Public connectivity and isolation, actual exchange rules, product recovery and accounting remain unverified. No implementation, install, external experiment, account, inference, CI change, merge or automatic next task is authorized.
