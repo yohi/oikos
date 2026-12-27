@@ -1,0 +1,127 @@
+import json
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+
+from oikos.clock import SimulationClock
+from oikos.data import dataset_digest, load_config, load_frozen
+from oikos.domain import Mode
+
+
+ROOT = Path(__file__).parent
+MARKET = ROOT / "fixtures" / "market.json"
+POLICY = ROOT / "fixtures" / "policy.json"
+
+
+class FrozenDataTests(unittest.TestCase):
+    def test_exact_decimal_and_digest(self):
+        loaded = load_frozen(MARKET)
+        self.assertTrue(loaded.ok, loaded)
+        events = loaded.value
+        self.assertEqual(events[0].bid, Decimal("9999000"))
+        self.assertEqual(dataset_digest(events), dataset_digest(events))
+        self.assertEqual(len(dataset_digest(events)), 64)
+
+    def test_future_unclosed_and_stale_rejected_without_clock_advance(self):
+        events = load_frozen(MARKET).value
+        clock = SimulationClock(events[0].available_at, max_age_seconds=120)
+        self.assertTrue(clock.advance(events[0]).ok)
+        prior = clock.now
+        future = events[1].__class__(
+            **{**events[1].__dict__, "available_at": datetime(2030, 1, 1, tzinfo=timezone.utc)}
+        )
+        self.assertFalse(clock.advance(future).ok)
+        self.assertEqual(clock.now, prior)
+        unclosed = events[1].__class__(**{**events[1].__dict__, "closed": False})
+        closed_clock = SimulationClock(events[0].available_at)
+        self.assertTrue(closed_clock.advance(events[0]).ok)
+        closed_prior = closed_clock.now
+        self.assertFalse(closed_clock.advance(unclosed).ok)
+        self.assertEqual(closed_clock.now, closed_prior)
+        stale = events[1].__class__(
+            **{
+                **events[1].__dict__,
+                "ingested_at": events[1].available_at.replace(minute=events[1].available_at.minute + 10),
+            }
+        )
+        stale_clock = SimulationClock(events[0].available_at, max_age_seconds=120)
+        self.assertTrue(stale_clock.advance(events[0]).ok)
+        stale_prior = stale_clock.now
+        self.assertFalse(stale_clock.advance(stale).ok)
+        self.assertEqual(stale_clock.now, stale_prior)
+
+    def test_duplicate_same_payload_is_idempotent(self):
+        events = load_frozen(MARKET).value
+        clock = SimulationClock(events[0].available_at)
+        self.assertTrue(clock.advance(events[0]).ok)
+        repeated = clock.advance(events[0])
+        self.assertTrue(repeated.ok, repeated)
+        self.assertEqual(repeated.value, events[0].available_at)
+
+    def test_conflicting_duplicate_and_out_of_order_halt(self):
+        events = load_frozen(MARKET).value
+        clock = SimulationClock(events[0].available_at)
+        self.assertTrue(clock.advance(events[0]).ok)
+        conflict = events[0].__class__(**{**events[0].__dict__, "close": Decimal("1")})
+        self.assertFalse(clock.advance(conflict).ok)
+        self.assertFalse(clock.advance(events[1]).ok)
+        self.assertEqual(clock.now, events[0].available_at)
+
+        other = SimulationClock(events[1].available_at)
+        self.assertTrue(other.advance(events[1]).ok)
+        self.assertFalse(other.advance(events[0]).ok)
+
+    def test_gap_detection_halts_clock(self):
+        events = load_frozen(MARKET).value
+        clock = SimulationClock(events[0].available_at, expected_interval_seconds=60)
+        self.assertTrue(clock.advance(events[0]).ok)
+        before = clock.now
+        gap = events[2].__class__(**{**events[2].__dict__, "event_at": events[2].event_at.replace(minute=events[2].event_at.minute + 1)})
+        self.assertFalse(clock.advance(gap).ok)
+        self.assertEqual(clock.now, before)
+
+    def test_missing_or_disabled_rules_do_not_enable_trading(self):
+        result = load_config(POLICY, Mode.BACKTEST, "test-run", "fixture-v1")
+        self.assertTrue(result.ok, result)
+        self.assertTrue(result.value.rules.enabled)
+        self.assertEqual(result.value.rules.min_qty, Decimal("0.0001"))
+        disabled = json.loads(POLICY.read_text())
+        disabled["rules"]["enabled"] = False
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "policy.json"
+            path.write_text(json.dumps(disabled))
+            config = load_config(path, Mode.BACKTEST, "test-run", "fixture-v1")
+        self.assertTrue(config.ok, config)
+        self.assertFalse(config.value.rules.enabled)
+
+    def test_invalid_decimal_and_timestamp_rejected(self):
+        raw = json.loads(MARKET.read_text())
+        raw["observations"][0]["close"] = 1.25
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "market.json"
+            path.write_text(json.dumps(raw))
+            self.assertFalse(load_frozen(path).ok)
+        raw = json.loads(MARKET.read_text())
+        raw["observations"][0]["event_at"] = "2026-12-07T00:00:00"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "market.json"
+            path.write_text(json.dumps(raw))
+            self.assertFalse(load_frozen(path).ok)
+
+    def test_strict_schema_rejects_unknown_fields_and_missing_values(self):
+        for mutate in (
+            lambda raw: raw.update({"unexpected": True}),
+            lambda raw: raw["observations"][0].pop("close"),
+        ):
+            raw = json.loads(MARKET.read_text())
+            mutate(raw)
+            with tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "market.json"
+                path.write_text(json.dumps(raw))
+                self.assertFalse(load_frozen(path).ok)
+
+
+if __name__ == "__main__":
+    unittest.main()
