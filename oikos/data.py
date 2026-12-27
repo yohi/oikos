@@ -157,6 +157,16 @@ def load_frozen(path: Path) -> Result[tuple[Snapshot, ...]]:
         return Result(None, "INVALID_INPUT", str(exc))
 
 
+def frozen_dataset_id(path: Path) -> Result[str]:
+    try:
+        raw = _keys(_read(path), {"schema_version", "dataset_id", "pair", "rules", "observations"})
+        if raw["schema_version"] != 1 or not isinstance(raw["dataset_id"], str) or not raw["dataset_id"]:
+            raise InputError("unsupported schema or missing dataset identity")
+        return Result(raw["dataset_id"])
+    except (InputError, TypeError, KeyError) as exc:
+        return Result(None, "INVALID_INPUT", str(exc))
+
+
 def load_config(path: Path, mode: Mode, run_id: str, dataset_id: str) -> Result[RunConfig]:
     try:
         raw = _keys(_read(path), {"schema_version", "policy_id", "pair", "max_age_seconds",

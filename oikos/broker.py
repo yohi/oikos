@@ -68,8 +68,14 @@ class Broker:
         rules = self.config.rules
         if not rules.enabled or not rules.order_types:
             return Result(None, "NO_TRADE", "instrument rules are disabled or missing")
-        if intent.run_id != self.config.run_id or intent.snapshot_id != observed.id:
+        if intent.run_id != self.config.run_id or observed.pair != rules.pair:
+            return Result(None, "INVALID_INPUT", "intent run or observation pair differs from configuration")
+        if not isinstance(intent.qty, Decimal) or not intent.qty.is_finite() or intent.qty <= 0:
+            return Result(None, "INVALID_INPUT", "quantity must be a positive finite Decimal")
+        if intent.snapshot_id != observed.id:
             return Result(None, "INVALID_INPUT", "intent identity does not match observation")
+        if intent.status is not OrderStatus.INTENT_RECORDED or intent.created_at != observed.available_at:
+            return Result(None, "INVALID_INPUT", "intent must bind to its decision observation and initial state")
         if not self._fresh(observed) or not observed.closed:
             return Result(None, "DATA_STALE", "order observation is stale or unclosed")
         if intent.qty < rules.min_qty or intent.qty > rules.max_qty or intent.qty % rules.qty_step != 0:
@@ -78,7 +84,10 @@ class Broker:
         if order_type not in rules.order_types:
             return Result(None, "UNSUPPORTED_ORDER", f"{order_type} orders are disabled")
         if intent.limit_price is not None and (
-            intent.limit_price <= 0 or intent.limit_price % rules.price_step != 0
+            not isinstance(intent.limit_price, Decimal)
+            or not intent.limit_price.is_finite()
+            or intent.limit_price <= 0
+            or intent.limit_price % rules.price_step != 0
         ):
             return Result(None, "INVALID_INPUT", "limit price violates price step")
         quote = self._price(observed, intent.side, apply_slippage=intent.limit_price is None)
@@ -87,7 +96,8 @@ class Broker:
         reference = self._quote(observed, intent.side)
         if reference is None:
             return Result(None, "NO_TRADE", "reference price unavailable")
-        notional = intent.qty * quote
+        reservation_price = intent.limit_price if intent.limit_price is not None else quote
+        notional = intent.qty * reservation_price
         if _jpy(notional, ROUND_CEILING) < rules.min_notional:
             return Result(None, "NO_TRADE", "order is below minimum notional")
         if _jpy(notional, ROUND_CEILING) > self.config.policy.max_order_jpy:
@@ -96,7 +106,15 @@ class Broker:
             exposure = self.ledger.portfolio(intent.run_id, intent.group).inventory * reference + notional
             if exposure > self.config.policy.max_exposure_jpy:
                 return Result(None, "LIMIT_EXCEEDED", "order exceeds exposure cap")
-            reserve = _jpy(notional, ROUND_CEILING) + max(Decimal(0), self._fee(intent.qty, quote))
+            portfolio = self.ledger.portfolio(intent.run_id, intent.group)
+            if intent.limit_price is None:
+                # A later eligible quote may gap. Reserve all currently free cash so
+                # the order cannot consume funds assigned to another intent.
+                reserve = portfolio.cash - portfolio.reserved_cash
+            else:
+                reserve = _jpy(notional, ROUND_CEILING) + max(
+                    Decimal(0), self._fee(intent.qty, reservation_price)
+                )
             result = self.ledger.record_intent(intent, reserve, Decimal(0))
         else:
             if self.ledger.portfolio(intent.run_id, intent.group).inventory < intent.qty:
@@ -107,6 +125,8 @@ class Broker:
         return Result(OrderStatus.OPEN)
 
     def process(self, group: Group, observed: Snapshot) -> Result[tuple[Fill, ...]]:
+        if observed.pair != self.config.rules.pair:
+            return Result(None, "INVALID_INPUT", "execution observation pair differs from configured rules")
         if not self._fresh(observed) or not observed.closed:
             return Result(None, "DATA_STALE", "execution observation is stale or unclosed")
         fills: list[Fill] = []
@@ -151,7 +171,8 @@ class Broker:
             if intent.side is Side.BUY:
                 available = self.ledger.portfolio(intent.run_id, group).cash
                 cost = _jpy(notional, ROUND_CEILING) + max(Decimal(0), self._fee(qty, price))
-                if cost > available:
+                reserved_cash, _ = self.ledger.reservation(intent.id)
+                if cost > available or cost > reserved_cash:
                     # Never synthesize a fill outside reserved/current cash.
                     continue
             else:

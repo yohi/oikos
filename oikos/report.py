@@ -1,0 +1,242 @@
+from __future__ import annotations
+
+import json
+from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
+from typing import Any, Mapping
+
+from .domain import Group, Side
+from .ledger import Ledger
+
+
+def _ceil(value: Decimal) -> Decimal:
+    return value.quantize(Decimal("1"), rounding=ROUND_CEILING)
+
+
+def _floor(value: Decimal) -> Decimal:
+    return value.quantize(Decimal("1"), rounding=ROUND_FLOOR)
+
+
+def _exit_value(qty: Decimal, mark_price: Decimal, taker_rate: Decimal) -> Decimal:
+    gross = _floor(qty * mark_price)
+    fee = (qty * mark_price * taker_rate).quantize(
+        Decimal("1"), rounding=ROUND_FLOOR if taker_rate < 0 else ROUND_CEILING
+    )
+    return gross - fee
+
+
+def _decimal(value: str | None, default: Decimal = Decimal(0)) -> Decimal:
+    return default if value is None else Decimal(value)
+
+
+def _group_report(
+    ledger: Ledger,
+    run_id: str,
+    group: Group,
+    config: dict[str, Any],
+    costs: Mapping[str, Decimal | None],
+) -> dict[str, Any]:
+    portfolio = ledger.portfolio(run_id, group)
+    rules = config["rules"]
+    policy = config["policy"]
+    fills = ledger.fills(run_id, group)
+    decisions = ledger.decisions(run_id, group)
+    equity = ledger.equity_points(run_id, group)
+    status = ledger.state(run_id).value
+    reasons = tuple(sorted({item["reason"] for item in decisions if item["reason"]}))
+    ai_unrun = group is Group.AI_SELECT and not fills
+    if ai_unrun:
+        return {
+            "initial_virtual_cash_jpy": Decimal("10000"),
+            "cash_jpy": portfolio.cash,
+            "inventory_qty": Decimal("0"),
+            "nav_jpy": None,
+            "trading_pnl_jpy": None,
+            "realized_pnl_jpy": None,
+            "unrealized_pnl_jpy": None,
+            "economic_pnl_jpy": None,
+            "economic_pnl_unavailable": {"reason": "AI_SELECT has no recorded proposal; group was not run"},
+            "max_drawdown_pct": None,
+            "turnover_jpy": None,
+            "fill_count": 0,
+            "fees_jpy": None,
+            "reserved_cash_jpy": portfolio.reserved_cash,
+            "reserved_inventory_qty": portfolio.reserved_qty,
+            "execution_status": "NOT_RUN",
+            "feasibility": "NOT_EVALUATED",
+            "no_trade_reasons": ("NO_PROPOSAL",),
+            "decision_reasons": reasons,
+            "subscription_funding_jpy": Decimal("0"),
+            "cost_assumptions": {
+                "fee_rate": Decimal(rules["taker_rate"]),
+                "slippage_bps": Decimal(policy["max_slippage_bps"]),
+                "liquidity": "per-group synthetic quote/candle capacity",
+            },
+        }
+    snapshot = ledger.latest_snapshot(run_id, group)
+    mark = None
+    exit_value = None
+    if snapshot is not None:
+        if snapshot.bid is not None:
+            mark = snapshot.bid * (Decimal(1) - Decimal(policy["max_slippage_bps"]) / Decimal("10000"))
+        elif snapshot.close is not None:
+            discount = (Decimal(policy["candle_spread_bps"]) / Decimal("20000")
+                        + Decimal(policy["max_slippage_bps"]) / Decimal("10000"))
+            mark = snapshot.close * (Decimal(1) - discount)
+        if mark is not None:
+            step = Decimal(rules["price_step"])
+            mark = (mark / step).to_integral_value(rounding=ROUND_FLOOR) * step
+            exit_value = _exit_value(portfolio.inventory, mark, Decimal(rules["taker_rate"]))
+    nav = None if exit_value is None else portfolio.cash + exit_value
+    trading_pnl = None if nav is None else nav - Decimal("10000")
+    average_basis = Decimal(0)
+    basis_qty = Decimal(0)
+    realized = Decimal(0)
+    turnover = Decimal(0)
+    fees = Decimal(0)
+    for fill in fills:
+        fees += fill.fee_jpy
+        turnover += fill.qty * fill.price
+        notional = fill.qty * fill.price
+        if ledger.get_intent(fill.intent_id).side is Side.BUY:
+            cost = _ceil(notional) + fill.fee_jpy
+            total_basis = average_basis * basis_qty + cost
+            basis_qty += fill.qty
+            average_basis = total_basis / basis_qty if basis_qty else Decimal(0)
+        else:
+            proceeds = _floor(notional) - fill.fee_jpy
+            sold_basis = average_basis * fill.qty
+            realized += proceeds - sold_basis
+            basis_qty -= fill.qty
+            if basis_qty < 0:
+                basis_qty = Decimal(0)
+                average_basis = Decimal(0)
+    # Derive the residual from NAV so displayed realized + unrealized exactly reconciles.
+    # Weighted-average allocation can repeat in Decimal when fills have differing quantities.
+    unrealized = None if trading_pnl is None else trading_pnl - realized
+    incremental_cost = costs.get(f"{group.value}.incremental_cost_jpy", costs.get("incremental_cost_jpy"))
+    if incremental_cost is None:
+        economic = None
+        economic_unavailable = {"reason": "incremental operating cost was not supplied"}
+    elif trading_pnl is None:
+        economic = None
+        economic_unavailable = {"reason": "NAV cannot be computed without a conservative exit price"}
+    else:
+        economic = trading_pnl - incremental_cost
+        economic_unavailable = None
+    nav_points: list[Decimal] = []
+    for point in equity:
+        point_cash = Decimal(point["cash"])
+        point_qty = Decimal(point["inventory"])
+        point_mark = Decimal(point["mark_price"])
+        nav_points.append(point_cash + _exit_value(point_qty, point_mark, Decimal(rules["taker_rate"])))
+    if nav is not None and (not nav_points or nav_points[-1] != nav):
+        nav_points.append(nav)
+    peak = None
+    max_drawdown = Decimal(0)
+    for value in nav_points:
+        peak = value if peak is None else max(peak, value)
+        if peak and peak > 0:
+            max_drawdown = max(max_drawdown, (peak - value) / peak * Decimal("100"))
+    infeasible = any(reason.startswith("INFEASIBLE") for reason in reasons)
+    if ledger.state(run_id).value in {"HALTED_DATA", "HALTED_RECONCILIATION"}:
+        execution_status = "HALTED"
+    elif not fills:
+        execution_status = "NO_TRADE"
+    else:
+        execution_status = "EXECUTED"
+    return {
+        "initial_virtual_cash_jpy": Decimal("10000"),
+        "cash_jpy": portfolio.cash,
+        "inventory_qty": portfolio.inventory,
+        "nav_jpy": nav,
+        "trading_pnl_jpy": trading_pnl,
+        "realized_pnl_jpy": realized,
+        "unrealized_pnl_jpy": unrealized,
+        "economic_pnl_jpy": economic,
+        "economic_pnl_unavailable": economic_unavailable,
+        "max_drawdown_pct": max_drawdown,
+        "turnover_jpy": turnover,
+        "fill_count": len(fills),
+        "fees_jpy": fees,
+        "reserved_cash_jpy": portfolio.reserved_cash,
+        "reserved_inventory_qty": portfolio.reserved_qty,
+        "execution_status": execution_status,
+        "feasibility": "INFEASIBLE" if infeasible else "FEASIBLE",
+        "no_trade_reasons": reasons if not fills else (),
+        "decision_reasons": reasons,
+        "subscription_funding_jpy": Decimal("0"),
+        "cost_assumptions": {
+            "fee_rate": Decimal(rules["taker_rate"]),
+            "slippage_bps": Decimal(policy["max_slippage_bps"]),
+            "candle_spread_bps": Decimal(policy["candle_spread_bps"]),
+            "liquidity": "per-group synthetic quote/candle capacity",
+            "rounding": "buy notional and positive fees round up to JPY 1; sells round down",
+        },
+    }
+
+
+def build(ledger: Ledger, run_id: str, costs: Mapping[str, Decimal | None]) -> dict[str, Any]:
+    identity = ledger.identity(run_id)
+    config = json.loads(identity["config_json"])
+    groups = {group.value: _group_report(ledger, run_id, group, config, costs) for group in Group}
+    comparisons = {
+        "FIXED_minus_CASH_trading_pnl_jpy": (
+            None if groups["FIXED"]["trading_pnl_jpy"] is None else
+            groups["FIXED"]["trading_pnl_jpy"] - groups["CASH"]["trading_pnl_jpy"]
+        ),
+        "FIXED_minus_HOLD_trading_pnl_jpy": (
+            None if groups["FIXED"]["trading_pnl_jpy"] is None else
+            groups["FIXED"]["trading_pnl_jpy"] - groups["HOLD"]["trading_pnl_jpy"]
+        ),
+        "HOLD_minus_CASH_trading_pnl_jpy": (
+            None if groups["HOLD"]["trading_pnl_jpy"] is None else
+            groups["HOLD"]["trading_pnl_jpy"] - groups["CASH"]["trading_pnl_jpy"]
+        ),
+        "AI_SELECT_minus_CASH_trading_pnl_jpy": None,
+        "AI_SELECT_status": "NOT_RUN",
+        "AI_SELECT_comparison_unavailable": "No recorded proposal; AI_SELECT was not evaluated.",
+    }
+    return {
+        "schema_version": 1,
+        "run_id": run_id,
+        "mode": identity["mode"],
+        "dataset_id": config["dataset_id"],
+        "dataset_digest": identity["dataset_digest"],
+        "config_digest": identity["config_digest"],
+        "policy_id": config["policy"]["id"],
+        "instrument_rules": {
+            "pair": config["rules"]["pair"],
+            "source_id": config["rules"]["source_id"],
+            "effective_at": config["rules"]["effective_at"],
+            "synthetic": config["rules"]["source_id"].startswith("synthetic-"),
+        },
+        "catalog_version": config["catalog_version"],
+        "simulator_version": config["simulator_version"],
+        "runtime_state": ledger.state(run_id).value,
+        "halt_reason": ledger.state_reason(run_id),
+        "external_network_calls": 0,
+        "llm_calls": 0,
+        "groups": groups,
+        "comparisons": comparisons,
+        "actual_subscription_funding_jpy": Decimal("0"),
+        "limitations": [
+            "Synthetic fixture and instrument rules only; not sourced from a live exchange.",
+            "Candle spread/liquidity and quote slippage are deterministic approximations.",
+            "Historical synthetic outcomes do not establish real-market profitability.",
+            "AI_SELECT has no proposal and is NOT_RUN.",
+        ],
+    }
+
+
+def _json_value(value: Any) -> Any:
+    if isinstance(value, Decimal):
+        return format(value, "f")
+    if isinstance(value, dict):
+        return {key: _json_value(value[key]) for key in sorted(value)}
+    if isinstance(value, (tuple, list)):
+        return [_json_value(item) for item in value]
+    return value
+
+
+def render_json(report: dict[str, Any]) -> str:
+    return json.dumps(_json_value(report), ensure_ascii=False, sort_keys=True, indent=2) + "\n"

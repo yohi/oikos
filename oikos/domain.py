@@ -140,3 +140,12 @@ class Portfolio:
     inventory: Decimal
     reserved_cash: Decimal
     reserved_qty: Decimal
+
+
+@dataclass(frozen=True)
+class Decision:
+    group: Group
+    snapshot_id: str
+    action: str
+    reason: str
+    target_fraction: Decimal | None

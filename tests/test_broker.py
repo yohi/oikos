@@ -66,6 +66,18 @@ class BrokerTests(unittest.TestCase):
         above_max = self._intent(qty="1.0001")
         self.assertFalse(self.broker.submit(above_max, EVENTS[0]).ok)
 
+    def test_submit_rejects_non_intent_state_and_mismatched_decision_time(self):
+        intent = self._intent()
+        self.assertFalse(self.broker.submit(replace(intent, status=OrderStatus.FILLED), EVENTS[0]).ok)
+        self.assertFalse(self.broker.submit(replace(intent, created_at=EVENTS[1].available_at), EVENTS[0]).ok)
+
+    def test_submit_rejects_nonfinite_quantity_and_wrong_pair(self):
+        intent = self._intent()
+        self.assertFalse(self.broker.submit(replace(intent, qty=Decimal("NaN")), EVENTS[0]).ok)
+        wrong_pair = replace(EVENTS[0], pair="other_jpy")
+        wrong_intent = replace(intent, snapshot_id=wrong_pair.id, created_at=wrong_pair.available_at)
+        self.assertFalse(self.broker.submit(wrong_intent, wrong_pair).ok)
+
     def test_fee_included_insufficient_cash_rejected_without_negative_balance(self):
         expensive = replace(EVENTS[1], ask=Decimal("1000000000"), ask_qty=Decimal("1"))
         intent = self._intent(qty="0.001")
@@ -82,6 +94,13 @@ class BrokerTests(unittest.TestCase):
         portfolio = self.ledger.portfolio(CONFIG.run_id, Group.HOLD)
         self.assertEqual(portfolio.inventory, Decimal("0"))
         self.assertEqual(portfolio.reserved_qty, Decimal("0"))
+
+    def test_limit_buy_reserves_at_limit_not_trigger_quote(self):
+        intent = self._intent(limit="15000000")
+        result = self.broker.submit(intent, EVENTS[0])
+        self.assertTrue(result.ok, result)
+        reservation = self.ledger.reservation(intent.id)
+        self.assertGreaterEqual(reservation[0], Decimal("1502"))
 
     def test_partial_capacity_then_cancel_releases_remaining_reservation(self):
         low_capacity = replace(EVENTS[1], ask_qty=Decimal("0.00015"))

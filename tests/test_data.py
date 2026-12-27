@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -78,8 +79,9 @@ class FrozenDataTests(unittest.TestCase):
         clock = SimulationClock(events[0].available_at, expected_interval_seconds=60)
         self.assertTrue(clock.advance(events[0]).ok)
         before = clock.now
-        gap = events[2].__class__(**{**events[2].__dict__, "event_at": events[2].event_at.replace(minute=events[2].event_at.minute + 1)})
-        self.assertFalse(clock.advance(gap).ok)
+        gap = replace(events[2])
+        result = clock.advance(gap)
+        self.assertEqual(result.code, "DATA_GAP")
         self.assertEqual(clock.now, before)
 
     def test_missing_or_disabled_rules_do_not_enable_trading(self):

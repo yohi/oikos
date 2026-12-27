@@ -1,0 +1,231 @@
+import subprocess
+import sys
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+
+from oikos.data import load_config, load_frozen
+from oikos.domain import Group, Mode, RuntimeState
+from oikos.engine import Engine
+from oikos.ledger import Ledger
+
+
+ROOT = Path(__file__).parent
+EVENTS = load_frozen(ROOT / "fixtures" / "market.json").value
+POLICY = ROOT / "fixtures" / "policy.json"
+
+
+class EngineTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.directory = Path(self.temp.name)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def _run(self, mode, run_id, db_path, events=EVENTS):
+        config = load_config(POLICY, mode, run_id, "synthetic-btc-jpy-v1").value
+        ledger = Ledger(db_path)
+        self.assertTrue(ledger.initialize(config, tuple(Group)).ok)
+        engine = Engine(config, ledger)
+        result = engine.run(events)
+        self.assertTrue(result.ok, result)
+        return ledger, engine
+
+    def test_backtest_and_replay_have_equivalent_economics(self):
+        backtest, _ = self._run(Mode.BACKTEST, "backtest", self.directory / "backtest.sqlite3")
+        replay, _ = self._run(Mode.REPLAY, "replay", self.directory / "replay.sqlite3")
+        for group in (Group.CASH, Group.HOLD, Group.FIXED):
+            self.assertEqual(backtest.portfolio("backtest", group), replay.portfolio("replay", group))
+        for group in (Group.HOLD, Group.FIXED):
+            self.assertEqual(
+                tuple((fill.snapshot_id, fill.qty, fill.price, fill.fee_jpy) for fill in backtest.fills("backtest", group)),
+                tuple((fill.snapshot_id, fill.qty, fill.price, fill.fee_jpy) for fill in replay.fills("replay", group)),
+            )
+        backtest.close()
+        replay.close()
+
+    def test_no_lookahead_and_only_later_event_can_fill(self):
+        ledger, engine = self._run(Mode.BACKTEST, "causal", self.directory / "causal.sqlite3", EVENTS[:1])
+        self.assertEqual(ledger.fills("causal"), ())
+        self.assertEqual(ledger.open_intents("causal", Group.HOLD)[0].snapshot_id, EVENTS[0].id)
+        self.assertEqual(ledger.checkpoint("causal", Group.HOLD), EVENTS[0].id)
+        result = engine.step(EVENTS[1])
+        self.assertTrue(result.ok, result)
+        self.assertTrue(all(fill.snapshot_id == EVENTS[1].id for fill in ledger.fills("causal")))
+        ledger.close()
+
+    def test_invalid_event_durably_halts_without_advancing_checkpoint(self):
+        config = load_config(POLICY, Mode.BACKTEST, "invalid-event", "synthetic-btc-jpy-v1").value
+        ledger = Ledger(self.directory / "invalid-event.sqlite3")
+        ledger.initialize(config, tuple(Group))
+        engine = Engine(config, ledger)
+        self.assertTrue(engine.step(EVENTS[0]).ok)
+        invalid = replace(EVENTS[1], available_at=EVENTS[1].available_at.replace(year=2030))
+        result = engine.step(invalid)
+        self.assertFalse(result.ok)
+        self.assertEqual(ledger.state("invalid-event"), RuntimeState.HALTED_DATA)
+        self.assertEqual(ledger.checkpoint("invalid-event", Group.CASH), EVENTS[0].id)
+        ledger.close()
+
+    def test_conflicting_duplicate_durably_halts(self):
+        config = load_config(POLICY, Mode.BACKTEST, "conflicting-event", "synthetic-btc-jpy-v1").value
+        ledger = Ledger(self.directory / "conflicting-event.sqlite3")
+        ledger.initialize(config, tuple(Group))
+        engine = Engine(config, ledger)
+        self.assertTrue(engine.step(EVENTS[0]).ok)
+        result = engine.step(replace(EVENTS[0], close=EVENTS[0].close + 1))
+        self.assertFalse(result.ok)
+        self.assertEqual(ledger.state("conflicting-event"), RuntimeState.HALTED_DATA)
+        self.assertEqual(ledger.checkpoint("conflicting-event", Group.CASH), EVENTS[0].id)
+        ledger.close()
+
+    def test_wrong_pair_durably_halts(self):
+        config = load_config(POLICY, Mode.BACKTEST, "wrong-pair", "synthetic-btc-jpy-v1").value
+        ledger = Ledger(self.directory / "wrong-pair.sqlite3")
+        ledger.initialize(config, tuple(Group))
+        engine = Engine(config, ledger)
+        wrong = replace(EVENTS[0], pair="other_jpy")
+        self.assertFalse(engine.step(wrong).ok)
+        self.assertEqual(ledger.state("wrong-pair"), RuntimeState.HALTED_DATA)
+        self.assertIsNone(ledger.checkpoint("wrong-pair", Group.CASH))
+        ledger.close()
+
+    def test_cash_hold_fixed_and_ai_select_behavior(self):
+        ledger, _ = self._run(Mode.BACKTEST, "groups", self.directory / "groups.sqlite3")
+        self.assertEqual(ledger.fills("groups", Group.CASH), ())
+        self.assertGreaterEqual(len(ledger.fills("groups", Group.HOLD)), 1)
+        self.assertGreaterEqual(len(ledger.fills("groups", Group.FIXED)), 1)
+        self.assertEqual(ledger.fills("groups", Group.AI_SELECT), ())
+        self.assertEqual(ledger.decisions("groups", Group.AI_SELECT)[0]["reason"], "NO_PROPOSAL")
+        ledger.close()
+
+    def test_infeasible_hold_is_reported_not_fabricated(self):
+        tiny = load_config(POLICY, Mode.BACKTEST, "tiny", "synthetic-btc-jpy-v1").value
+        tiny = tiny.__class__(tiny.run_id, tiny.mode, tiny.dataset_id,
+                              tiny.rules.__class__(**{**tiny.rules.__dict__, "min_qty": tiny.rules.max_qty}),
+                              tiny.policy, tiny.catalog_version, tiny.simulator_version)
+        ledger = Ledger(self.directory / "tiny.sqlite3")
+        ledger.initialize(tiny, tuple(Group))
+        engine = Engine(tiny, ledger)
+        self.assertTrue(engine.run(EVENTS).ok)
+        decisions = ledger.decisions("tiny", Group.HOLD)
+        self.assertIn("INFEASIBLE", " ".join(item["reason"] for item in decisions))
+        self.assertEqual(ledger.fills("tiny", Group.HOLD), ())
+        ledger.close()
+
+    def test_fixed_zero_target_without_inventory_is_not_infeasible(self):
+        ledger, _ = self._run(Mode.BACKTEST, "fixed-zero", self.directory / "fixed-zero.sqlite3", EVENTS[:3])
+        decisions = ledger.decisions("fixed-zero", Group.FIXED)
+        self.assertEqual(decisions[-1]["reason"], "TARGET_ALREADY_SATISFIED")
+        ledger.close()
+
+    def test_fixed_target_within_precision_is_not_infeasible(self):
+        ledger, _ = self._run(Mode.BACKTEST, "fixed-precision", self.directory / "fixed-precision.sqlite3")
+        reasons = {item["event_id"]: item["reason"] for item in ledger.decisions("fixed-precision", Group.FIXED)}
+        self.assertEqual(reasons["m-005"], "TARGET_WITHIN_PRECISION")
+        ledger.close()
+
+    def test_restart_does_not_duplicate_fills_or_capital(self):
+        db = self.directory / "restart.sqlite3"
+        ledger, _ = self._run(Mode.BACKTEST, "restart", db)
+        before = ledger.fills("restart")
+        balances = {group: ledger.portfolio("restart", group) for group in Group}
+        ledger.close()
+        ledger, _ = self._run(Mode.BACKTEST, "restart", db)
+        self.assertEqual(before, ledger.fills("restart"))
+        self.assertEqual(balances, {group: ledger.portfolio("restart", group) for group in Group})
+        for group in Group:
+            self.assertEqual(ledger.checkpoint("restart", group), EVENTS[-1].id)
+        ledger.close()
+
+    def test_restart_projection_mismatch_halts_before_processing(self):
+        db = self.directory / "bad-restart.sqlite3"
+        ledger, _ = self._run(Mode.BACKTEST, "bad-restart", db)
+        ledger.connection.execute(
+            "UPDATE portfolio SET cash='1' WHERE run_id=? AND group_id=?",
+            ("bad-restart", Group.HOLD.value),
+        )
+        before = ledger.fills("bad-restart")
+        ledger.close()
+        config = load_config(POLICY, Mode.BACKTEST, "bad-restart", "synthetic-btc-jpy-v1").value
+        ledger = Ledger(db)
+        engine = Engine(config, ledger)
+        result = engine.run(EVENTS)
+        self.assertFalse(result.ok)
+        self.assertEqual(ledger.fills("bad-restart"), before)
+        self.assertEqual(ledger.state("bad-restart"), RuntimeState.HALTED_RECONCILIATION)
+        ledger.close()
+
+    def test_pause_resume_guard(self):
+        db = self.directory / "pause.sqlite3"
+        config = load_config(POLICY, Mode.REPLAY, "pause", "synthetic-btc-jpy-v1").value
+        ledger = Ledger(db)
+        ledger.initialize(config, tuple(Group))
+        engine = Engine(config, ledger)
+        self.assertTrue(engine.step(EVENTS[0]).ok)
+        self.assertTrue(ledger.set_state("pause", RuntimeState.PAPER_PAUSED, "test pause").ok)
+        self.assertTrue(engine.step(EVENTS[1]).ok)
+        self.assertEqual(ledger.fills("pause"), ())
+        self.assertTrue(ledger.set_state("pause", RuntimeState.PAPER_ACTIVE, "test resume").ok)
+        self.assertTrue(engine.run(EVENTS[2:]).ok)
+        self.assertGreaterEqual(len(ledger.fills("pause", Group.HOLD)), 0)
+        ledger.close()
+
+    def test_cli_exit_codes_and_no_live_mode(self):
+        help_result = subprocess.run([sys.executable, "-m", "oikos", "--help"], capture_output=True, text=True)
+        self.assertEqual(help_result.returncode, 0, help_result.stderr)
+        self.assertNotIn("live", help_result.stdout.lower())
+        invalid = subprocess.run([sys.executable, "-m", "oikos", "backtest"], capture_output=True, text=True)
+        self.assertEqual(invalid.returncode, 2)
+        self.assertEqual(invalid.stdout, "")
+        self.assertTrue(invalid.stderr)
+
+    def test_cli_runs_without_network_or_external_dependencies(self):
+        db = self.directory / "cli.sqlite3"
+        result = subprocess.run(
+            [sys.executable, "-m", "oikos", "backtest", "--data", str(ROOT / "fixtures" / "market.json"),
+             "--policy", str(POLICY), "--db", str(db), "--run-id", "cli-test"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(result.stdout.startswith("{"))
+        self.assertEqual(result.stderr, "")
+
+    def test_cli_pause_resume_report_and_unavailable_exit(self):
+        db = self.directory / "cli-control.sqlite3"
+        base = [sys.executable, "-m", "oikos"]
+        run = subprocess.run(
+            base + ["backtest", "--data", str(ROOT / "fixtures" / "market.json"),
+                    "--policy", str(POLICY), "--db", str(db), "--run-id", "control"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        pause = subprocess.run(base + ["pause", "--db", str(db), "--run-id", "control"],
+                               capture_output=True, text=True)
+        self.assertEqual(pause.returncode, 0, pause.stderr)
+        self.assertIn("PAPER_PAUSED", pause.stdout)
+        report = subprocess.run(base + ["report", "--db", str(db), "--run-id", "control"],
+                                capture_output=True, text=True)
+        self.assertEqual(report.returncode, 0, report.stderr)
+        self.assertIn('"runtime_state": "PAPER_PAUSED"', report.stdout)
+        resume = subprocess.run(base + ["resume", "--db", str(db), "--run-id", "control"],
+                                capture_output=True, text=True)
+        self.assertEqual(resume.returncode, 0, resume.stderr)
+        self.assertIn("PAPER_ACTIVE", resume.stdout)
+        unavailable = subprocess.run(base + ["report", "--db", str(db), "--run-id", "missing"],
+                                     capture_output=True, text=True)
+        self.assertEqual(unavailable.returncode, 3)
+        self.assertEqual(unavailable.stdout, "")
+        bad_database = subprocess.run(
+            base + ["backtest", "--data", str(ROOT / "fixtures" / "market.json"),
+                    "--policy", str(POLICY), "--db", str(self.directory), "--run-id", "bad-db"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(bad_database.returncode, 3)
+        self.assertEqual(bad_database.stdout, "")
+
+
+if __name__ == "__main__":
+    unittest.main()

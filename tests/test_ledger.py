@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
@@ -84,6 +85,14 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(self.ledger.portfolio(CONFIG.run_id, Group.HOLD).reserved_cash, Decimal("2000"))
         self.assertEqual(self.ledger.connection.execute("SELECT COUNT(*) FROM market_snapshot").fetchone()[0], 0)
 
+    def test_duplicate_checkpoint_with_conflicting_snapshot_halts(self):
+        self.assertTrue(self.ledger.apply_event(CONFIG.run_id, Group.CASH, EVENTS[0], (), ()).ok)
+        conflicting = replace(EVENTS[0], close=Decimal("1"))
+        result = self.ledger.apply_event(CONFIG.run_id, Group.CASH, conflicting, (), ())
+        self.assertFalse(result.ok)
+        self.assertEqual(self.ledger.checkpoint(CONFIG.run_id, Group.CASH), EVENTS[0].id)
+        self.assertEqual(self.ledger.state(CONFIG.run_id), RuntimeState.HALTED_RECONCILIATION)
+
     def test_conflicting_intent_halts(self):
         intent = self._intent()
         self.assertTrue(self.ledger.record_intent(intent, Decimal("2000")).ok)
@@ -145,12 +154,58 @@ class LedgerTests(unittest.TestCase):
         self.assertTrue(self.ledger.set_state(CONFIG.run_id, RuntimeState.PAPER_ACTIVE, "owner resume").ok)
         self.assertEqual(self.ledger.state(CONFIG.run_id), RuntimeState.PAPER_ACTIVE)
 
+    def test_unknown_and_halted_states_cannot_be_resumed_by_pause_toggle(self):
+        intent = self._intent()
+        self.ledger.record_intent(intent)
+        self.assertTrue(self.ledger.transition(intent.id, OrderStatus.UNKNOWN).ok)
+        self.assertEqual(self.ledger.state(CONFIG.run_id), RuntimeState.HALTED_RECONCILIATION)
+        self.assertFalse(self.ledger.set_state(CONFIG.run_id, RuntimeState.PAPER_PAUSED, "try bypass").ok)
+        self.assertFalse(self.ledger.set_state(CONFIG.run_id, RuntimeState.PAPER_ACTIVE, "try resume").ok)
+        self.assertEqual(self.ledger.state(CONFIG.run_id), RuntimeState.HALTED_RECONCILIATION)
+
+    def test_resume_reconciles_before_clearing_pause(self):
+        self.assertTrue(self.ledger.set_state(CONFIG.run_id, RuntimeState.PAPER_PAUSED, "pause").ok)
+        self.ledger.connection.execute(
+            "UPDATE portfolio SET cash='1' WHERE run_id=? AND group_id=?",
+            (CONFIG.run_id, Group.HOLD.value),
+        )
+        result = self.ledger.set_state(CONFIG.run_id, RuntimeState.PAPER_ACTIVE, "resume")
+        self.assertFalse(result.ok)
+        self.assertEqual(self.ledger.state(CONFIG.run_id), RuntimeState.HALTED_RECONCILIATION)
+
+    def test_pause_respects_policy_when_cancel_on_pause_is_disabled(self):
+        config = replace(CONFIG, run_id="keep-open", policy=replace(CONFIG.policy, cancel_on_pause=False))
+        self.assertTrue(self.ledger.initialize(config, tuple(Group)).ok)
+        intent = self._intent(intent_id="keep-open-intent")
+        intent = replace(intent, run_id="keep-open")
+        self.assertTrue(self.ledger.record_intent(intent, Decimal("2000")).ok)
+        self.assertTrue(self.ledger.set_state("keep-open", RuntimeState.PAPER_PAUSED, "pause").ok)
+        self.assertEqual(self.ledger.get_intent(intent.id).status, OrderStatus.OPEN)
+        self.assertEqual(self.ledger.reservation(intent.id), (Decimal("2000"), Decimal("0")))
+
     def test_terminal_state_cannot_regress(self):
         intent = self._intent()
         self.ledger.record_intent(intent)
         self.assertTrue(self.ledger.transition(intent.id, OrderStatus.CANCELED).ok)
         self.assertFalse(self.ledger.transition(intent.id, OrderStatus.OPEN).ok)
         self.assertEqual(self.ledger.get_intent(intent.id).status, OrderStatus.CANCELED)
+
+    def test_filled_transition_requires_complete_committed_quantity(self):
+        intent = self._intent()
+        self.ledger.record_intent(intent, Decimal("2000"))
+        result = self.ledger.apply_event(CONFIG.run_id, Group.HOLD, EVENTS[1], (),
+                                         ((intent.id, OrderStatus.FILLED),))
+        self.assertFalse(result.ok)
+        self.assertEqual(self.ledger.get_intent(intent.id).status, OrderStatus.OPEN)
+        self.assertIsNone(self.ledger.checkpoint(CONFIG.run_id, Group.HOLD))
+
+    def test_standalone_filled_transition_cannot_release_unspent_reservation(self):
+        intent = self._intent()
+        self.ledger.record_intent(intent, Decimal("2000"))
+        result = self.ledger.transition(intent.id, OrderStatus.FILLED)
+        self.assertFalse(result.ok)
+        self.assertEqual(self.ledger.get_intent(intent.id).status, OrderStatus.OPEN)
+        self.assertEqual(self.ledger.reservation(intent.id), (Decimal("2000"), Decimal("0")))
 
     def _fill(self, intent, fill_id):
         from oikos.domain import Fill
