@@ -18,7 +18,7 @@ Oikos compares AI-assisted strategy selection against deterministic baselines un
 
 ## How it works
 
-Public market data feeds a deterministic strategy engine and simulator. An optional LLM proposes a strategy from a fixed catalog; the engine validates the proposal and applies simulation rules. No exchange credentials or private trading API are required.
+A public-data adapter (bitbank-lab-cli is the first candidate) feeds Oikos's deterministic simulator. SQLite owns all virtual state. An optional LLM proposes a strategy from a fixed catalog; the engine validates the proposal and applies simulation rules. No exchange credentials or private trading API are required.
 
 ## Documentation
 
@@ -26,11 +26,12 @@ Public market data feeds a deterministic strategy engine and simulator. An optio
 | --- | --- |
 | Understand the technical requirements | [Specification](SPEC.md) |
 | Understand the OSS selection and design rationale | [Design record](docs/superpowers/specs/2026-12-06-oikos-design.md) |
+| Understand the implementation sequence | [Implementation plan](docs/superpowers/plans/2026-12-07-oikos-implementation.md) |
 | Work on the repository with an AI agent | [Agent instructions](AGENTS.md) |
 
 ## Development status
 
-The initial design is under owner review. There is no installation or execution procedure yet. Implementation and dependency selection require a separate authorization.
+The initial design and Hybrid architecture have been accepted. The implementation plan is documented for review. There is no installation or execution procedure yet. Product implementation and external execution require separate authorization.
 
 ## License
 

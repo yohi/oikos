@@ -1,8 +1,8 @@
 # Oikos technical specification
 
-Revision: R0.1.1-PROPOSED | Date: 2026-12-06 (JST)
+Revision: R0.1.2 | Date: 2026-12-07 (JST)
 
-Status: design for Human Owner review. The CLI-first approach and simulation-first objective have been accepted in conversation; detailed thresholds and implementation remain unapproved. Requirements below define the proposed initial product, not observed implementation. This is the single normative technical specification once approved.
+Status: initial design accepted through PR #1; Hybrid architecture accepted by the Human Owner. This revision and its implementation plan are authorized as documentation only. Detailed evaluation parameters, dependency execution and implementation are not authorized. This document is the single normative technical source, not evidence of runtime success.
 
 ## 1. Purpose and scope
 
@@ -14,26 +14,28 @@ The initial product MUST NOT contain a callable live broker, private exchange cr
 
 ```mermaid
 flowchart TD
-    A[Historical or public market data] --> B[Normalized time-aware snapshots]
+    A[Public data adapter or frozen historical data] --> B[Normalized time-aware snapshots]
+    M[Oikos simulation clock] --> B
+    M --> K
     B --> C[Deterministic features and event filter]
     C --> D[Strategy engine]
     C --> E[Bounded context builder]
-    J[SQLite journal and metrics] --> E
+    J[SQLite authoritative virtual ledger and journal] --> E
     E --> F[Optional LLM strategist]
     F --> G[Strict proposal validator]
     G --> H[Shadow evaluation and approved policy]
     H --> D
     D --> I[Deterministic risk gate]
-    I --> K[Paper broker only]
+    I --> K[Oikos Thin Simulator]
     K --> J
     J --> L[Read-only reports]
 ```
 
-Use the CLI-first approach: pin bitbank-lab-cli for public market data and compatible paper operations. A wrapper MUST expose only explicit public/read and paper operations with fixed argument mappings, no shell interpolation, arbitrary endpoint, private command, or runtime reset. Treat upstream outputs as untrusted. A dependency that includes private commands is not an authorization to use them. The runtime must contain no exchange secrets or shared authenticated CLI profiles. Deny private API destinations/paths at a separate egress boundary; validate that separation rather than relying on CLI confirmation text. Offline modes disable network access. LLM runtime has no order tool, shell or write capability.
+Use the accepted Hybrid approach: bitbank-lab-cli is the first candidate for public market data and instrument rules only. The assessed source is v0.7.0 at ea8eea5a0036d594b7b075486390327d92296641; installable artifact identity and runtime compatibility remain unverified. A wrapper MUST expose only explicit unauthenticated public read operations with fixed argument mappings, no shell interpolation, arbitrary endpoint, paper/trade/private command or reset. Treat upstream outputs as untrusted. No exchange secrets or shared authenticated CLI profiles. Enforce a separate egress boundary permitting only verified HTTPS hosts, paths, validated parameters and GET method; host-only allowlisting is insufficient because api.bitbank.cc serves both public rules and private endpoints. Deny unapproved requests and redirects before transmission. If the boundary or CLI compatibility cannot be verified, keep the CLI disabled; use a separately authorized narrow public-only adapter with the same boundary, or remain offline. Offline modes disable network access. LLM runtime has no order tool, shell or write capability.
 
-The CLI's market-price paper fills are a convenience, not a sufficient guarantee of realistic execution. If historical time injection, isolation, precision, replayability or conservative fill accounting cannot be achieved, retain the CLI for public data and use a thin deterministic simulator (CCXT or an official SDK only if necessary). Do not build a generic multi-exchange framework. Report the actual backend and model used for each run. All comparable groups use identical execution assumptions.
+Oikos MUST own the simulation clock, deterministic order/fill identities, virtual execution and accounting in all three modes via a single Thin Simulator. Upstream paper commands, portfolio files, fills and reset are excluded. The selection rests on fixed-source incompatibilities, not completed CLI runtime testing; see the [design record](docs/superpowers/specs/2026-12-06-oikos-design.md). Reuse only the minimum public adapter; CCXT or an official SDK is conditional. Do not build a generic multi-exchange framework. Report actual adapter, simulator and model identities. All comparable groups use identical execution assumptions.
 
-Proposed stack: Python 3.12+, pinned Node CLI where required, SQLite, a single scheduler, non-privileged local execution (container isolation proposed). No Docker socket or shared credentials. Prefer CLI or static report before an elaborate dashboard. Exact dependency versions, provider route, market pair, strategy parameters, retention and schedule remain builder proposals requiring approval where they affect evaluation or permissions.
+Stack: Python 3.12+, Python Decimal, SQLite as sole authoritative virtual ledger, pinned Node CLI only where qualified for public data, a single scheduler, non-privileged local execution (container isolation proposed). No Docker socket or shared credentials. Prefer CLI or static report before an elaborate dashboard. Exact dependency versions, provider route, market pair, strategy parameters, retention and schedule remain builder proposals requiring approval where they affect evaluation or permissions.
 
 ## 3. Simulation modes and causality
 
@@ -82,11 +84,11 @@ Use one explicitly permitted local or existing subscription inference route, sub
 
 ## 6. Execution, accounting and persistence
 
-Validate every order intent against allowlisted spot pair, fresh observations, price/quantity precision, minimum order, available cash or inventory, reserved amounts, fees, price/slippage bound, owner-approved per-order/exposure limits and persistent stop state. No negative cash or inventory, no borrowing. Reject infeasible small residuals; no fabricated fills. Use Decimal or scaled integers, explicit rounding and fee currency. Conservative execution must model bid/ask, fee schedule, slippage, limited liquidity, unfilled and partial orders as applicable. If only candles or ticker data exist, record explicit approximations and do not claim order-book fidelity. A crossed candle alone is not evidence of a full limit fill.
+Validate every order intent against allowlisted spot pair, fresh observations, price/quantity precision, minimum order, available cash or inventory, reserved amounts, fees, price/slippage bound, owner-approved per-order/exposure limits and persistent stop state. No negative cash or inventory, no borrowing. Reject infeasible small residuals; no fabricated fills. Use Python Decimal for calculations and canonical exact decimal strings or scaled integers in SQLite, never binary floating point for monetary or quantity state. Specify explicit rounding and fee currency. Conservative execution must model bid/ask, fee schedule, slippage, limited liquidity, unfilled and partial orders as applicable. If only candles or ticker data exist, record explicit approximations and do not claim order-book fidelity. A crossed candle alone is not evidence of a full limit fill.
 
 Each run/group has isolated state and a single writer. Initializer is separate from the running process; normal execution cannot reset portfolios. Persist intent before applying virtual orders. Internal intent IDs and fill IDs are unique within the run/group. Journal lifecycle: INTENT_RECORDED -> OPEN/REJECTED/UNKNOWN; OPEN -> PARTIAL/FILLED/CANCELED/UNKNOWN; PARTIAL -> FILLED/CANCELED/UNKNOWN. UNKNOWN blocks new orders until reconciliation; never infer a timeout was rejected or replay an uncertain side effect. Terminal states cannot regress. Cancellation does not reverse executed fills.
 
-For the CLI-backed paper adapter, persisted CLI portfolio state is the operational balance source, and SQLite is the immutable intent/fill/evaluation journal; reconcile against recorded observations before progressing. For an independent simulator, SQLite fill ledger is the balance source. Do not independently advance two sources of truth. Persist fees, reservations, fills and identity; on restart reconcile any unfinished intents and stop on mismatch rather than overwrite history. Mode-specific state files cannot be shared between groups or runs.
+SQLite is the sole authoritative source of initial virtual allocations, reservations, intents, fills, balance projections and evaluation journal in every mode. Balances are reconstructable from initial allocation and committed fills; cached projections are derived and verified. Persist intent first; apply each fill, reservation update, order transition, balance projection and event-consumption checkpoint atomically. Stable run/group-scoped intent and fill IDs derive from immutable inputs and sequence, not wall time or randomness. Reopen MUST NOT reinitialize capital. Reconcile unfinished intents and checkpoints on restart; halt on mismatch or uncertainty rather than overwrite history. Enforce run/group keys and single-writer ownership; no upstream paper-state file participates.
 
 Minimum data model: market_snapshot, instrument_rule, strategy_version, strategy_proposal, decision, order_intent, fill, equity_snapshot, llm_usage, health_event. Record run_id, applicable group_id, timestamps and schema_version. Journal is append-oriented with reconstructable snapshots. Store source/config identities, not API keys, personal account data or authorization headers. Retention proposal: 90 days for raw market data, evaluation summaries/journal through experiment completion; retain frozen evaluation input sufficiently to reproduce results. No silent pruning that invalidates comparisons.
 
@@ -113,9 +115,10 @@ These are acceptance boundaries, not authorization to execute or a task-by-task 
 
 | Stage | Acceptance and stop |
 | --- | --- |
-| Feasibility | Pin the CLI; validate public data, independent JPY 10,000 states, precision, minimum-order handling, output and recovery using no account or credentials. If unsuitable, explain the narrow simulator fallback. |
-| Historical MVP | Reproduce backtest and replay from a frozen dataset; demonstrate all comparison groups, causal timing and cost-aware accounting. |
-| Forward paper MVP | Run on public live observations without private APIs; demonstrate restart recovery, risk checks, budget enforcement and reproducible reports. |
+| Feasibility | Architecture decision complete: Hybrid accepted based on fixed-source evidence. CLI paper runtime testing remains incomplete and is not required for backend selection. Public adapter artifact, connectivity, rule completeness and egress verification remain outstanding and gate public-data activation only. |
+| Historical MVP | Reproduce backtest and replay from frozen data offline without LLM calls. Demonstrate CASH, HOLD and FIXED, causal timing and cost-aware accounting. AI_SELECT uses clearly labelled recorded/synthetic proposals or is NOT_RUN until available; never fabricate AI performance. |
+| Forward paper MVP | After public adapter qualification and separate owner authorization, run on live public observations without private APIs; demonstrate recovery, risk checks and reproducible reports. |
+| AI Strategist | Validate recorded proposals, shadow policy and budgets offline. Enable a permitted inference route only with separate owner authorization; no paid fallback. |
 | Evaluation | Report the predeclared window and all comparisons, expenses and limitations. Owner decides whether to stop, improve or retain the simulator. Real trading is not a milestone. |
 
 Required verification before claiming initial product completion:
@@ -127,4 +130,4 @@ Required verification before claiming initial product completion:
 - Verify duplicate event/intent/fill handling, crash after intent and after fill, mismatch quarantine, durable pause, and safe restart.
 - Demonstrate all three modes and report measured performance and usage, including failures and uncertainty.
 
-Completion means a functioning, evaluable simulator; zero or negative profit is not a technical failure. No live migration, additional implementation task, or review cycle starts automatically.
+Historical MVP completion is a usable checkpoint, not full-product acceptance. Full initial product completion requires all three modes and comparative evaluation including AI_SELECT evidence, or explicit owner acceptance of any unavailable AI evaluation limitation. Zero or negative profit is not a technical failure. No live migration, additional implementation task, or review cycle starts automatically.
