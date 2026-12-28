@@ -6,7 +6,18 @@ from typing import Iterable
 
 from .broker import Broker
 from .data import dataset_digest
-from .domain import Decision, Group, Mode, OrderIntent, Result, RunConfig, RuntimeState, Side, Snapshot
+from .domain import (
+    Decision,
+    Group,
+    InstrumentRules,
+    Mode,
+    OrderIntent,
+    Result,
+    RunConfig,
+    RuntimeState,
+    Side,
+    Snapshot,
+)
 from .ledger import Ledger
 from .strategy import decide
 from .clock import SimulationClock
@@ -22,17 +33,26 @@ class Engine:
         self._history: list[Snapshot] = []
         self._by_id: dict[str, Snapshot] = {}
 
-    def run(self, events: Iterable[Snapshot]) -> Result[None]:
+    def run(
+        self, events: Iterable[Snapshot], frozen_rules: InstrumentRules | None = None
+    ) -> Result[None]:
         frozen = tuple(events)
         if not frozen:
             return Result(None, "INVALID_INPUT", "no market observations")
+        rules = self.config.rules if frozen_rules is None else frozen_rules
+        if rules != self.config.rules:
+            reason = "frozen instrument rules differ from policy instrument rules"
+            self.ledger.set_state(self.config.run_id, RuntimeState.HALTED_RECONCILIATION, reason)
+            return Result(None, "CONFLICT", reason)
         reconciled = self.ledger.reconcile(self.config.run_id)
         if not reconciled.ok:
             return reconciled
         complete = self.ledger.verify_event_completion(self.config.run_id)
         if not complete.ok:
             return complete
-        identity = self.ledger.set_dataset_digest(self.config.run_id, dataset_digest(frozen))
+        identity = self.ledger.set_dataset_digest(
+            self.config.run_id, dataset_digest(frozen, rules)
+        )
         if not identity.ok:
             return identity
         for event in frozen:
@@ -42,6 +62,9 @@ class Engine:
         return Result(None)
 
     def step(self, event: Snapshot) -> Result[None]:
+        complete = self.ledger.verify_event_completion(self.config.run_id)
+        if not complete.ok:
+            return complete
         rejected = self._validate_event(event)
         if rejected is not None:
             return rejected
@@ -125,20 +148,24 @@ class Engine:
         portfolio = self.ledger.portfolio(self.config.run_id, group)
         if target == 0 and portfolio.inventory == 0:
             return Decision(group, event.id, "HOLD", "TARGET_ALREADY_SATISFIED", target)
-        intent = self._intent_for(group, event, target)
-        if intent is None:
-            reason = "TARGET_WITHIN_PRECISION" if portfolio.inventory > 0 else "INFEASIBLE_MINIMUM_OR_PRECISION"
+        intent_result = self._intent_for(group, event, target)
+        if not intent_result.ok or intent_result.value is None:
+            if intent_result.code == "NO_TRADE":
+                reason = "TARGET_WITHIN_PRECISION" if portfolio.inventory > 0 else "INFEASIBLE_MINIMUM_OR_PRECISION"
+            else:
+                reason = f"INFEASIBLE_{intent_result.code}"
             return Decision(group, event.id, "HOLD", reason, target)
+        intent = intent_result.value
         submitted = self.broker.submit(intent, event)
         if not submitted.ok:
             return Decision(group, event.id, "HOLD", f"INFEASIBLE_{submitted.code}", target)
         return decision
 
-    def _intent_for(self, group: Group, event: Snapshot, target: Decimal) -> OrderIntent | None:
+    def _intent_for(self, group: Group, event: Snapshot, target: Decimal) -> Result[OrderIntent]:
         portfolio = self.ledger.portfolio(self.config.run_id, group)
         reference = self.broker._quote(event, Side.BUY if target > 0 else Side.SELL)
         if reference is None or reference <= 0:
-            return None
+            return Result(None, "NO_TRADE", "target has no usable price")
         mark = event.close or reference
         nav = portfolio.cash + portfolio.inventory * mark
         desired = (nav * target / reference) if target > 0 else Decimal(0)
@@ -148,10 +175,18 @@ class Engine:
         side = Side.BUY if difference > 0 else Side.SELL
         qty = abs(difference)
         if qty < self.config.rules.min_qty:
-            return None
+            return Result(None, "NO_TRADE", "target is below minimum quantity")
         if qty > self.config.rules.max_qty:
             qty = (self.config.rules.max_qty / step).to_integral_value(rounding=ROUND_FLOOR) * step
         if qty < self.config.rules.min_qty:
-            return None
+            return Result(None, "NO_TRADE", "target is below minimum quantity")
+        if side is Side.BUY:
+            execution_price = self.broker._price(event, side, apply_slippage=True)
+            if execution_price is None or execution_price <= 0:
+                return Result(None, "NO_TRADE", "target has no executable buy price")
+            fitted = self.broker.target_buy_qty(group, qty, execution_price)
+            if not fitted.ok or fitted.value is None:
+                return Result(None, fitted.code, fitted.reason)
+            qty = fitted.value
         intent_id = self.broker.intent_id(group, event, side, qty)
-        return OrderIntent(intent_id, self.config.run_id, group, event.id, side, qty, None, event.available_at)
+        return Result(OrderIntent(intent_id, self.config.run_id, group, event.id, side, qty, None, event.available_at))

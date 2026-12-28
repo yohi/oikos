@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -14,6 +14,13 @@ from .domain import InstrumentRules, Mode, Policy, Result, RunConfig, Snapshot
 
 class InputError(ValueError):
     pass
+
+
+@dataclass(frozen=True)
+class FrozenDataset:
+    dataset_id: str
+    rules: InstrumentRules
+    events: tuple[Snapshot, ...]
 
 
 def _pairs_no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -152,7 +159,7 @@ def _ordered_unique_events(events: tuple[Snapshot, ...]) -> tuple[Snapshot, ...]
     return tuple(unique)
 
 
-def load_frozen(path: Path) -> Result[tuple[Snapshot, ...]]:
+def load_frozen_dataset(path: Path) -> Result[FrozenDataset]:
     try:
         raw = _keys(_read(path), {"schema_version", "dataset_id", "pair", "rules", "observations"})
         if raw["schema_version"] != 1 or not isinstance(raw["dataset_id"], str) or not raw["dataset_id"]:
@@ -162,15 +169,28 @@ def load_frozen(path: Path) -> Result[tuple[Snapshot, ...]]:
             raise InputError("pair and non-empty observations are required")
         rules = _rules(raw["rules"], pair)
         events = tuple(_snapshot(item, pair) for item in raw["observations"])
+        if any(rules.effective_at > event.available_at for event in events):
+            raise InputError("instrument rules are not effective by observation availability")
         if not rules.enabled:
-            return Result(events, "NO_TRADE", "instrument rules disabled")
+            return Result(
+                FrozenDataset(raw["dataset_id"], rules, _ordered_unique_events(events)),
+                "NO_TRADE",
+                "instrument rules disabled",
+            )
         if any(event.available_at > event.ingested_at for event in events):
             raise InputError("observation is unavailable at ingestion")
         if any(not event.closed for event in events):
             raise InputError("unclosed candle")
-        return Result(_ordered_unique_events(events))
+        return Result(FrozenDataset(raw["dataset_id"], rules, _ordered_unique_events(events)))
     except (InputError, TypeError, KeyError) as exc:
         return Result(None, "INVALID_INPUT", str(exc))
+
+
+def load_frozen(path: Path) -> Result[tuple[Snapshot, ...]]:
+    loaded = load_frozen_dataset(path)
+    if loaded.value is None:
+        return Result(None, loaded.code, loaded.reason)
+    return Result(loaded.value.events, loaded.code, loaded.reason)
 
 
 def frozen_dataset_id(path: Path) -> Result[str]:
@@ -228,5 +248,8 @@ def canonical_json(value: Any) -> str:
     return json.dumps(_canonical(value), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
-def dataset_digest(events: tuple[Snapshot, ...]) -> str:
-    return hashlib.sha256(canonical_json(events).encode("utf-8")).hexdigest()
+def dataset_digest(
+    events: tuple[Snapshot, ...], rules: InstrumentRules | None = None
+) -> str:
+    payload: Any = events if rules is None else {"rules": rules, "observations": events}
+    return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()

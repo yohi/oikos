@@ -4,10 +4,11 @@ import sys
 import tempfile
 import unittest
 from dataclasses import replace
+from decimal import Decimal
 from pathlib import Path
 
-from oikos.data import load_config, load_frozen
-from oikos.domain import Group, Mode, RuntimeState
+from oikos.data import dataset_digest, load_config, load_frozen
+from oikos.domain import Decision, Group, Mode, RuntimeState
 from oikos.engine import Engine
 from oikos.ledger import Ledger
 
@@ -128,6 +129,172 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(reasons["m-005"], "TARGET_WITHIN_PRECISION")
         ledger.close()
 
+    def test_target_buy_shrinks_to_largest_fee_inclusive_feasible_quantity(self):
+        config = load_config(POLICY, Mode.BACKTEST, "fee-fit", "synthetic-btc-jpy-v1").value
+        config = replace(
+            config,
+            rules=replace(
+                config.rules,
+                min_qty=Decimal("1"),
+                qty_step=Decimal("1"),
+                max_qty=Decimal("20"),
+                price_step=Decimal("1"),
+                taker_rate=Decimal("0.001"),
+            ),
+            policy=replace(
+                config.policy,
+                max_order_jpy=Decimal("10000"),
+                max_exposure_jpy=Decimal("10000"),
+                max_slippage_bps=Decimal("0"),
+            ),
+        )
+        event = replace(
+            EVENTS[0],
+            bid=Decimal("999"),
+            ask=Decimal("1000"),
+            bid_qty=Decimal("20"),
+            ask_qty=Decimal("20"),
+            close=Decimal("1000"),
+        )
+        ledger = Ledger(self.directory / "fee-fit.sqlite3")
+        self.assertTrue(ledger.initialize(config, tuple(Group)).ok)
+        engine = Engine(config, ledger)
+        decision = engine._target_decision(
+            Group.HOLD, event, Decision(Group.HOLD, event.id, "TARGET", "TEST_TARGET", Decimal("1"))
+        )
+
+        intents = ledger.open_intents(config.run_id, Group.HOLD)
+        self.assertEqual(decision.reason, "TEST_TARGET")
+        self.assertEqual(len(intents), 1)
+        self.assertEqual(intents[0].qty, Decimal("9"))
+        self.assertGreater(
+            Decimal("10") * Decimal("1000") + engine.broker._fee(Decimal("10"), Decimal("1000")),
+            Decimal("10000"),
+        )
+        self.assertLessEqual(
+            intents[0].qty * Decimal("1000") + engine.broker._fee(intents[0].qty, Decimal("1000")),
+            Decimal("10000"),
+        )
+        ledger.close()
+
+    def test_target_sizing_checks_minimum_notional_on_final_quantity(self):
+        config = load_config(POLICY, Mode.BACKTEST, "notional-fit", "synthetic-btc-jpy-v1").value
+        config = replace(
+            config,
+            rules=replace(
+                config.rules,
+                min_qty=Decimal("1"),
+                qty_step=Decimal("1"),
+                max_qty=Decimal("20"),
+                min_notional=Decimal("5000"),
+                taker_rate=Decimal("0.001"),
+            ),
+            policy=replace(config.policy, max_slippage_bps=Decimal("0")),
+        )
+        event = replace(
+            EVENTS[0],
+            bid=Decimal("999"),
+            ask=Decimal("1000"),
+            bid_qty=Decimal("20"),
+            ask_qty=Decimal("20"),
+            close=Decimal("1000"),
+        )
+        ledger = Ledger(self.directory / "notional-fit.sqlite3")
+        self.assertTrue(ledger.initialize(config, tuple(Group)).ok)
+
+        decision = Engine(config, ledger)._target_decision(
+            Group.HOLD, event, Decision(Group.HOLD, event.id, "TARGET", "TEST_TARGET", Decimal("1"))
+        )
+
+        self.assertEqual(decision.reason, "TEST_TARGET")
+        self.assertEqual(ledger.open_intents(config.run_id, Group.HOLD)[0].qty, Decimal("9"))
+        ledger.close()
+
+    def test_target_buy_reports_order_cap_when_no_minimum_quantity_is_feasible(self):
+        config = load_config(POLICY, Mode.BACKTEST, "cap-fit", "synthetic-btc-jpy-v1").value
+        config = replace(
+            config,
+            rules=replace(config.rules, min_qty=Decimal("1"), qty_step=Decimal("1"), max_qty=Decimal("20")),
+            policy=replace(config.policy, max_order_jpy=Decimal("500"), max_slippage_bps=Decimal("0")),
+        )
+        event = replace(
+            EVENTS[0],
+            bid=Decimal("999"),
+            ask=Decimal("1000"),
+            bid_qty=Decimal("20"),
+            ask_qty=Decimal("20"),
+            close=Decimal("1000"),
+        )
+        ledger = Ledger(self.directory / "cap-fit.sqlite3")
+        self.assertTrue(ledger.initialize(config, tuple(Group)).ok)
+        decision = Engine(config, ledger)._target_decision(
+            Group.HOLD, event, Decision(Group.HOLD, event.id, "TARGET", "TEST_TARGET", Decimal("1"))
+        )
+
+        self.assertEqual(decision.reason, "INFEASIBLE_LIMIT_EXCEEDED")
+        self.assertEqual(ledger.open_intents(config.run_id, Group.HOLD), ())
+        ledger.close()
+
+    def test_target_buy_reports_exposure_cap_when_no_minimum_quantity_is_feasible(self):
+        config = load_config(POLICY, Mode.BACKTEST, "exposure-fit", "synthetic-btc-jpy-v1").value
+        config = replace(
+            config,
+            rules=replace(config.rules, min_qty=Decimal("1"), qty_step=Decimal("1"), max_qty=Decimal("20")),
+            policy=replace(
+                config.policy,
+                max_order_jpy=Decimal("10000"),
+                max_exposure_jpy=Decimal("500"),
+                max_slippage_bps=Decimal("0"),
+            ),
+        )
+        event = replace(
+            EVENTS[0],
+            bid=Decimal("999"),
+            ask=Decimal("1000"),
+            bid_qty=Decimal("20"),
+            ask_qty=Decimal("20"),
+            close=Decimal("1000"),
+        )
+        ledger = Ledger(self.directory / "exposure-fit.sqlite3")
+        self.assertTrue(ledger.initialize(config, tuple(Group)).ok)
+        decision = Engine(config, ledger)._target_decision(
+            Group.HOLD, event, Decision(Group.HOLD, event.id, "TARGET", "TEST_TARGET", Decimal("1"))
+        )
+
+        self.assertEqual(decision.reason, "INFEASIBLE_LIMIT_EXCEEDED")
+        self.assertEqual(ledger.open_intents(config.run_id, Group.HOLD), ())
+        ledger.close()
+
+    def test_target_buy_is_clamped_to_instrument_maximum_quantity(self):
+        config = load_config(POLICY, Mode.BACKTEST, "maximum-fit", "synthetic-btc-jpy-v1").value
+        config = replace(
+            config,
+            rules=replace(config.rules, min_qty=Decimal("1"), qty_step=Decimal("1"), max_qty=Decimal("5")),
+            policy=replace(
+                config.policy,
+                max_order_jpy=Decimal("10000"),
+                max_exposure_jpy=Decimal("10000"),
+                max_slippage_bps=Decimal("0"),
+            ),
+        )
+        event = replace(
+            EVENTS[0],
+            bid=Decimal("999"),
+            ask=Decimal("1000"),
+            bid_qty=Decimal("20"),
+            ask_qty=Decimal("20"),
+            close=Decimal("1000"),
+        )
+        ledger = Ledger(self.directory / "maximum-fit.sqlite3")
+        self.assertTrue(ledger.initialize(config, tuple(Group)).ok)
+        decision = Engine(config, ledger)._target_decision(
+            Group.HOLD, event, Decision(Group.HOLD, event.id, "TARGET", "TEST_TARGET", Decimal("1"))
+        )
+
+        self.assertEqual(decision.reason, "TEST_TARGET")
+        self.assertEqual(ledger.open_intents(config.run_id, Group.HOLD)[0].qty, Decimal("5"))
+        ledger.close()
+
     def test_restart_does_not_duplicate_fills_or_capital(self):
         db = self.directory / "restart.sqlite3"
         ledger, _ = self._run(Mode.BACKTEST, "restart", db)
@@ -193,6 +360,57 @@ class EngineTests(unittest.TestCase):
 
         self._assert_interrupted_event_halts_on_restart("crash-after-decision", interrupt)
 
+    def _assert_direct_step_halts_incomplete_checkpoint(self, suffix, reuse_engine, same_event):
+        db = self.directory / f"direct-step-{suffix}.sqlite3"
+        run_id = f"direct-step-{suffix}"
+        config = load_config(POLICY, Mode.BACKTEST, run_id, "synthetic-btc-jpy-v1").value
+        ledger = Ledger(db)
+        self.assertTrue(ledger.initialize(config, tuple(Group)).ok)
+        engine = Engine(config, ledger)
+        record_decision = ledger.record_decision
+
+        def interrupt_on_hold(decision_run_id, decision):
+            if decision.group is Group.HOLD:
+                raise RuntimeError("injected interruption")
+            return record_decision(decision_run_id, decision)
+
+        ledger.record_decision = interrupt_on_hold
+        with self.assertRaisesRegex(RuntimeError, "injected interruption"):
+            engine.step(EVENTS[0])
+        before = (
+            ledger.fills(run_id),
+            ledger.decisions(run_id),
+            ledger.equity_points(run_id, Group.HOLD),
+        )
+        ledger.close()
+
+        ledger = Ledger(db)
+        resumed = engine if reuse_engine else Engine(config, ledger)
+        if reuse_engine:
+            resumed.ledger = ledger
+            resumed.broker.ledger = ledger
+        event = EVENTS[0] if same_event else EVENTS[1]
+        result = resumed.step(event)
+
+        self.assertFalse(result.ok)
+        self.assertEqual(ledger.state(run_id), RuntimeState.HALTED_RECONCILIATION)
+        self.assertEqual(
+            (ledger.fills(run_id), ledger.decisions(run_id), ledger.equity_points(run_id, Group.HOLD)),
+            before,
+        )
+        ledger.close()
+
+    def test_direct_step_halts_incomplete_checkpoint_on_same_and_new_engines(self):
+        cases = (
+            ("same-engine-same-event", True, True),
+            ("same-engine-later-event", True, False),
+            ("new-engine-same-event", False, True),
+            ("new-engine-later-event", False, False),
+        )
+        for suffix, reuse_engine, same_event in cases:
+            with self.subTest(suffix=suffix):
+                self._assert_direct_step_halts_incomplete_checkpoint(suffix, reuse_engine, same_event)
+
     def test_restart_after_committed_fill_halts_without_reapplying_fill(self):
         db = self.directory / "crash-after-fill.sqlite3"
         config = load_config(POLICY, Mode.BACKTEST, "crash-after-fill", "synthetic-btc-jpy-v1").value
@@ -241,6 +459,53 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(ledger.fills("bad-restart"), before)
         self.assertEqual(ledger.state("bad-restart"), RuntimeState.HALTED_RECONCILIATION)
         ledger.close()
+
+    def test_restart_with_changed_frozen_rules_halts_without_reapplying_history(self):
+        db = self.directory / "changed-rules.sqlite3"
+        config = load_config(POLICY, Mode.BACKTEST, "changed-rules", "synthetic-btc-jpy-v1").value
+        ledger = Ledger(db)
+        self.assertTrue(ledger.initialize(config, tuple(Group)).ok)
+        self.assertTrue(Engine(config, ledger).run(EVENTS, frozen_rules=config.rules).ok)
+        fills = ledger.fills(config.run_id)
+        balances = {group: ledger.portfolio(config.run_id, group) for group in Group}
+        self.assertEqual(ledger.identity(config.run_id)["dataset_digest"],
+                         dataset_digest(EVENTS, config.rules))
+        ledger.close()
+
+        ledger = Ledger(db)
+        changed_rules = replace(config.rules, taker_rate=Decimal("0.002"))
+        result = Engine(config, ledger).run(EVENTS, frozen_rules=changed_rules)
+
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, "CONFLICT")
+        self.assertEqual(ledger.state(config.run_id), RuntimeState.HALTED_RECONCILIATION)
+        self.assertEqual(ledger.fills(config.run_id), fills)
+        self.assertEqual(
+            {group: ledger.portfolio(config.run_id, group) for group in Group}, balances
+        )
+        ledger.close()
+
+    def test_frozen_minimum_fee_and_source_mismatches_durably_halt(self):
+        config = load_config(POLICY, Mode.BACKTEST, "frozen-mismatch", "synthetic-btc-jpy-v1").value
+        variants = (
+            ("minimum", replace(config.rules, min_qty=Decimal("0.0002"))),
+            ("fee", replace(config.rules, taker_rate=Decimal("0.002"))),
+            ("source", replace(config.rules, source_id="other-synthetic-source")),
+        )
+        for name, frozen_rules in variants:
+            with self.subTest(name=name):
+                run_id = f"frozen-mismatch-{name}"
+                run_config = replace(config, run_id=run_id)
+                ledger = Ledger(self.directory / f"{run_id}.sqlite3")
+                self.assertTrue(ledger.initialize(run_config, tuple(Group)).ok)
+
+                result = Engine(run_config, ledger).run(EVENTS, frozen_rules=frozen_rules)
+
+                self.assertFalse(result.ok)
+                self.assertEqual(result.code, "CONFLICT")
+                self.assertEqual(ledger.state(run_id), RuntimeState.HALTED_RECONCILIATION)
+                self.assertEqual(ledger.fills(run_id), ())
+                ledger.close()
 
     def test_pause_resume_guard(self):
         db = self.directory / "pause.sqlite3"

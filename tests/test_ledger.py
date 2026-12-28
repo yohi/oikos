@@ -1,5 +1,6 @@
 import tempfile
 import unittest
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -179,6 +180,55 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(self.ledger.state(CONFIG.run_id), RuntimeState.PAPER_PAUSED)
         self.assertTrue(self.ledger.set_state(CONFIG.run_id, RuntimeState.PAPER_ACTIVE, "owner resume").ok)
         self.assertEqual(self.ledger.state(CONFIG.run_id), RuntimeState.PAPER_ACTIVE)
+
+    def test_stale_resume_cannot_overwrite_config_mismatch_halt(self):
+        self.assertTrue(self.ledger.set_state(CONFIG.run_id, RuntimeState.PAPER_PAUSED, "owner pause").ok)
+        other = Ledger(self.db)
+        changed = replace(CONFIG, dataset_id="changed-dataset")
+        original_transaction = self.ledger.transaction
+        injected = False
+
+        @contextmanager
+        def halt_before_resume_transaction():
+            nonlocal injected
+            if not injected:
+                injected = True
+                mismatch = other.initialize(changed, tuple(Group))
+                self.assertFalse(mismatch.ok)
+            with original_transaction() as db:
+                yield db
+
+        self.ledger.transaction = halt_before_resume_transaction
+        result = self.ledger.set_state(CONFIG.run_id, RuntimeState.PAPER_ACTIVE, "stale resume")
+
+        self.assertTrue(injected)
+        self.assertFalse(result.ok)
+        self.assertEqual(self.ledger.state(CONFIG.run_id), RuntimeState.HALTED_RECONCILIATION)
+        self.assertEqual(self.ledger.state_reason(CONFIG.run_id), "run config identity mismatch")
+        other.close()
+
+    def test_resume_halts_on_incomplete_checkpoint(self):
+        applied = self.ledger.apply_event(CONFIG.run_id, Group.HOLD, EVENTS[0], (), ())
+        self.assertTrue(applied.ok, applied)
+        self.assertTrue(self.ledger.set_state(CONFIG.run_id, RuntimeState.PAPER_PAUSED, "pause").ok)
+
+        result = self.ledger.set_state(CONFIG.run_id, RuntimeState.PAPER_ACTIVE, "resume")
+
+        self.assertFalse(result.ok)
+        self.assertEqual(self.ledger.state(CONFIG.run_id), RuntimeState.HALTED_RECONCILIATION)
+        self.assertIn("incomplete checkpoint", self.ledger.state_reason(CONFIG.run_id))
+
+    def test_config_mismatch_does_not_replace_existing_data_halt(self):
+        self.assertTrue(
+            self.ledger.set_state(CONFIG.run_id, RuntimeState.HALTED_DATA, "original data halt").ok
+        )
+        changed = replace(CONFIG, dataset_id="changed-dataset")
+
+        result = self.ledger.initialize(changed, tuple(Group))
+
+        self.assertFalse(result.ok)
+        self.assertEqual(self.ledger.state(CONFIG.run_id), RuntimeState.HALTED_DATA)
+        self.assertEqual(self.ledger.state_reason(CONFIG.run_id), "original data halt")
 
     def test_reapplying_current_runtime_state_is_idempotent(self):
         self.assertTrue(self.ledger.set_state(CONFIG.run_id, RuntimeState.PAPER_ACTIVE, "already active").ok)

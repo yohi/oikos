@@ -206,10 +206,7 @@ class Ledger:
                 row = db.execute("SELECT config_digest FROM run WHERE run_id=?", (config.run_id,)).fetchone()
                 if row:
                     if row["config_digest"] != digest:
-                        db.execute(
-                            "UPDATE run SET runtime_state=?, state_reason=? WHERE run_id=?",
-                            (RuntimeState.HALTED_RECONCILIATION.value, "run config identity mismatch", config.run_id),
-                        )
+                        self._halt(db, config.run_id, "run config identity mismatch")
                         return Result(None, "CONFLICT", "run_id already bound to different immutable config")
                     existing = {
                         item["group_id"]
@@ -696,40 +693,49 @@ class Ledger:
     def reconcile(self, run_id: str) -> Result[None]:
         try:
             with self.transaction() as db:
-                groups = db.execute("SELECT group_id,cash,inventory FROM portfolio WHERE run_id=?", (run_id,)).fetchall()
-                if not groups:
-                    return Result(None, "INVALID_INPUT", "unknown run")
-                for group_row in groups:
-                    result = self._reconcile_group(db, run_id, group_row)
-                    if not result.ok:
-                        return result
-                result = self._reconcile_checkpoints(db, run_id)
-                if not result.ok:
-                    return result
-                return Result(None)
+                return self._reconcile_in_transaction(db, run_id)
         except (sqlite3.Error, ValueError) as exc:
             return Result(None, "HALTED", str(exc))
+
+    def _reconcile_in_transaction(
+        self, db: sqlite3.Connection, run_id: str
+    ) -> Result[None]:
+        groups = db.execute(
+            "SELECT group_id,cash,inventory FROM portfolio WHERE run_id=?", (run_id,)
+        ).fetchall()
+        if not groups:
+            return Result(None, "INVALID_INPUT", "unknown run")
+        for group_row in groups:
+            result = self._reconcile_group(db, run_id, group_row)
+            if not result.ok:
+                return result
+        return self._reconcile_checkpoints(db, run_id)
 
     def verify_event_completion(self, run_id: str) -> Result[None]:
         try:
             with self.transaction() as db:
-                incomplete = db.execute(
-                    "SELECT c.group_id,c.event_id FROM event_checkpoint c "
-                    "LEFT JOIN decision d ON d.run_id=c.run_id AND d.group_id=c.group_id "
-                    "AND d.event_id=c.event_id "
-                    "LEFT JOIN equity_snapshot e ON e.run_id=c.run_id AND e.group_id=c.group_id "
-                    "AND e.event_id=c.event_id "
-                    "WHERE c.run_id=? AND (d.event_id IS NULL OR e.event_id IS NULL) "
-                    "ORDER BY c.group_id LIMIT 1",
-                    (run_id,),
-                ).fetchone()
-                if incomplete is None:
-                    return Result(None)
-                reason = f"incomplete checkpoint for {incomplete['group_id']}:{incomplete['event_id']}"
-                self._halt(db, run_id, reason)
-                return Result(None, "HALTED", reason)
+                return self._verify_event_completion_in_transaction(db, run_id)
         except sqlite3.Error as exc:
             return Result(None, "HALTED", str(exc))
+
+    def _verify_event_completion_in_transaction(
+        self, db: sqlite3.Connection, run_id: str
+    ) -> Result[None]:
+        incomplete = db.execute(
+            "SELECT c.group_id,c.event_id FROM event_checkpoint c "
+            "LEFT JOIN decision d ON d.run_id=c.run_id AND d.group_id=c.group_id "
+            "AND d.event_id=c.event_id "
+            "LEFT JOIN equity_snapshot e ON e.run_id=c.run_id AND e.group_id=c.group_id "
+            "AND e.event_id=c.event_id "
+            "WHERE c.run_id=? AND (d.event_id IS NULL OR e.event_id IS NULL) "
+            "ORDER BY c.group_id LIMIT 1",
+            (run_id,),
+        ).fetchone()
+        if incomplete is None:
+            return Result(None)
+        reason = f"incomplete checkpoint for {incomplete['group_id']}:{incomplete['event_id']}"
+        self._halt(db, run_id, reason)
+        return Result(None, "HALTED", reason)
 
     def _reconcile_group(
         self, db: sqlite3.Connection, run_id: str, group_row: dict[str, object]
@@ -839,24 +845,33 @@ class Ledger:
         return row["state_reason"]
 
     def set_state(self, run_id: str, state: RuntimeState, reason: str) -> Result[None]:
-        row = self.connection.execute(_RUN_STATE_SELECT, (run_id,)).fetchone()
-        if row is None:
-            return Result(None, "INVALID_INPUT", "unknown run")
-        current = RuntimeState(row["runtime_state"])
-        if state is current:
-            return Result(None)
-        validation = self._state_transition_error(current, state)
-        if validation is not None:
-            return validation
-        if state is RuntimeState.PAPER_ACTIVE and current is RuntimeState.PAPER_PAUSED:
-            reconciled = self.reconcile(run_id)
-            if not reconciled.ok:
-                return reconciled
         try:
             with self.transaction() as db:
-                run_row = db.execute("SELECT config_json FROM run WHERE run_id=?", (run_id,)).fetchone()
-                db.execute("UPDATE run SET runtime_state=?,state_reason=? WHERE run_id=?",
-                           (state.value, reason, run_id))
+                run_row = db.execute(
+                    "SELECT runtime_state,config_json FROM run WHERE run_id=?", (run_id,)
+                ).fetchone()
+                if run_row is None:
+                    return Result(None, "INVALID_INPUT", "unknown run")
+                current = RuntimeState(run_row["runtime_state"])
+                if state is current:
+                    return Result(None)
+                validation = self._state_transition_error(current, state)
+                if validation is not None:
+                    return validation
+                if state is RuntimeState.PAPER_ACTIVE and current is RuntimeState.PAPER_PAUSED:
+                    reconciled = self._reconcile_in_transaction(db, run_id)
+                    if not reconciled.ok:
+                        return reconciled
+                    complete = self._verify_event_completion_in_transaction(db, run_id)
+                    if not complete.ok:
+                        return complete
+                cursor = db.execute(
+                    "UPDATE run SET runtime_state=?,state_reason=? "
+                    "WHERE run_id=? AND runtime_state=?",
+                    (state.value, reason, run_id, current.value),
+                )
+                if cursor.rowcount != 1:
+                    return Result(None, "CONFLICT", "run state changed during transition")
                 cancel_on_pause = json.loads(run_row["config_json"])["policy"]["cancel_on_pause"]
                 if state is RuntimeState.PAPER_PAUSED and cancel_on_pause:
                     self._cancel_open_orders(db, run_id)
@@ -898,5 +913,14 @@ class Ledger:
 
     @staticmethod
     def _halt(db: sqlite3.Connection, run_id: str, reason: str) -> None:
-        db.execute("UPDATE run SET runtime_state=?,state_reason=? WHERE run_id=?",
-                   (RuntimeState.HALTED_RECONCILIATION.value, reason, run_id))
+        db.execute(
+            "UPDATE run SET runtime_state=?,state_reason=? WHERE run_id=? "
+            "AND runtime_state NOT IN (?,?)",
+            (
+                RuntimeState.HALTED_RECONCILIATION.value,
+                reason,
+                run_id,
+                RuntimeState.HALTED_DATA.value,
+                RuntimeState.HALTED_RECONCILIATION.value,
+            ),
+        )

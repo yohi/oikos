@@ -6,7 +6,7 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from .data import frozen_dataset_id, load_config, load_frozen
+from .data import load_config, load_frozen_dataset
 from .domain import Group, Mode, RuntimeState
 from .engine import Engine
 from .ledger import Ledger
@@ -61,14 +61,11 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _run_simulation(args: argparse.Namespace) -> int:
-    events = load_frozen(args.data)
-    if not events.ok:
-        return _error("INVALID_INPUT", events.reason or "invalid frozen dataset")
-    dataset = frozen_dataset_id(args.data)
+    dataset = load_frozen_dataset(args.data)
     if not dataset.ok or dataset.value is None:
-        return _error("INVALID_INPUT", dataset.reason or "invalid dataset identity")
+        return _error(dataset.code, dataset.reason or "invalid frozen dataset")
     mode = Mode.BACKTEST if args.command == "backtest" else Mode.REPLAY
-    config = load_config(args.policy, mode, args.run_id, dataset.value)
+    config = load_config(args.policy, mode, args.run_id, dataset.value.dataset_id)
     if not config.ok or config.value is None:
         return _error("INVALID_INPUT", config.reason or "invalid policy")
     try:
@@ -79,7 +76,9 @@ def _run_simulation(args: argparse.Namespace) -> int:
         initialized = ledger.initialize(config.value, tuple(Group))
         if not initialized.ok:
             return _error(initialized.code, initialized.reason or "cannot initialize run")
-        result = Engine(config.value, ledger).run(events.value)
+        result = Engine(config.value, ledger).run(
+            dataset.value.events, frozen_rules=dataset.value.rules
+        )
         if not result.ok:
             return _error(result.code, result.reason or "simulation failed")
         sys.stdout.write(render_json(build(ledger, args.run_id, {})))

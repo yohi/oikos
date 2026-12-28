@@ -4,6 +4,7 @@ import json
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from typing import Any, Mapping
 
+from .broker import modeled_price
 from .domain import Fill, Group, Portfolio, Side
 from .ledger import Ledger
 
@@ -74,18 +75,15 @@ def _exit_mark(
     snapshot = ledger.latest_snapshot(run_id, group)
     if snapshot is None:
         return None, None
-    if snapshot.bid is not None:
-        mark = snapshot.bid * (Decimal(1) - Decimal(policy["max_slippage_bps"]) / Decimal("10000"))
-    elif snapshot.close is not None:
-        discount = (
-            Decimal(policy["candle_spread_bps"]) / Decimal("20000")
-            + Decimal(policy["max_slippage_bps"]) / Decimal("10000")
-        )
-        mark = snapshot.close * (Decimal(1) - discount)
-    else:
+    mark = modeled_price(
+        snapshot,
+        Side.SELL,
+        candle_spread_bps=Decimal(policy["candle_spread_bps"]),
+        slippage_bps=Decimal(policy["max_slippage_bps"]),
+        price_step=Decimal(rules["price_step"]),
+    )
+    if mark is None:
         return None, None
-    step = Decimal(rules["price_step"])
-    mark = (mark / step).to_integral_value(rounding=ROUND_FLOOR) * step
     return mark, _exit_value(portfolio.inventory, mark, Decimal(rules["taker_rate"]))
 
 

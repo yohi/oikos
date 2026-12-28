@@ -16,6 +16,30 @@ def _jpy(value: Decimal, rounding: str) -> Decimal:
     return value.quantize(Decimal("1"), rounding=rounding)
 
 
+def modeled_price(
+    snapshot: Snapshot,
+    side: Side,
+    *,
+    candle_spread_bps: Decimal,
+    slippage_bps: Decimal,
+    price_step: Decimal,
+) -> Decimal | None:
+    if snapshot.bid is not None and snapshot.ask is not None:
+        quote = snapshot.ask if side is Side.BUY else snapshot.bid
+    elif snapshot.close is not None and snapshot.closed:
+        half_spread = candle_spread_bps / Decimal("20000")
+        quote = snapshot.close * (
+            Decimal(1) + half_spread if side is Side.BUY else Decimal(1) - half_spread
+        )
+    else:
+        return None
+    slippage = slippage_bps / Decimal("10000")
+    quote *= Decimal(1) + slippage if side is Side.BUY else Decimal(1) - slippage
+    return _round_step(
+        quote, price_step, ROUND_CEILING if side is Side.BUY else ROUND_FLOOR
+    )
+
+
 class Broker:
     def __init__(self, ledger: Ledger, config: RunConfig):
         self.ledger = ledger
@@ -38,19 +62,24 @@ class Broker:
         if snapshot.close is None or not snapshot.closed:
             return None
         half_spread = self.config.policy.candle_spread_bps / Decimal("20000")
-        return snapshot.close * (Decimal(1) + half_spread if side is Side.BUY else Decimal(1) - half_spread)
+        return snapshot.close * (
+            Decimal(1) + half_spread if side is Side.BUY else Decimal(1) - half_spread
+        )
 
     def _price(self, snapshot: Snapshot, side: Side, *, apply_slippage: bool) -> Decimal | None:
+        if apply_slippage:
+            return modeled_price(
+                snapshot,
+                side,
+                candle_spread_bps=self.config.policy.candle_spread_bps,
+                slippage_bps=self.config.policy.max_slippage_bps,
+                price_step=self.config.rules.price_step,
+            )
         quote = self._quote(snapshot, side)
         if quote is None:
             return None
-        if apply_slippage:
-            bps = self.config.policy.max_slippage_bps / Decimal("10000")
-            quote *= Decimal(1) + bps if side is Side.BUY else Decimal(1) - bps
         return _round_step(
-            quote,
-            self.config.rules.price_step,
-            ROUND_CEILING if side is Side.BUY else ROUND_FLOOR,
+            quote, self.config.rules.price_step, ROUND_CEILING if side is Side.BUY else ROUND_FLOOR
         )
 
     def _capacity(self, snapshot: Snapshot, side: Side) -> Decimal:
@@ -63,6 +92,55 @@ class Broker:
         if raw < 0:
             return -_jpy(abs(raw), ROUND_FLOOR)
         return _jpy(raw, ROUND_CEILING)
+
+    def target_buy_qty(
+        self, group: Group, desired_qty: Decimal, price: Decimal
+    ) -> Result[Decimal]:
+        rules = self.config.rules
+        portfolio = self.ledger.portfolio(self.config.run_id, group)
+        free_cash = portfolio.cash - portfolio.reserved_cash
+        max_qty = _round_step(min(desired_qty, rules.max_qty), rules.qty_step, ROUND_FLOOR)
+        min_step_qty = _round_step(rules.min_qty, rules.qty_step, ROUND_CEILING)
+
+        def fits_upper_limits(qty: Decimal) -> bool:
+            notional = _jpy(qty * price, ROUND_CEILING)
+            cost = notional + max(Decimal(0), self._fee(qty, price))
+            exposure = portfolio.inventory * price + notional
+            return (
+                notional <= self.config.policy.max_order_jpy
+                and exposure <= self.config.policy.max_exposure_jpy
+                and cost <= free_cash
+            )
+
+        min_qty = min_step_qty
+        if min_qty > max_qty:
+            return Result(None, "NO_TRADE", "target is below minimum quantity")
+        if _jpy(max_qty * price, ROUND_CEILING) < rules.min_notional:
+            return Result(None, "NO_TRADE", "target is below minimum quantity or notional")
+        if not fits_upper_limits(min_qty):
+            notional = _jpy(min_qty * price, ROUND_CEILING)
+            cost = notional + max(Decimal(0), self._fee(min_qty, price))
+            if notional > self.config.policy.max_order_jpy or (
+                portfolio.inventory * price + notional > self.config.policy.max_exposure_jpy
+            ):
+                return Result(None, "LIMIT_EXCEEDED", "minimum target quantity exceeds a risk cap")
+            if cost > free_cash:
+                return Result(None, "INSUFFICIENT_BALANCE", "free cash cannot fund minimum target quantity")
+            return Result(None, "NO_TRADE", "minimum target quantity is not executable")
+
+        units = int(max_qty / rules.qty_step)
+        low, high = int(min_qty / rules.qty_step), units
+        while low < high:
+            midpoint = (low + high + 1) // 2
+            qty = Decimal(midpoint) * rules.qty_step
+            if fits_upper_limits(qty):
+                low = midpoint
+            else:
+                high = midpoint - 1
+        fitted_qty = Decimal(low) * rules.qty_step
+        if _jpy(fitted_qty * price, ROUND_CEILING) < rules.min_notional:
+            return Result(None, "NO_TRADE", "target is below minimum notional")
+        return Result(fitted_qty)
 
     def _validate_submission(self, intent: OrderIntent, observed: Snapshot) -> Result[None]:
         rules = self.config.rules

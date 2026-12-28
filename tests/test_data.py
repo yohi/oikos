@@ -7,7 +7,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from oikos.clock import SimulationClock
-from oikos.data import dataset_digest, load_config, load_frozen
+from oikos.data import dataset_digest, load_config, load_frozen, load_frozen_dataset
 from oikos.domain import Mode
 
 
@@ -57,6 +57,45 @@ class FrozenDataTests(unittest.TestCase):
             "c0d77b28953e66523c6142f80841aa703f618ed00451e043afd7239bb99968b8",
         )
         self.assertEqual(len(dataset_digest(events)), 64)
+
+    def test_frozen_dataset_retains_rules_and_binds_them_into_digest(self):
+        loaded = load_frozen_dataset(MARKET)
+
+        self.assertTrue(loaded.ok, loaded)
+        self.assertEqual(loaded.value.rules.source_id, "synthetic-fixture-only")
+        config = load_config(POLICY, Mode.BACKTEST, "rules-bind", loaded.value.dataset_id).value
+        self.assertEqual(loaded.value.rules, config.rules)
+        changed_rules = replace(loaded.value.rules, taker_rate=Decimal("0.002"))
+        self.assertNotEqual(
+            dataset_digest(loaded.value.events, loaded.value.rules),
+            dataset_digest(loaded.value.events, changed_rules),
+        )
+
+    def test_frozen_rules_must_be_effective_by_observation_availability(self):
+        raw = json.loads(MARKET.read_text(encoding="utf-8"))
+        raw["rules"]["effective_at"] = "2026-12-06T00:00:02Z"
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            path = Path(directory) / "future-rules.json"
+            path.write_text(json.dumps(raw), encoding="utf-8")
+
+            result = load_frozen_dataset(path)
+
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, "INVALID_INPUT")
+        self.assertIn("effective", result.reason or "")
+
+    def test_frozen_policy_rule_differences_are_detectable(self):
+        loaded = load_frozen_dataset(MARKET)
+        config = load_config(POLICY, Mode.BACKTEST, "rules-differ", loaded.value.dataset_id).value
+        variants = (
+            replace(loaded.value.rules, min_qty=Decimal("0.0002")),
+            replace(loaded.value.rules, taker_rate=Decimal("0.002")),
+            replace(loaded.value.rules, source_id="other-synthetic-source"),
+        )
+
+        for frozen_rules in variants:
+            with self.subTest(frozen_rules=frozen_rules):
+                self.assertNotEqual(frozen_rules, config.rules)
 
     def test_future_unclosed_and_stale_rejected_without_clock_advance(self):
         events = load_frozen(MARKET).value
