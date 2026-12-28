@@ -32,6 +32,7 @@ class Engine:
                                      max_age_seconds=config.policy.max_age_seconds)
         self._history: list[Snapshot] = []
         self._by_id: dict[str, Snapshot] = {}
+        self._active_frozen_rules: InstrumentRules | None = None
 
     def run(
         self, events: Iterable[Snapshot], frozen_rules: InstrumentRules | None = None
@@ -40,34 +41,49 @@ class Engine:
         if not frozen:
             return Result(None, "INVALID_INPUT", "no market observations")
         rules = self.config.rules if frozen_rules is None else frozen_rules
-        if rules != self.config.rules:
+        if frozen_rules is not None and frozen_rules != self.config.rules:
             reason = "frozen instrument rules differ from policy instrument rules"
             self.ledger.set_state(self.config.run_id, RuntimeState.HALTED_RECONCILIATION, reason)
             return Result(None, "CONFLICT", reason)
+        for event in frozen:
+            rejected = self._validate_rule_time(event, rules)
+            if rejected is not None:
+                return rejected
         reconciled = self.ledger.reconcile(self.config.run_id)
         if not reconciled.ok:
             return reconciled
         complete = self.ledger.verify_event_completion(self.config.run_id)
         if not complete.ok:
             return complete
-        identity = self.ledger.set_dataset_digest(
-            self.config.run_id, dataset_digest(frozen, rules)
-        )
+        digest = dataset_digest(frozen) if frozen_rules is None else dataset_digest(frozen, rules)
+        identity = self.ledger.set_dataset_digest(self.config.run_id, digest)
         if not identity.ok:
             return identity
+        self._active_frozen_rules = frozen_rules
         for event in frozen:
-            result = self.step(event)
+            result = self.step(event, frozen_rules=frozen_rules)
             if not result.ok:
                 return result
         return Result(None)
 
-    def step(self, event: Snapshot) -> Result[None]:
+    def step(
+        self, event: Snapshot, frozen_rules: InstrumentRules | None = None
+    ) -> Result[None]:
+        rules = frozen_rules or self._active_frozen_rules or self.config.rules
+        rejected = self._validate_rule_identity(rules)
+        if rejected is not None:
+            return rejected
+        rejected = self._validate_rule_time(event, rules)
+        if rejected is not None:
+            return rejected
         complete = self.ledger.verify_event_completion(self.config.run_id)
         if not complete.ok:
             return complete
-        rejected = self._validate_event(event)
+        rejected = self._validate_event(event, rules)
         if rejected is not None:
             return rejected
+        if frozen_rules is not None:
+            self._active_frozen_rules = frozen_rules
         self._by_id[event.id] = event
         self._history.append(event)
         state = self.ledger.state(self.config.run_id)
@@ -82,7 +98,33 @@ class Engine:
                 return result
         return Result(None)
 
-    def _validate_event(self, event: Snapshot) -> Result[None] | None:
+    def _validate_rule_identity(self, rules: InstrumentRules) -> Result[None] | None:
+        if rules == self.config.rules:
+            return None
+        reason = "frozen instrument rules differ from policy instrument rules"
+        self.ledger.set_state(
+            self.config.run_id, RuntimeState.HALTED_RECONCILIATION, reason
+        )
+        return Result(None, "CONFLICT", reason)
+
+    def _validate_rule_time(
+        self, event: Snapshot, rules: InstrumentRules
+    ) -> Result[None] | None:
+        if rules.effective_at <= event.available_at:
+            return None
+        reason = "instrument rules are not effective by observation availability"
+        self.ledger.set_state(self.config.run_id, RuntimeState.HALTED_DATA, reason)
+        return Result(None, "INVALID_INPUT", reason)
+
+    def _validate_event(
+        self, event: Snapshot, rules: InstrumentRules
+    ) -> Result[None] | None:
+        rejected = self._validate_rule_identity(rules)
+        if rejected is not None:
+            return rejected
+        rejected = self._validate_rule_time(event, rules)
+        if rejected is not None:
+            return rejected
         prior = self._by_id.get(event.id)
         if prior is not None:
             if prior == event:

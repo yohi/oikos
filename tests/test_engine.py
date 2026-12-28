@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 from dataclasses import replace
+from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -506,6 +507,171 @@ class EngineTests(unittest.TestCase):
                 self.assertEqual(ledger.state(run_id), RuntimeState.HALTED_RECONCILIATION)
                 self.assertEqual(ledger.fills(run_id), ())
                 ledger.close()
+
+    def test_run_rejects_rules_effective_one_second_after_first_event(self):
+        config = load_config(POLICY, Mode.BACKTEST, "future-rules-run", "synthetic-btc-jpy-v1").value
+        future_rules = replace(
+            config.rules,
+            effective_at=EVENTS[0].available_at + timedelta(seconds=1),
+        )
+        config = replace(config, rules=future_rules)
+        ledger = Ledger(self.directory / "future-rules-run.sqlite3")
+        self.assertTrue(ledger.initialize(config, tuple(Group)).ok)
+        engine = Engine(config, ledger)
+        initial_clock = engine.clock.now
+
+        result = engine.run(EVENTS[:2], frozen_rules=future_rules)
+
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, "INVALID_INPUT")
+        self.assertEqual(ledger.state(config.run_id), RuntimeState.HALTED_DATA)
+        self.assertIsNone(ledger.identity(config.run_id)["dataset_digest"])
+        self.assertEqual(ledger.fills(config.run_id), ())
+        self.assertEqual(ledger.decisions(config.run_id), ())
+        self.assertEqual(ledger.equity_points(config.run_id, Group.HOLD), ())
+        self.assertEqual(
+            ledger.connection.execute(
+                "SELECT COUNT(*) AS n FROM market_snapshot WHERE run_id=?", (config.run_id,)
+            ).fetchone()["n"],
+            0,
+        )
+        self.assertEqual(engine._history, [])
+        self.assertEqual(engine.clock.now, initial_clock)
+        self.assertEqual(engine._by_id, {})
+        for group in Group:
+            self.assertIsNone(ledger.checkpoint(config.run_id, group))
+        ledger.close()
+
+    def test_run_preflights_every_event_before_processing_first_event(self):
+        config = load_config(POLICY, Mode.BACKTEST, "preflight-rules-run", "synthetic-btc-jpy-v1").value
+        late_event = replace(
+            EVENTS[0],
+            event_at=EVENTS[0].event_at + timedelta(seconds=9),
+            available_at=EVENTS[0].available_at + timedelta(seconds=9),
+            ingested_at=EVENTS[0].ingested_at + timedelta(seconds=9),
+        )
+        early_event = replace(
+            EVENTS[1],
+            event_at=EVENTS[0].event_at,
+            available_at=EVENTS[0].available_at,
+            ingested_at=EVENTS[0].ingested_at,
+        )
+        future_rules = replace(
+            config.rules,
+            effective_at=EVENTS[0].available_at + timedelta(seconds=5),
+        )
+        config = replace(config, rules=future_rules)
+        ledger = Ledger(self.directory / "preflight-rules-run.sqlite3")
+        self.assertTrue(ledger.initialize(config, tuple(Group)).ok)
+        engine = Engine(config, ledger)
+
+        result = engine.run((late_event, early_event), frozen_rules=future_rules)
+
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, "INVALID_INPUT")
+        self.assertEqual(ledger.fills(config.run_id), ())
+        self.assertEqual(ledger.decisions(config.run_id), ())
+        self.assertEqual(engine._history, [])
+        self.assertEqual(
+            ledger.connection.execute(
+                "SELECT COUNT(*) AS n FROM market_snapshot WHERE run_id=?", (config.run_id,)
+            ).fetchone()["n"],
+            0,
+        )
+        ledger.close()
+
+    def test_direct_step_rejects_future_policy_rules_without_processing_event(self):
+        config = load_config(POLICY, Mode.BACKTEST, "future-rules-step", "synthetic-btc-jpy-v1").value
+        future_rules = replace(
+            config.rules,
+            effective_at=EVENTS[0].available_at + timedelta(seconds=1),
+        )
+        config = replace(config, rules=future_rules)
+        ledger = Ledger(self.directory / "future-rules-step.sqlite3")
+        self.assertTrue(ledger.initialize(config, tuple(Group)).ok)
+        engine = Engine(config, ledger)
+        initial_clock = engine.clock.now
+
+        result = engine.step(EVENTS[0])
+
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, "INVALID_INPUT")
+        self.assertEqual(ledger.state(config.run_id), RuntimeState.HALTED_DATA)
+        self.assertEqual(ledger.fills(config.run_id), ())
+        self.assertEqual(ledger.decisions(config.run_id), ())
+        self.assertEqual(ledger.equity_points(config.run_id, Group.HOLD), ())
+        self.assertEqual(engine._history, [])
+        self.assertEqual(engine.clock.now, initial_clock)
+        self.assertEqual(ledger.checkpoint(config.run_id, Group.HOLD), None)
+        ledger.close()
+
+    def test_direct_step_rejects_explicit_future_rules_without_processing_event(self):
+        config = load_config(POLICY, Mode.BACKTEST, "future-explicit-step", "synthetic-btc-jpy-v1").value
+        future_rules = replace(
+            config.rules,
+            effective_at=EVENTS[0].available_at + timedelta(seconds=1),
+        )
+        config = replace(config, rules=future_rules)
+        ledger = Ledger(self.directory / "future-explicit-step.sqlite3")
+        self.assertTrue(ledger.initialize(config, tuple(Group)).ok)
+        engine = Engine(config, ledger)
+
+        result = engine.step(EVENTS[0], frozen_rules=future_rules)
+
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, "INVALID_INPUT")
+        self.assertEqual(ledger.state(config.run_id), RuntimeState.HALTED_DATA)
+        self.assertEqual(ledger.fills(config.run_id), ())
+        self.assertEqual(ledger.decisions(config.run_id), ())
+        self.assertEqual(engine._history, [])
+        ledger.close()
+
+    def test_direct_step_accepts_explicit_rules_at_available_time_boundary(self):
+        config = load_config(POLICY, Mode.BACKTEST, "boundary-rules-step", "synthetic-btc-jpy-v1").value
+        boundary_rules = replace(config.rules, effective_at=EVENTS[0].available_at)
+        config = replace(config, rules=boundary_rules)
+        ledger = Ledger(self.directory / "boundary-rules-step.sqlite3")
+        self.assertTrue(ledger.initialize(config, tuple(Group)).ok)
+        engine = Engine(config, ledger)
+
+        result = engine.step(EVENTS[0], frozen_rules=boundary_rules)
+
+        self.assertTrue(result.ok, result)
+        self.assertEqual(ledger.checkpoint(config.run_id, Group.HOLD), EVENTS[0].id)
+        ledger.close()
+
+    def test_run_accepts_rules_at_available_time_boundary_and_binds_digest(self):
+        config = load_config(POLICY, Mode.BACKTEST, "boundary-rules-run", "synthetic-btc-jpy-v1").value
+        boundary_rules = replace(config.rules, effective_at=EVENTS[0].available_at)
+        config = replace(config, rules=boundary_rules)
+        ledger = Ledger(self.directory / "boundary-rules-run.sqlite3")
+        self.assertTrue(ledger.initialize(config, tuple(Group)).ok)
+
+        result = Engine(config, ledger).run(EVENTS[:1], frozen_rules=boundary_rules)
+
+        self.assertTrue(result.ok, result)
+        self.assertEqual(
+            ledger.identity(config.run_id)["dataset_digest"],
+            dataset_digest(EVENTS[:1], boundary_rules),
+        )
+        ledger.close()
+
+    def test_legacy_run_without_frozen_rules_does_not_claim_rules_provenance(self):
+        config = load_config(POLICY, Mode.BACKTEST, "unattested-rules", "synthetic-btc-jpy-v1").value
+        ledger = Ledger(self.directory / "unattested-rules.sqlite3")
+        self.assertTrue(ledger.initialize(config, tuple(Group)).ok)
+
+        result = Engine(config, ledger).run(EVENTS[:1])
+
+        self.assertTrue(result.ok, result)
+        self.assertEqual(
+            ledger.identity(config.run_id)["dataset_digest"], dataset_digest(EVENTS[:1])
+        )
+        self.assertNotEqual(
+            ledger.identity(config.run_id)["dataset_digest"],
+            dataset_digest(EVENTS[:1], config.rules),
+        )
+        ledger.close()
 
     def test_pause_resume_guard(self):
         db = self.directory / "pause.sqlite3"
