@@ -243,7 +243,7 @@ def load_frozen_dataset(path: Path) -> Result[FrozenDataset]:
             raise InputError("dataset provenance must be a string mapping")
         clock_contract = _clock_contract(raw.get("clock_contract"))
         ordered = _ordered_unique_events(events)
-        if "clock_contract" in raw:
+        if clock_contract is not None:
             _validate_clock_events(ordered, clock_contract)
         saved_digest = raw.get("dataset_digest")
         digest = dataset_digest(

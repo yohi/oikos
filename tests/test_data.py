@@ -297,6 +297,22 @@ class FrozenDataTests(unittest.TestCase):
 
         self.assertEqual(result.code, "INVALID_INPUT")
 
+    def test_explicit_null_clock_contract_is_treated_as_absent(self):
+        raw = json.loads(MARKET.read_text(encoding="utf-8"))
+        raw["observations"] = raw["observations"][:2]
+        raw["observations"][1]["event_at"] = "2026-12-06T00:00:30Z"
+        raw["observations"][1]["available_at"] = "2026-12-06T00:00:31Z"
+        raw["observations"][1]["ingested_at"] = "2026-12-06T00:00:32Z"
+        raw["clock_contract"] = None
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            path = Path(directory) / "null-clock-contract.json"
+            path.write_text(json.dumps(raw), encoding="utf-8")
+
+            result = load_frozen_dataset(path)
+
+        self.assertTrue(result.ok, result)
+        self.assertIsNone(result.value.clock_contract)
+
     def test_rules_digest_preserves_phase_h_legacy_payload(self):
         loaded = load_frozen_dataset(MARKET)
         self.assertTrue(loaded.ok, loaded)
