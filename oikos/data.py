@@ -192,6 +192,14 @@ def _clock_contract(raw: Any) -> tuple[tuple[str, int | None], ...] | None:
             raise InputError(f"clock contract {key} must be a positive integer or null")
     if all(value is None for value in raw.values()):
         raise InputError("clock contract must constrain interval or maximum gap")
+    expected_interval = raw["expected_interval_seconds"]
+    max_gap = raw["max_gap_seconds"]
+    if (
+        expected_interval is not None
+        and max_gap is not None
+        and expected_interval > max_gap
+    ):
+        raise InputError("expected interval cannot exceed maximum gap")
     return tuple(sorted(raw.items()))
 
 

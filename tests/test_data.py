@@ -262,6 +262,41 @@ class FrozenDataTests(unittest.TestCase):
         self.assertEqual(result.code, "INVALID_INPUT")
         self.assertFalse(path.exists())
 
+    def test_save_rejects_inconsistent_clock_contract_for_single_observation(self):
+        loaded = load_frozen_dataset(MARKET)
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            path = Path(directory) / "inconsistent-clock-contract.json"
+
+            result = save_frozen_dataset(
+                path,
+                dataset_id="inconsistent-clock-contract",
+                rules=loaded.value.rules,
+                events=(loaded.value.events[0],),
+                source_identity="fixture",
+                clock_contract={
+                    "expected_interval_seconds": 120,
+                    "max_gap_seconds": 60,
+                },
+            )
+
+        self.assertEqual(result.code, "INVALID_INPUT")
+        self.assertFalse(path.exists())
+
+    def test_load_rejects_inconsistent_clock_contract_for_single_observation(self):
+        raw = json.loads(MARKET.read_text(encoding="utf-8"))
+        raw["observations"] = raw["observations"][:1]
+        raw["clock_contract"] = {
+            "expected_interval_seconds": 120,
+            "max_gap_seconds": 60,
+        }
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            path = Path(directory) / "inconsistent-clock-contract.json"
+            path.write_text(json.dumps(raw), encoding="utf-8")
+
+            result = load_frozen_dataset(path)
+
+        self.assertEqual(result.code, "INVALID_INPUT")
+
     def test_rules_digest_preserves_phase_h_legacy_payload(self):
         loaded = load_frozen_dataset(MARKET)
         self.assertTrue(loaded.ok, loaded)
