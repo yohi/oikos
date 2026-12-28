@@ -28,8 +28,19 @@ class Engine:
         self.config = config
         self.ledger = ledger
         self.broker = Broker(ledger, config)
-        self.clock = SimulationClock(datetime.min.replace(tzinfo=timezone.utc), expected_interval_seconds=60,
-                                     max_age_seconds=config.policy.max_age_seconds)
+        forward_max_gap = (
+            config.policy.max_age_seconds
+            if config.mode is Mode.PAPER and config.policy.max_age_seconds > 0
+            else None
+        )
+        self.clock = SimulationClock(
+            datetime.min.replace(tzinfo=timezone.utc),
+            expected_interval_seconds=(
+                None if config.mode is Mode.PAPER else 60
+            ),
+            max_age_seconds=config.policy.max_age_seconds,
+            max_gap_seconds=forward_max_gap,
+        )
         self._history: list[Snapshot] = []
         self._by_id: dict[str, Snapshot] = {}
         self._active_frozen_rules: InstrumentRules | None = None
@@ -41,6 +52,7 @@ class Engine:
         events: Iterable[Snapshot],
         frozen_rules: InstrumentRules | None = None,
         provenance: dict[str, str] | None = None,
+        clock_contract: dict[str, int | None] | None = None,
     ) -> Result[None]:
         frozen = tuple(events)
         if not frozen:
@@ -48,6 +60,28 @@ class Engine:
         writer = self.ledger.claim_writer(self.config.run_id)
         if not writer.ok:
             return writer
+        if clock_contract is not None:
+            if not isinstance(clock_contract, dict) or set(clock_contract) != {
+                "expected_interval_seconds", "max_gap_seconds"
+            }:
+                return Result(None, "INVALID_INPUT", "invalid frozen dataset clock contract")
+            try:
+                configured_clock = SimulationClock(
+                    self.clock.now,
+                    expected_interval_seconds=clock_contract["expected_interval_seconds"],
+                    max_age_seconds=self.config.policy.max_age_seconds,
+                    max_gap_seconds=clock_contract["max_gap_seconds"],
+                )
+            except (TypeError, ValueError) as exc:
+                return Result(None, "INVALID_INPUT", str(exc))
+            if self.clock._events and (
+                self.clock.expected_interval_seconds
+                != configured_clock.expected_interval_seconds
+                or self.clock.max_gap_seconds != configured_clock.max_gap_seconds
+            ):
+                return Result(None, "CONFLICT", "clock contract changed after processing began")
+            self.clock.expected_interval_seconds = configured_clock.expected_interval_seconds
+            self.clock.max_gap_seconds = configured_clock.max_gap_seconds
         rules = self.config.rules if frozen_rules is None else frozen_rules
         if frozen_rules is not None and frozen_rules != self.config.rules:
             reason = "frozen instrument rules differ from policy instrument rules"
@@ -64,7 +98,10 @@ class Engine:
         if not complete.ok:
             return complete
         digest = dataset_digest(
-            frozen, rules if frozen_rules is not None else None, provenance
+            frozen,
+            rules if frozen_rules is not None else None,
+            provenance,
+            clock_contract=clock_contract,
         )
         identity = self.ledger.set_dataset_digest(
             self.config.run_id, digest, provenance=provenance
@@ -172,13 +209,15 @@ class Engine:
         for group in Group:
             result = self._process_group(group, event, history)
             if not result.ok:
-                if result.code == "HALTED":
-                    self._forward_halted = True
+                self._forward_halted = True
                 completion = self.ledger.verify_event_completion(self.config.run_id)
                 if not completion.ok:
-                    self._forward_halted = True
                     return completion
-                if result.code == "HALTED":
+                state = self.ledger.state(self.config.run_id)
+                if state not in {
+                    RuntimeState.HALTED_DATA,
+                    RuntimeState.HALTED_RECONCILIATION,
+                }:
                     reason = result.reason or "forward event persistence failed"
                     halted = self.ledger.set_state(
                         self.config.run_id,
@@ -210,10 +249,21 @@ class Engine:
 
     @staticmethod
     def _same_observation(prior: Snapshot, event: Snapshot) -> bool:
+        prior_provenance = dict(prior.provenance)
+        event_provenance = dict(event.provenance)
+        source_time_missing = (
+            "source_timestamp" in prior_provenance
+            and "source_timestamp" in event_provenance
+            and prior_provenance["source_timestamp"] is None
+            and event_provenance["source_timestamp"] is None
+            and isinstance(prior_provenance.get("source_payload_digest"), str)
+            and prior_provenance.get("source_payload_digest")
+            == event_provenance.get("source_payload_digest")
+        )
         return (
             prior.id == event.id
             and prior.pair == event.pair
-            and prior.event_at == event.event_at
+            and (prior.event_at == event.event_at or source_time_missing)
             and prior.bid == event.bid
             and prior.ask == event.ask
             and prior.bid_qty == event.bid_qty

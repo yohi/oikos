@@ -205,6 +205,8 @@ def normalize(
         return Result(None, "INVALID_INPUT", "response operation does not match request")
     if not isinstance(response["closed"], bool):
         return Result(None, "INVALID_INPUT", "closed must be boolean")
+    # A missing source timestamp is anchored to the first receipt; the payload-based
+    # event ID lets Engine treat later reads of the same payload as that observation.
     source_at = received_at
     raw_source_at = response["source_timestamp"]
     if raw_source_at is not None:
@@ -412,9 +414,17 @@ def _normalize_official(
             "itayose_upper_price", "itayose_lower_price", "upper_trigger_price",
             "lower_trigger_price", "fee_type", "reopen_timestamp", "timestamp",
         }
-        if set(data) != required or data["mode"] not in {
-            "NONE", "CIRCUIT_BREAK", "FULL_RANGE_CIRCUIT_BREAK", "RESUMPTION", "LISTING"
-        }:
+        if (
+            set(data) != required
+            or not isinstance(data["mode"], str)
+            or data["mode"] not in {
+                "NONE",
+                "CIRCUIT_BREAK",
+                "FULL_RANGE_CIRCUIT_BREAK",
+                "RESUMPTION",
+                "LISTING",
+            }
+        ):
             return Result(None, "INVALID_INPUT", "bitbank circuit-break schema mismatch")
         timestamp = source_time(data["timestamp"])
         if timestamp is None or timestamp > received_at:

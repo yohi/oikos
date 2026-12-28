@@ -2,6 +2,7 @@ import json
 import tempfile
 import unittest
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
@@ -10,7 +11,7 @@ from oikos.domain import Group, Mode, Result, RuntimeState
 from oikos.engine import Engine
 from oikos.ledger import Ledger
 from oikos.paper import PaperLoop
-from oikos.public_data import PublicDataAdapter
+from oikos.public_data import PublicDataAdapter, normalize
 from oikos.public_policy import PublicPolicy
 from oikos.report import build
 
@@ -117,6 +118,54 @@ class PaperLoopTests(unittest.TestCase):
             "CREATE TEMP TRIGGER fail_next_snapshot BEFORE INSERT ON market_snapshot "
             "BEGIN SELECT synthetic_fail_once(); END"
         )
+
+    @staticmethod
+    def _retime_events(events, interval_seconds):
+        origin = events[0].event_at
+        retimed = []
+        for index, event in enumerate(events):
+            event_at = origin + timedelta(seconds=interval_seconds * index)
+            shift = event_at - event.event_at
+            retimed.append(replace(
+                event,
+                event_at=event_at,
+                available_at=event.available_at + shift,
+                ingested_at=event.ingested_at + shift,
+            ))
+        return tuple(retimed)
+
+    def test_forward_accepts_variable_updates_within_max_gap(self):
+        engine, ledger = self._engine(
+            "variable-updates", self.directory / "variable-updates.sqlite3"
+        )
+        for event in self._retime_events(FIXTURE.events, 30):
+            result = engine.run_forward(event)
+            self.assertTrue(result.ok, result)
+        self.assertEqual(
+            ledger.checkpoint("variable-updates", Group.CASH),
+            self._retime_events(FIXTURE.events, 30)[-1].id,
+        )
+        ledger.close()
+
+    def test_forward_halts_when_update_gap_exceeds_max_gap(self):
+        engine, ledger = self._engine(
+            "long-gap", self.directory / "long-gap.sqlite3"
+        )
+        first = FIXTURE.events[0]
+        too_late = replace(
+            FIXTURE.events[1],
+            event_at=first.event_at + timedelta(seconds=121),
+            available_at=first.available_at + timedelta(seconds=121),
+            ingested_at=first.ingested_at + timedelta(seconds=121),
+        )
+        self.assertTrue(engine.run_forward(first).ok)
+
+        result = engine.run_forward(too_late)
+
+        self.assertEqual(result.code, "DATA_GAP")
+        self.assertEqual(ledger.state("long-gap"), RuntimeState.HALTED_DATA)
+        self.assertEqual(ledger.checkpoint("long-gap", Group.CASH), first.id)
+        ledger.close()
 
     def test_snapshot_insert_failure_blocks_same_and_later_event_on_engine(self):
         engine, ledger = self._engine(
@@ -250,6 +299,30 @@ class PaperLoopTests(unittest.TestCase):
         )
         ledger.close()
 
+    def test_non_halted_group_failure_is_durably_quarantined(self):
+        engine, ledger = self._engine(
+            "group-conflict", self.directory / "group-conflict.sqlite3"
+        )
+
+        def fail_before_checkpoint(group, event, history):
+            return Result(None, "CONFLICT", "synthetic broker conflict")
+
+        engine._process_group = fail_before_checkpoint
+        first = engine.run_forward(FIXTURE.events[0])
+        duplicate = engine.run_forward(FIXTURE.events[0])
+        later = engine.run_forward(FIXTURE.events[1])
+
+        self.assertEqual(first.code, "CONFLICT")
+        self.assertEqual(duplicate.code, "HALTED")
+        self.assertEqual(later.code, "HALTED")
+        self.assertEqual(
+            ledger.state("group-conflict"), RuntimeState.HALTED_RECONCILIATION
+        )
+        self.assertIsNone(ledger.checkpoint("group-conflict", Group.CASH))
+        self.assertEqual(ledger.decisions("group-conflict"), ())
+        self.assertEqual(ledger.fills("group-conflict"), ())
+        ledger.close()
+
     def test_engine_blocks_retry_when_sqlite_cannot_persist_halt(self):
         engine, ledger = self._engine(
             "unwritable-halt", self.directory / "unwritable-halt.sqlite3"
@@ -360,6 +433,59 @@ class PaperLoopTests(unittest.TestCase):
         self.assertEqual(ledger.state("no-trade"), RuntimeState.PAPER_ACTIVE)
         self.assertIsNone(ledger.checkpoint("no-trade", Group.CASH))
         ledger.close()
+
+    def test_source_timestamp_missing_reload_is_same_forward_observation(self):
+        database = self.directory / "source-less-reload.sqlite3"
+        engine, ledger = self._engine(
+            "source-less-reload", database
+        )
+        first_received = datetime(2026, 12, 29, 12, tzinfo=timezone.utc)
+        response = {
+            "pair": "btc_jpy",
+            "operation": "depth",
+            "source_timestamp": None,
+            "bid": "9999000",
+            "ask": "10001000",
+            "bid_qty": "0.001",
+            "ask_qty": "0.001",
+            "close": None,
+            "closed": True,
+        }
+        first = normalize(
+            response, first_received, operation="depth", provider="mock"
+        ).value["snapshot"]
+        second = normalize(
+            response,
+            first_received + timedelta(seconds=1),
+            operation="depth",
+            provider="mock",
+        ).value["snapshot"]
+        self.assertEqual(first.id, second.id)
+        self.assertNotEqual(first.event_at, second.event_at)
+
+        first_result = engine.run_forward(first)
+        before_fills = ledger.fills("source-less-reload")
+        before_decisions = ledger.decisions("source-less-reload")
+        second_result = engine.run_forward(second)
+
+        self.assertTrue(first_result.ok, first_result)
+        self.assertTrue(second_result.ok, second_result)
+        self.assertEqual(ledger.fills("source-less-reload"), before_fills)
+        self.assertEqual(ledger.decisions("source-less-reload"), before_decisions)
+        self.assertEqual(
+            ledger.state("source-less-reload"), RuntimeState.PAPER_ACTIVE
+        )
+        ledger.close()
+
+        resumed, reopened = self._engine("source-less-reload", database)
+        after_restart = resumed.run_forward(second)
+
+        self.assertTrue(after_restart.ok, after_restart)
+        self.assertEqual(reopened.fills("source-less-reload"), before_fills)
+        self.assertEqual(
+            reopened.state("source-less-reload"), RuntimeState.PAPER_ACTIVE
+        )
+        reopened.close()
 
     def test_adapter_ok_without_value_reports_failure_after_durable_halt(self):
         engine, ledger = self._engine(
@@ -551,6 +677,60 @@ class PaperLoopTests(unittest.TestCase):
         self.assertEqual(
             forward_report["groups"]["AI_SELECT"]["execution_status"], "NOT_RUN"
         )
+        replay_ledger.close()
+        ledger.close()
+
+    def test_variable_forward_clock_contract_replays_same_economics(self):
+        events = self._retime_events(FIXTURE.events, 30)
+        engine, ledger = self._engine(
+            "variable-forward", self.directory / "variable-forward.sqlite3"
+        )
+        loop, _ = self._loop(events, engine, len(events))
+        for _ in events:
+            self.assertTrue(loop.poll_once().ok)
+        forward_report = build(ledger, "variable-forward", {})
+        dataset_path = self.directory / "variable-forward.json"
+        contract = {
+            "expected_interval_seconds": None,
+            "max_gap_seconds": 120,
+        }
+        saved = save_frozen_dataset(
+            dataset_path,
+            dataset_id="variable-forward",
+            rules=engine.config.rules,
+            events=ledger.snapshots("variable-forward", Group.CASH),
+            source_identity="mock-variable-fixture",
+            clock_contract=contract,
+        )
+        self.assertTrue(saved.ok, saved)
+        dataset = load_frozen_dataset(dataset_path)
+        self.assertTrue(dataset.ok, dataset)
+        replay_config = load_config(
+            POLICY_FILE, Mode.REPLAY, "variable-replay", dataset.value.dataset_id
+        ).value
+        replay_ledger = Ledger(self.directory / "variable-replay.sqlite3")
+        self.assertTrue(replay_ledger.initialize(replay_config, tuple(Group)).ok)
+
+        replayed = Engine(replay_config, replay_ledger).run(
+            dataset.value.events,
+            frozen_rules=dataset.value.rules,
+            provenance=dict(dataset.value.provenance),
+            clock_contract=dict(dataset.value.clock_contract),
+        )
+
+        self.assertTrue(replayed.ok, replayed)
+        replay_report = build(replay_ledger, "variable-replay", {})
+        for group in Group:
+            left = forward_report["groups"][group.value]
+            right = replay_report["groups"][group.value]
+            for field in (
+                "initial_virtual_cash_jpy",
+                "nav_jpy",
+                "trading_pnl_jpy",
+                "max_drawdown_pct",
+                "fill_count",
+            ):
+                self.assertEqual(left[field], right[field], (group, field))
         replay_ledger.close()
         ledger.close()
 

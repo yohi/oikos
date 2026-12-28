@@ -104,6 +104,11 @@ def _run_simulation(args: argparse.Namespace) -> int:
                 if dataset.value.provenance is None
                 else dict(dataset.value.provenance)
             ),
+            clock_contract=(
+                None
+                if dataset.value.clock_contract is None
+                else dict(dataset.value.clock_contract)
+            ),
         )
         if not result.ok:
             return _error(result.code, result.reason or "simulation failed")

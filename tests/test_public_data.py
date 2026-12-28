@@ -203,6 +203,44 @@ class PublicPolicyTests(unittest.TestCase):
         self.assertEqual(result.code, "NO_TRADE")
         self.assertEqual(result.reason, "ticker does not provide quote quantities")
 
+    def test_circuit_break_mode_type_error_is_invalid_input_through_adapter(self):
+        received = datetime(2026, 12, 29, 12, tzinfo=timezone.utc)
+        response = {
+            "success": 1,
+            "data": {
+                "mode": [],
+                "estimated_itayose_price": None,
+                "estimated_itayose_amount": None,
+                "itayose_upper_price": None,
+                "itayose_lower_price": None,
+                "upper_trigger_price": None,
+                "lower_trigger_price": None,
+                "fee_type": "normal",
+                "reopen_timestamp": None,
+                "timestamp": 1_798_531_200_000,
+            },
+        }
+
+        class InvalidModeTransport:
+            offline_fixture = True
+            received_at = received
+
+            def get(self, request, *, timeout_seconds, max_response_bytes):
+                return Result(response)
+
+        direct = normalize(
+            response, received, operation="circuit_break_info", provider="mock"
+        )
+        adapter = PublicDataAdapter(
+            PublicPolicy(), InvalidModeTransport(), offline_fixture=True
+        )
+        forwarded = adapter.read(
+            PublicRequest("circuit_break_info", "btc_jpy")
+        )
+
+        self.assertEqual(direct.code, "INVALID_INPUT")
+        self.assertEqual(forwarded.code, "INVALID_INPUT")
+
 
 if __name__ == "__main__":
     unittest.main()

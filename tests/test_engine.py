@@ -56,6 +56,36 @@ class EngineTests(unittest.TestCase):
         backtest.close()
         replay.close()
 
+    def test_replay_uses_clock_contract_bound_to_variable_interval_dataset(self):
+        config = load_config(
+            POLICY, Mode.REPLAY, "variable-clock", "synthetic-btc-jpy-v1"
+        ).value
+        events = tuple(
+            replace(
+                event,
+                event_at=EVENTS[0].event_at + timedelta(seconds=30 * index),
+                available_at=event.available_at
+                + (EVENTS[0].event_at + timedelta(seconds=30 * index) - event.event_at),
+                ingested_at=event.ingested_at
+                + (EVENTS[0].event_at + timedelta(seconds=30 * index) - event.event_at),
+            )
+            for index, event in enumerate(EVENTS)
+        )
+        ledger = Ledger(self.directory / "variable-clock.sqlite3")
+        self.assertTrue(ledger.initialize(config, tuple(Group)).ok)
+
+        result = Engine(config, ledger).run(
+            events,
+            clock_contract={
+                "expected_interval_seconds": None,
+                "max_gap_seconds": 120,
+            },
+        )
+
+        self.assertTrue(result.ok, result)
+        self.assertEqual(ledger.checkpoint(config.run_id, Group.CASH), events[-1].id)
+        ledger.close()
+
     def test_no_lookahead_and_only_later_event_can_fill(self):
         ledger, _ = self._run(Mode.BACKTEST, "causal", self.directory / "causal.sqlite3", EVENTS)
         self.assertTrue(any(fill.snapshot_id == EVENTS[1].id for fill in ledger.fills("causal")))
@@ -832,12 +862,28 @@ class EngineTests(unittest.TestCase):
     def test_cli_persists_dataset_provenance_into_report(self):
         dataset = load_frozen_dataset(ROOT / "fixtures" / "market.json").value
         data_path = self.directory / "provenance-dataset.json"
+        events = tuple(
+            replace(
+                event,
+                event_at=dataset.events[0].event_at + timedelta(seconds=30 * index),
+                available_at=event.available_at
+                + (dataset.events[0].event_at + timedelta(seconds=30 * index) - event.event_at),
+                ingested_at=event.ingested_at
+                + (dataset.events[0].event_at + timedelta(seconds=30 * index) - event.event_at),
+            )
+            for index, event in enumerate(dataset.events)
+        )
+        clock_contract = {
+            "expected_interval_seconds": None,
+            "max_gap_seconds": 120,
+        }
         saved = save_frozen_dataset(
             data_path,
             dataset_id="cli-provenance",
             rules=dataset.rules,
-            events=dataset.events,
+            events=events,
             source_identity="confirmed-synthetic-fixture",
+            clock_contract=clock_contract,
         )
         self.assertTrue(saved.ok, saved)
         expected = json.loads(data_path.read_text(encoding="utf-8"))["provenance"]

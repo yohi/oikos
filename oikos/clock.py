@@ -11,16 +11,34 @@ class SimulationClock:
         start: datetime,
         expected_interval_seconds: int | None = None,
         max_age_seconds: int | None = None,
+        max_gap_seconds: int | None = None,
     ):
         if start.tzinfo is None or start.utcoffset() is None:
             raise ValueError("clock start must be timezone-aware")
-        if expected_interval_seconds is not None and expected_interval_seconds <= 0:
-            raise ValueError("expected interval must be positive")
+        if expected_interval_seconds is not None and (
+            isinstance(expected_interval_seconds, bool)
+            or not isinstance(expected_interval_seconds, int)
+            or expected_interval_seconds <= 0
+        ):
+            raise ValueError("expected interval must be a positive integer")
         if max_age_seconds is not None and max_age_seconds < 0:
             raise ValueError("maximum age must be nonnegative")
+        if max_gap_seconds is not None and (
+            isinstance(max_gap_seconds, bool)
+            or not isinstance(max_gap_seconds, int)
+            or max_gap_seconds <= 0
+        ):
+            raise ValueError("maximum gap must be a positive integer")
+        if (
+            expected_interval_seconds is not None
+            and max_gap_seconds is not None
+            and expected_interval_seconds > max_gap_seconds
+        ):
+            raise ValueError("expected interval cannot exceed maximum gap")
         self.now = start
         self.expected_interval_seconds = expected_interval_seconds
         self.max_age_seconds = max_age_seconds
+        self.max_gap_seconds = max_gap_seconds
         self._events: dict[str, Snapshot] = {}
         self._last_event_at: datetime | None = None
         self._last_available_at: datetime | None = None
@@ -72,6 +90,10 @@ class SimulationClock:
             elapsed = (event.event_at - self._last_event_at).total_seconds()
             if elapsed != self.expected_interval_seconds:
                 return "DATA_GAP", "expected observation is missing"
+        if self.max_gap_seconds is not None:
+            elapsed = (event.event_at - self._last_event_at).total_seconds()
+            if elapsed > self.max_gap_seconds:
+                return "DATA_GAP", "observation gap exceeds configured maximum"
         return None
 
     def _halt(self, code: str, reason: str) -> Result[datetime]:

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -22,6 +23,7 @@ class FrozenDataset:
     rules: InstrumentRules
     events: tuple[Snapshot, ...]
     provenance: tuple[tuple[str, str], ...] | None = None
+    clock_contract: tuple[tuple[str, int | None], ...] | None = None
 
 
 def _pairs_no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -179,10 +181,41 @@ def _schema_version_valid(value: Any) -> bool:
     return not isinstance(value, bool) and isinstance(value, int) and value == 1
 
 
+def _clock_contract(raw: Any) -> tuple[tuple[str, int | None], ...] | None:
+    if raw is None:
+        return None
+    raw = _keys(raw, {"expected_interval_seconds", "max_gap_seconds"})
+    for key, value in raw.items():
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, int) or value <= 0
+        ):
+            raise InputError(f"clock contract {key} must be a positive integer or null")
+    if all(value is None for value in raw.values()):
+        raise InputError("clock contract must constrain interval or maximum gap")
+    return tuple(sorted(raw.items()))
+
+
+def _validate_clock_events(
+    events: tuple[Snapshot, ...],
+    clock_contract: tuple[tuple[str, int | None], ...] | None,
+) -> None:
+    expected_interval = (
+        60 if clock_contract is None
+        else dict(clock_contract)["expected_interval_seconds"]
+    )
+    max_gap = None if clock_contract is None else dict(clock_contract)["max_gap_seconds"]
+    for previous, event in zip(events, events[1:]):
+        elapsed = (event.event_at - previous.event_at).total_seconds()
+        if expected_interval is not None and elapsed != expected_interval:
+            raise InputError("gap or observation interval differs from clock contract")
+        if max_gap is not None and elapsed > max_gap:
+            raise InputError("observation gap exceeds clock contract")
+
+
 def load_frozen_dataset(path: Path) -> Result[FrozenDataset]:
     try:
         raw = _keys(_read(path), {"schema_version", "dataset_id", "pair", "rules", "observations"},
-                    {"provenance", "dataset_digest"})
+                    {"provenance", "dataset_digest", "clock_contract"})
         if (not _schema_version_valid(raw["schema_version"])
                 or not isinstance(raw["dataset_id"], str)
                 or not raw["dataset_id"]):
@@ -194,33 +227,37 @@ def load_frozen_dataset(path: Path) -> Result[FrozenDataset]:
         events = tuple(_snapshot(item, pair) for item in raw["observations"])
         if any(rules.effective_at > event.available_at for event in events):
             raise InputError("instrument rules are not effective by observation availability")
-        if not rules.enabled:
-            return Result(
-                FrozenDataset(raw["dataset_id"], rules, _ordered_unique_events(events)),
-                "NO_TRADE",
-                "instrument rules disabled",
-            )
-        if any(event.available_at > event.ingested_at for event in events):
-            raise InputError("observation is unavailable at ingestion")
-        if any(not event.closed for event in events):
-            raise InputError("unclosed candle")
         provenance = raw.get("provenance")
         if provenance is not None and (not isinstance(provenance, dict) or any(
             not isinstance(key, str) or not isinstance(value, str)
             for key, value in provenance.items()
         )):
             raise InputError("dataset provenance must be a string mapping")
+        clock_contract = _clock_contract(raw.get("clock_contract"))
         ordered = _ordered_unique_events(events)
+        if "clock_contract" in raw:
+            _validate_clock_events(ordered, clock_contract)
         saved_digest = raw.get("dataset_digest")
-        digest = dataset_digest(ordered, rules, provenance)
+        digest = dataset_digest(
+            ordered, rules, provenance,
+            clock_contract=None if clock_contract is None else dict(clock_contract),
+        )
         if saved_digest is not None and saved_digest != digest:
             raise InputError("frozen dataset digest does not match its content")
-        return Result(FrozenDataset(
+        dataset = FrozenDataset(
             raw["dataset_id"],
             rules,
             ordered,
             None if provenance is None else tuple(sorted(provenance.items())),
-        ))
+            clock_contract,
+        )
+        if not rules.enabled:
+            return Result(dataset, "NO_TRADE", "instrument rules disabled")
+        if any(event.available_at > event.ingested_at for event in events):
+            raise InputError("observation is unavailable at ingestion")
+        if any(not event.closed for event in events):
+            raise InputError("unclosed candle")
+        return Result(dataset)
     except (InputError, TypeError, KeyError, ValueError) as exc:
         return Result(None, "INVALID_INPUT", str(exc))
 
@@ -234,7 +271,11 @@ def load_frozen(path: Path) -> Result[tuple[Snapshot, ...]]:
 
 def frozen_dataset_id(path: Path) -> Result[str]:
     try:
-        raw = _keys(_read(path), {"schema_version", "dataset_id", "pair", "rules", "observations"})
+        raw = _keys(
+            _read(path),
+            {"schema_version", "dataset_id", "pair", "rules", "observations"},
+            {"provenance", "dataset_digest", "clock_contract"},
+        )
         if (not _schema_version_valid(raw["schema_version"])
                 or not isinstance(raw["dataset_id"], str)
                 or not raw["dataset_id"]):
@@ -295,6 +336,8 @@ def dataset_digest(
     events: tuple[Snapshot, ...],
     rules: InstrumentRules | None = None,
     provenance: dict[str, str] | None = None,
+    *,
+    clock_contract: dict[str, int | None] | None = None,
 ) -> str:
     observations: Any = tuple(
         {
@@ -320,6 +363,10 @@ def dataset_digest(
         if rules is None:
             payload = {"observations": observations}
         payload["provenance"] = provenance
+    if clock_contract is not None:
+        if not isinstance(payload, dict):
+            payload = {"observations": observations}
+        payload["clock_contract"] = clock_contract
     return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
 
 
@@ -330,6 +377,7 @@ def save_frozen_dataset(
     rules: InstrumentRules,
     events: tuple[Snapshot, ...],
     source_identity: str,
+    clock_contract: dict[str, int | None] | None = None,
 ) -> Result[str]:
     try:
         if not dataset_id or not source_identity or not events:
@@ -339,14 +387,14 @@ def save_frozen_dataset(
         ordered = _ordered_unique_events(events)
         if ordered != events:
             raise InputError("dataset observations must be unique and ordered")
+        normalized_clock_contract = _clock_contract(clock_contract)
+        _validate_clock_events(ordered, normalized_clock_contract)
         if any(rules.effective_at > event.available_at for event in events):
             raise InputError("dataset rules are not effective for every observation")
         intervals = tuple(
             (events[index].event_at - events[index - 1].event_at).total_seconds()
             for index in range(1, len(events))
         )
-        if intervals and any(interval != 60 for interval in intervals):
-            raise InputError("gap or unexpected interval between observations")
         providers = tuple(dict(event.provenance).get("provider") for event in events)
         provider = (
             providers[0]
@@ -369,7 +417,12 @@ def save_frozen_dataset(
             "coverage_start": events[0].event_at.isoformat(),
             "coverage_end": events[-1].event_at.isoformat(),
             "gap_information": (
-                "observed-contiguous:60s" if intervals else "unverified-single-observation"
+                (
+                    "observed-contiguous:60s"
+                    if all(interval == 60 for interval in intervals)
+                    else f"observed-variable:max-gap:{max(intervals)}s"
+                )
+                if intervals else "unverified-single-observation"
             ),
             "rules_identity": rules.source_id,
         }
@@ -405,12 +458,41 @@ def save_frozen_dataset(
             } for event in events),
             "provenance": provenance,
         }
-        digest = dataset_digest(events, rules, provenance)
+        if normalized_clock_contract is not None:
+            payload["clock_contract"] = dict(normalized_clock_contract)
+        digest = dataset_digest(
+            events,
+            rules,
+            provenance,
+            clock_contract=(
+                None
+                if normalized_clock_contract is None
+                else dict(normalized_clock_contract)
+            ),
+        )
         payload["dataset_digest"] = digest
+        serialized = canonical_json(payload) + "\n"
+        if len(serialized.encode("utf-8")) > 4_000_000:
+            raise InputError("serialized dataset exceeds 4 MiB")
         target.parent.mkdir(parents=True, exist_ok=True)
-        with target.open("x", encoding="utf-8") as output:
-            output.write(canonical_json(payload))
-            output.write("\n")
+        created_identity: tuple[int, int] | None = None
+        created = False
+        try:
+            with target.open("x", encoding="utf-8") as output:
+                created = True
+                file_stat = os.fstat(output.fileno())
+                created_identity = file_stat.st_dev, file_stat.st_ino
+                output.write(serialized)
+        except (OSError, ValueError):
+            if created and created_identity is not None:
+                try:
+                    current = target.stat()
+                except FileNotFoundError:
+                    pass
+                else:
+                    if (current.st_dev, current.st_ino) == created_identity:
+                        target.unlink()
+            raise
         return Result(digest)
     except (InputError, OSError, TypeError, ValueError) as exc:
         return Result(None, "INVALID_INPUT", str(exc))
