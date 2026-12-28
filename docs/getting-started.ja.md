@@ -47,3 +47,19 @@ Pause状態はSQLiteに保存されます。未約定注文の取消しと未使
 - 実際のサブスクリプション資金への充当額は常に0円です。
 
 技術要件の正本は[仕様書](../SPEC.md)です。
+
+## Forward Paperの状態
+
+`paper` CLIはFail-Closed Gateとしてのみ存在します。現在はデータベースを開いたり通信したりする前に`PAPER_BLOCKED`で終了します。
+
+```bash
+python3 -m oikos paper \
+  --policy tests/fixtures/policy.json \
+  --db oikos-paper.sqlite3 \
+  --run-id paper-example \
+  --max-polls 1
+```
+
+これは想定された拒否です。Python標準ライブラリーのHTTPS Transportと公式Response Schema正規化処理はありますが、独立したEgress境界は未検証です。テスト内ではオフラインMock Transportを使って`PaperLoop`を実行できますが、実市場接続ではありません。このCLIを検証済みの公開Forward Paper実行として扱わないでください。現在の手数料、最小数量、精度も確定していません。
+
+Public Policyは固定版の公式API仕様にあるBTC/JPYのRead Pathだけを対応付けます。Mock Responseは実際の通信やNetwork Isolationの証明にはなりません。Historical BACKTESTとREPLAYは引き続きオフラインで利用できますが、合成Ruleはbitbankの現在または過去の取引Ruleではありません。

@@ -21,6 +21,7 @@ class FrozenDataset:
     dataset_id: str
     rules: InstrumentRules
     events: tuple[Snapshot, ...]
+    provenance: tuple[tuple[str, str], ...] = ()
 
 
 def _pairs_no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -85,8 +86,9 @@ def _timestamp(value: Any, name: str) -> datetime:
 
 
 def _snapshot(raw: Any, pair: str) -> Snapshot:
-    fields = {"id", "event_at", "available_at", "ingested_at", "bid", "ask", "bid_qty", "ask_qty", "close", "closed"}
-    raw = _keys(raw, fields)
+    fields = {"id", "event_at", "available_at", "ingested_at", "bid", "ask",
+              "bid_qty", "ask_qty", "close", "closed"}
+    raw = _keys(raw, fields, {"provenance"})
     if not isinstance(raw["id"], str) or not raw["id"]:
         raise InputError("snapshot id must be a non-empty string")
     if not isinstance(raw["closed"], bool):
@@ -98,8 +100,20 @@ def _snapshot(raw: Any, pair: str) -> Snapshot:
         raise InputError("snapshot timestamps violate event/availability/ingestion order")
     values = _snapshot_values(raw)
     _validate_snapshot_quote(values, raw["closed"])
+    provenance = raw.get("provenance", {})
+    if isinstance(provenance, list):
+        try:
+            provenance = dict(provenance)
+        except (TypeError, ValueError) as exc:
+            raise InputError("snapshot provenance must be key/value pairs") from exc
+    if not isinstance(provenance, dict) or any(
+        not isinstance(key, str) or (value is not None and not isinstance(value, str))
+        for key, value in provenance.items()
+    ):
+        raise InputError("snapshot provenance must be a string mapping")
     return Snapshot(id=raw["id"], pair=pair, event_at=event_at, available_at=available_at,
-                    ingested_at=ingested_at, closed=raw["closed"], **values)
+                    ingested_at=ingested_at, closed=raw["closed"],
+                    provenance=tuple(sorted(provenance.items())), **values)
 
 
 def _snapshot_values(raw: dict[str, Any]) -> dict[str, Decimal | None]:
@@ -167,7 +181,8 @@ def _schema_version_valid(value: Any) -> bool:
 
 def load_frozen_dataset(path: Path) -> Result[FrozenDataset]:
     try:
-        raw = _keys(_read(path), {"schema_version", "dataset_id", "pair", "rules", "observations"})
+        raw = _keys(_read(path), {"schema_version", "dataset_id", "pair", "rules", "observations"},
+                    {"provenance", "dataset_digest"})
         if (not _schema_version_valid(raw["schema_version"])
                 or not isinstance(raw["dataset_id"], str)
                 or not raw["dataset_id"]):
@@ -189,7 +204,20 @@ def load_frozen_dataset(path: Path) -> Result[FrozenDataset]:
             raise InputError("observation is unavailable at ingestion")
         if any(not event.closed for event in events):
             raise InputError("unclosed candle")
-        return Result(FrozenDataset(raw["dataset_id"], rules, _ordered_unique_events(events)))
+        provenance = raw.get("provenance", {})
+        if not isinstance(provenance, dict) or any(
+            not isinstance(key, str) or not isinstance(value, str)
+            for key, value in provenance.items()
+        ):
+            raise InputError("dataset provenance must be a string mapping")
+        ordered = _ordered_unique_events(events)
+        saved_digest = raw.get("dataset_digest")
+        digest = dataset_digest(ordered, rules, provenance)
+        if saved_digest is not None and saved_digest != digest:
+            raise InputError("frozen dataset digest does not match its content")
+        return Result(FrozenDataset(
+            raw["dataset_id"], rules, ordered, tuple(sorted(provenance.items()))
+        ))
     except (InputError, TypeError, KeyError, ValueError) as exc:
         return Result(None, "INVALID_INPUT", str(exc))
 
@@ -261,7 +289,101 @@ def canonical_json(value: Any) -> str:
 
 
 def dataset_digest(
-    events: tuple[Snapshot, ...], rules: InstrumentRules | None = None
+    events: tuple[Snapshot, ...],
+    rules: InstrumentRules | None = None,
+    provenance: dict[str, str] | None = None,
 ) -> str:
-    payload: Any = events if rules is None else {"rules": rules, "observations": events}
+    observations: Any = tuple(
+        {
+            "id": event.id,
+            "pair": event.pair,
+            "event_at": event.event_at,
+            "available_at": event.available_at,
+            "ingested_at": event.ingested_at,
+            "bid": event.bid,
+            "ask": event.ask,
+            "bid_qty": event.bid_qty,
+            "ask_qty": event.ask_qty,
+            "close": event.close,
+            "closed": event.closed,
+        }
+        | ({"provenance": dict(event.provenance)} if event.provenance else {})
+        for event in events
+    )
+    payload: Any = observations if rules is None else {
+        "rules": rules, "observations": observations, "provenance": provenance or {}
+    }
     return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
+
+
+def save_frozen_dataset(
+    path: Path,
+    *,
+    dataset_id: str,
+    rules: InstrumentRules,
+    events: tuple[Snapshot, ...],
+    source_identity: str,
+) -> Result[str]:
+    try:
+        if not dataset_id or not source_identity or not events:
+            raise InputError("dataset identity, source identity and observations are required")
+        if any(event.pair != rules.pair for event in events):
+            raise InputError("dataset observation pair differs from instrument rules")
+        ordered = _ordered_unique_events(events)
+        if ordered != events:
+            raise InputError("dataset observations must be unique and ordered")
+        if any(rules.effective_at > event.available_at for event in events):
+            raise InputError("dataset rules are not effective for every observation")
+        target = Path(path).resolve()
+        if not target.is_relative_to(Path.cwd().resolve()):
+            raise InputError("dataset output path must stay within the current working directory")
+        provenance = {
+            "source_identity": source_identity,
+            "provider": "mock" if source_identity.startswith("mock") else "bitbank",
+            "observation_kind": "synthetic" if source_identity.startswith("mock") else "actual",
+            "coverage_start": events[0].event_at.isoformat(),
+            "coverage_end": events[-1].event_at.isoformat(),
+            "gap_information": "validated-contiguous",
+            "rules_identity": rules.source_id,
+        }
+        payload = {
+            "schema_version": 1,
+            "dataset_id": dataset_id,
+            "pair": rules.pair,
+            "rules": {
+                "source_id": rules.source_id,
+                "effective_at": rules.effective_at,
+                "min_qty": rules.min_qty,
+                "qty_step": rules.qty_step,
+                "price_step": rules.price_step,
+                "min_notional": rules.min_notional,
+                "max_qty": rules.max_qty,
+                "maker_rate": rules.maker_rate,
+                "taker_rate": rules.taker_rate,
+                "enabled": rules.enabled,
+                "order_types": rules.order_types,
+            },
+            "observations": tuple({
+                "id": event.id,
+                "event_at": event.event_at,
+                "available_at": event.available_at,
+                "ingested_at": event.ingested_at,
+                "bid": event.bid,
+                "ask": event.ask,
+                "bid_qty": event.bid_qty,
+                "ask_qty": event.ask_qty,
+                "close": event.close,
+                "closed": event.closed,
+                "provenance": dict(event.provenance),
+            } for event in events),
+            "provenance": provenance,
+        }
+        digest = dataset_digest(events, rules, provenance)
+        payload["dataset_digest"] = digest
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("x", encoding="utf-8") as output:
+            output.write(canonical_json(payload))
+            output.write("\n")
+        return Result(digest)
+    except (InputError, OSError, TypeError, ValueError) as exc:
+        return Result(None, "INVALID_INPUT", str(exc))

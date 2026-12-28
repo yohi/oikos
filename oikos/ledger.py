@@ -801,9 +801,27 @@ class Ledger:
         ).fetchone()
         if row is None:
             return None
-        raw = json.loads(row["payload"])
+        return self._snapshot_from_payload(row["payload"])
+
+    def snapshots(self, run_id: str, group: Group) -> tuple[Snapshot, ...]:
+        rows = self.connection.execute(
+            "SELECT payload FROM market_snapshot WHERE run_id=? AND group_id=? "
+            "ORDER BY rowid",
+            (run_id, group.value),
+        ).fetchall()
+        return tuple(self._snapshot_from_payload(row["payload"]) for row in rows)
+
+    @staticmethod
+    def _snapshot_from_payload(payload: str) -> Snapshot:
+        raw = json.loads(payload)
+        provenance = raw.get("provenance", ())
+        if isinstance(provenance, dict):
+            provenance = tuple(sorted(provenance.items()))
+        else:
+            provenance = tuple((item[0], item[1]) for item in provenance)
         return Snapshot(
-            raw["id"], raw["pair"], datetime.fromisoformat(raw["event_at"].replace("Z", _UTC_OFFSET_SUFFIX)),
+            raw["id"], raw["pair"],
+            datetime.fromisoformat(raw["event_at"].replace("Z", _UTC_OFFSET_SUFFIX)),
             datetime.fromisoformat(raw["available_at"].replace("Z", _UTC_OFFSET_SUFFIX)),
             datetime.fromisoformat(raw["ingested_at"].replace("Z", _UTC_OFFSET_SUFFIX)),
             None if raw["bid"] is None else Decimal(raw["bid"]),
@@ -811,7 +829,7 @@ class Ledger:
             None if raw["bid_qty"] is None else Decimal(raw["bid_qty"]),
             None if raw["ask_qty"] is None else Decimal(raw["ask_qty"]),
             None if raw["close"] is None else Decimal(raw["close"]),
-            raw["closed"],
+            raw["closed"], provenance,
         )
 
     def set_dataset_digest(self, run_id: str, digest: str) -> Result[None]:

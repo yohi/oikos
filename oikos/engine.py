@@ -111,6 +111,69 @@ class Engine:
                 return result
         return Result(None)
 
+    def run_forward(self, event: Snapshot) -> Result[None]:
+        if self.config.mode is not Mode.PAPER:
+            return Result(None, "INVALID_INPUT", "forward events require PAPER mode")
+        writer = self.ledger.claim_writer(self.config.run_id)
+        if not writer.ok:
+            return writer
+        state = self.ledger.state(self.config.run_id)
+        if state is RuntimeState.PAPER_PAUSED:
+            return Result(None, "PAPER_PAUSED", "run is durably paused")
+        if state in {RuntimeState.HALTED_DATA, RuntimeState.HALTED_RECONCILIATION}:
+            return Result(None, "HALTED", "run is durably halted")
+        reconciled = self.ledger.reconcile(self.config.run_id)
+        if not reconciled.ok:
+            return reconciled
+        complete = self.ledger.verify_event_completion(self.config.run_id)
+        if not complete.ok:
+            return complete
+        if not self._history:
+            restored = self.ledger.snapshots(self.config.run_id, Group.CASH)
+            for previous in restored:
+                advanced = self.clock.advance(previous)
+                if not advanced.ok:
+                    reason = "persisted forward history failed clock validation"
+                    self.ledger.set_state(
+                        self.config.run_id, RuntimeState.HALTED_RECONCILIATION, reason
+                    )
+                    return Result(None, "HALTED", reason)
+                self._history.append(previous)
+                self._by_id[previous.id] = previous
+        prior = self._by_id.get(event.id)
+        if prior is not None:
+            if self._same_observation(prior, event):
+                return Result(None)
+            reason = "duplicate event id has conflicting payload"
+            self.ledger.set_state(self.config.run_id, RuntimeState.HALTED_DATA, reason)
+            return Result(None, "CONFLICT", reason)
+        rejected = self._validate_event(event, self.config.rules)
+        if rejected is not None:
+            return rejected
+        self._history.append(event)
+        self._by_id[event.id] = event
+        history = tuple(self._history)
+        for group in Group:
+            result = self._process_group(group, event, history)
+            if not result.ok:
+                return result
+        return Result(None)
+
+    @staticmethod
+    def _same_observation(prior: Snapshot, event: Snapshot) -> bool:
+        return (
+            prior.id == event.id
+            and prior.pair == event.pair
+            and prior.event_at == event.event_at
+            and prior.bid == event.bid
+            and prior.ask == event.ask
+            and prior.bid_qty == event.bid_qty
+            and prior.ask_qty == event.ask_qty
+            and prior.close == event.close
+            and prior.closed == event.closed
+            and prior.provenance == event.provenance
+        )
+
     def _validate_rule_identity(self, rules: InstrumentRules) -> Result[None] | None:
         if rules == self.config.rules:
             return None

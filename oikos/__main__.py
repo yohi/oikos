@@ -18,6 +18,16 @@ def _error(code: str, message: str) -> int:
     return 2 if code == "INVALID_INPUT" else 3
 
 
+def _positive_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a positive integer") from exc
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return parsed
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m oikos", description="Offline historical virtual portfolio simulator")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -31,6 +41,11 @@ def _parser() -> argparse.ArgumentParser:
         child = subparsers.add_parser(name)
         child.add_argument("--db", required=True, type=Path)
         child.add_argument("--run-id", required=True)
+    paper = subparsers.add_parser("paper")
+    paper.add_argument("--policy", required=True, type=Path)
+    paper.add_argument("--db", required=True, type=Path)
+    paper.add_argument("--run-id", required=True)
+    paper.add_argument("--max-polls", required=True, type=_positive_int)
     return parser
 
 
@@ -57,6 +72,11 @@ def main(argv: list[str] | None = None) -> int:
         return _error("INVALID_INPUT", str(exc))
     if args.command in {"backtest", "replay"}:
         return _run_simulation(args)
+    if args.command == "paper":
+        return _error(
+            "PAPER_BLOCKED",
+            "public adapter identity and independent network boundary are not verified",
+        )
     return _run_control(args)
 
 

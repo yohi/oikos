@@ -789,6 +789,17 @@ class EngineTests(unittest.TestCase):
         self.assertIn("INVALID_INPUT", result.stderr)
         self.assertNotIn(marker, result.stderr)
 
+    def test_cli_paper_fails_closed_without_boundary_proof(self):
+        db_path = self.directory / "must-not-create.sqlite3"
+        result = subprocess.run(
+            [sys.executable, "-m", "oikos", "paper", "--policy", str(POLICY),
+             "--db", str(db_path), "--run-id", "blocked-paper", "--max-polls", "1"],
+            cwd=ROOT.parent, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 3)
+        self.assertIn("PAPER_BLOCKED", result.stderr)
+        self.assertFalse(db_path.exists())
+
     def test_cli_rejects_paths_outside_working_directory(self):
         with tempfile.TemporaryDirectory() as external_directory:
             external = Path(external_directory)
