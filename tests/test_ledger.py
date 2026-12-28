@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
@@ -83,6 +83,7 @@ class LedgerTests(unittest.TestCase):
                                                 ((intent.id, OrderStatus.FILLED),)).ok)
         self.ledger.close()
         self.ledger = Ledger(self.db)
+        self.assertTrue(self.ledger.initialize(CONFIG, tuple(Group)).ok)
         portfolio = self.ledger.portfolio(CONFIG.run_id, Group.HOLD)
         self.assertEqual(portfolio.inventory, Decimal("0.0001"))
         self.assertEqual(portfolio.cash, Decimal("8994"))
@@ -116,6 +117,91 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(self.ledger.checkpoint(CONFIG.run_id, Group.CASH), EVENTS[0].id)
         self.assertEqual(self.ledger.state(CONFIG.run_id), RuntimeState.HALTED_RECONCILIATION)
 
+    def test_checkpoint_compares_instants_not_timestamp_strings(self):
+        earlier = EVENTS[0]
+        offset = timezone(timedelta(hours=-1))
+        later = replace(
+            EVENTS[1],
+            event_at=EVENTS[1].event_at.astimezone(offset),
+            available_at=EVENTS[1].available_at.astimezone(offset),
+            ingested_at=EVENTS[1].ingested_at.astimezone(offset),
+        )
+        self.assertTrue(
+            self.ledger.apply_event(CONFIG.run_id, Group.CASH, earlier, (), ()).ok
+        )
+        applied = self.ledger.apply_event(CONFIG.run_id, Group.CASH, later, (), ())
+
+        self.assertTrue(applied.ok, applied)
+        self.assertEqual(self.ledger.checkpoint(CONFIG.run_id, Group.CASH), later.id)
+
+    def test_transition_rejects_intent_from_another_group_atomically(self):
+        intent = self._intent(group=Group.CASH, intent_id="foreign-group-intent")
+        self.assertTrue(self.ledger.record_intent(intent, Decimal("2000")).ok)
+
+        result = self.ledger.apply_event(
+            CONFIG.run_id,
+            Group.HOLD,
+            EVENTS[1],
+            (),
+            ((intent.id, OrderStatus.CANCELED),),
+        )
+
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, "CONFLICT")
+        self.assertEqual(self.ledger.get_intent(intent.id).status, OrderStatus.OPEN)
+        self.assertEqual(self.ledger.reservation(intent.id)[0], Decimal("2000"))
+        self.assertIsNone(self.ledger.checkpoint(CONFIG.run_id, Group.HOLD))
+
+    def test_second_ledger_cannot_initialize_same_run_writer(self):
+        second = Ledger(self.db)
+        try:
+            result = second.initialize(CONFIG, tuple(Group))
+
+            self.assertFalse(result.ok)
+            self.assertEqual(result.code, "CONFLICT")
+            blocked = second.record_intent(
+                self._intent(intent_id="bypass-writer-lock"),
+                Decimal("2000"),
+            )
+            self.assertFalse(blocked.ok)
+            self.assertEqual(blocked.code, "CONFLICT")
+            paused = second.set_state(CONFIG.run_id, RuntimeState.PAPER_PAUSED, "second writer")
+            self.assertFalse(paused.ok)
+            self.assertEqual(paused.code, "CONFLICT")
+            self.assertEqual(
+                self.ledger.record_decision(
+                    CONFIG.run_id,
+                    Decision(Group.CASH, EVENTS[0].id, "HOLD", "WRITER_TEST", None),
+                ).code,
+                "OK",
+            )
+        finally:
+            second.close()
+
+    def test_transaction_requires_explicit_owned_run_id(self):
+        with self.assertRaises(TypeError):
+            with self.ledger.transaction():
+                pass
+        with self.assertRaisesRegex(RuntimeError, "active run writer ownership"):
+            with self.ledger.transaction("unowned-run"):
+                pass
+
+    def test_failed_initialize_releases_only_its_new_writer_lock(self):
+        self.ledger.close()
+        failed = Ledger(self.db)
+        changed = replace(CONFIG, dataset_id="different-dataset")
+        rejected = failed.initialize(changed, tuple(Group))
+        self.assertFalse(rejected.ok)
+
+        retry = Ledger(self.db)
+        try:
+            acquired = retry.initialize(CONFIG, tuple(Group))
+
+            self.assertTrue(acquired.ok, acquired)
+        finally:
+            retry.close()
+            failed.close()
+
     def test_conflicting_intent_halts(self):
         intent = self._intent()
         self.assertTrue(self.ledger.record_intent(intent, Decimal("2000")).ok)
@@ -127,7 +213,7 @@ class LedgerTests(unittest.TestCase):
         before = self.ledger.portfolio(CONFIG.run_id, Group.HOLD)
 
         def simulate_crash():
-            with self.ledger.transaction() as connection:
+            with self.ledger.transaction(CONFIG.run_id) as connection:
                 connection.execute("UPDATE portfolio SET cash='1' WHERE run_id=? AND group_id=?",
                                    (CONFIG.run_id, Group.HOLD.value))
                 raise RuntimeError("simulated crash before commit")
@@ -136,6 +222,7 @@ class LedgerTests(unittest.TestCase):
             simulate_crash()
         self.ledger.close()
         self.ledger = Ledger(self.db)
+        self.assertTrue(self.ledger.initialize(CONFIG, tuple(Group)).ok)
         self.assertEqual(self.ledger.portfolio(CONFIG.run_id, Group.HOLD), before)
         self.assertIsNone(self.ledger.checkpoint(CONFIG.run_id, Group.HOLD))
         self.assertTrue(self.ledger.reconcile(CONFIG.run_id).ok)
@@ -157,6 +244,7 @@ class LedgerTests(unittest.TestCase):
         self.ledger.record_intent(intent, Decimal("2000"))
         self.ledger.close()
         self.ledger = Ledger(self.db)
+        self.assertTrue(self.ledger.initialize(CONFIG, tuple(Group)).ok)
         self.assertEqual(tuple(item.id for item in self.ledger.open_intents(CONFIG.run_id, Group.HOLD)), (intent.id,))
         portfolio = self.ledger.portfolio(CONFIG.run_id, Group.HOLD)
         self.assertEqual(portfolio.reserved_cash, Decimal("2000"))
@@ -177,6 +265,7 @@ class LedgerTests(unittest.TestCase):
         self.assertTrue(self.ledger.set_state(CONFIG.run_id, RuntimeState.PAPER_PAUSED, "owner pause").ok)
         self.ledger.close()
         self.ledger = Ledger(self.db)
+        self.assertTrue(self.ledger.initialize(CONFIG, tuple(Group)).ok)
         self.assertEqual(self.ledger.state(CONFIG.run_id), RuntimeState.PAPER_PAUSED)
         self.assertTrue(self.ledger.set_state(CONFIG.run_id, RuntimeState.PAPER_ACTIVE, "owner resume").ok)
         self.assertEqual(self.ledger.state(CONFIG.run_id), RuntimeState.PAPER_ACTIVE)
@@ -189,13 +278,13 @@ class LedgerTests(unittest.TestCase):
         injected = False
 
         @contextmanager
-        def halt_before_resume_transaction():
+        def halt_before_resume_transaction(run_id):
             nonlocal injected
             if not injected:
                 injected = True
-                mismatch = other.initialize(changed, tuple(Group))
+                mismatch = self.ledger.initialize(changed, tuple(Group))
                 self.assertFalse(mismatch.ok)
-            with original_transaction() as db:
+            with original_transaction(run_id) as db:
                 yield db
 
         self.ledger.transaction = halt_before_resume_transaction

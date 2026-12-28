@@ -102,6 +102,9 @@ def _run_control(args: argparse.Namespace) -> int:
         if args.command == "report":
             sys.stdout.write(render_json(build(ledger, args.run_id, {})))
             return 3 if state in {RuntimeState.HALTED_DATA, RuntimeState.HALTED_RECONCILIATION} else 0
+        writer = ledger.claim_writer(args.run_id)
+        if not writer.ok:
+            return _error(writer.code, writer.reason or "cannot acquire run writer")
         new_state = RuntimeState.PAPER_PAUSED if args.command == "pause" else RuntimeState.PAPER_ACTIVE
         result = ledger.set_state(args.run_id, new_state, f"CLI {args.command}")
         if not result.ok:

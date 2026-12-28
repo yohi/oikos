@@ -7,7 +7,13 @@ from decimal import Decimal
 from pathlib import Path
 
 from oikos.clock import SimulationClock
-from oikos.data import dataset_digest, load_config, load_frozen, load_frozen_dataset
+from oikos.data import (
+    dataset_digest,
+    frozen_dataset_id,
+    load_config,
+    load_frozen,
+    load_frozen_dataset,
+)
 from oikos.domain import Mode
 
 
@@ -155,6 +161,85 @@ class FrozenDataTests(unittest.TestCase):
         result = clock.advance(gap)
         self.assertEqual(result.code, "DATA_GAP")
         self.assertEqual(clock.now, before)
+
+    def test_clock_rejects_naive_timestamps_before_comparison(self):
+        event = replace(
+            load_frozen(MARKET).value[0],
+            available_at=datetime(2026, 12, 6, 0, 0, 0),
+        )
+        clock = SimulationClock(datetime(2026, 12, 6, 0, 0, 0, tzinfo=timezone.utc))
+
+        result = clock.advance(event)
+
+        self.assertEqual(result.code, "INVALID_INPUT")
+
+    def test_clock_rejects_first_event_before_start_but_allows_equal_time(self):
+        event = load_frozen(MARKET).value[0]
+        equal_clock = SimulationClock(event.available_at)
+        earlier_clock = SimulationClock(load_frozen(MARKET).value[1].available_at)
+
+        self.assertTrue(equal_clock.advance(event).ok)
+        earlier = earlier_clock.advance(event)
+
+        self.assertFalse(earlier.ok)
+        self.assertEqual(earlier.code, "DATA_GAP")
+
+    def test_input_size_is_rejected_over_four_megabytes(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            path = Path(directory) / "oversized.json"
+            path.write_bytes(b" " * 4_000_001)
+
+            result = load_frozen(path)
+
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, "INVALID_INPUT")
+        self.assertIn("4 MiB", result.reason or "")
+
+    def test_huge_json_integer_returns_invalid_input(self):
+        raw = MARKET.read_text(encoding="utf-8").replace('"schema_version": 1', '"schema_version": ' + "9" * 5000, 1)
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            path = Path(directory) / "huge-integer.json"
+            path.write_text(raw, encoding="utf-8")
+
+            result = load_frozen_dataset(path)
+
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, "INVALID_INPUT")
+
+    def test_schema_version_requires_non_boolean_integer_one_at_each_entry(self):
+        for value in (True, 1.0):
+            with self.subTest(value=value):
+                raw_dataset = json.loads(MARKET.read_text(encoding="utf-8"))
+                raw_dataset["schema_version"] = value
+                raw_policy = json.loads(POLICY.read_text(encoding="utf-8"))
+                raw_policy["schema_version"] = value
+                with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+                    dataset_path = Path(directory) / "market.json"
+                    policy_path = Path(directory) / "policy.json"
+                    dataset_path.write_text(json.dumps(raw_dataset), encoding="utf-8")
+                    policy_path.write_text(json.dumps(raw_policy), encoding="utf-8")
+
+                    self.assertFalse(load_frozen_dataset(dataset_path).ok)
+                    self.assertFalse(frozen_dataset_id(dataset_path).ok)
+                    self.assertFalse(
+                        load_config(policy_path, Mode.BACKTEST, "schema-test", "fixture-v1").ok
+                    )
+
+    def test_negative_finite_taker_rate_is_allowed_but_negative_maker_rate_is_not(self):
+        raw = json.loads(POLICY.read_text(encoding="utf-8"))
+        raw["rules"]["taker_rate"] = "-0.001"
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            path = Path(directory) / "negative-taker.json"
+            path.write_text(json.dumps(raw), encoding="utf-8")
+            allowed = load_config(path, Mode.BACKTEST, "negative-taker", "fixture-v1")
+
+            raw["rules"]["maker_rate"] = "-0.001"
+            path.write_text(json.dumps(raw), encoding="utf-8")
+            rejected = load_config(path, Mode.BACKTEST, "negative-maker", "fixture-v1")
+
+        self.assertTrue(allowed.ok, allowed)
+        self.assertEqual(allowed.value.rules.taker_rate, Decimal("-0.001"))
+        self.assertFalse(rejected.ok)
 
     def test_missing_or_disabled_rules_do_not_enable_trading(self):
         result = load_config(POLICY, Mode.BACKTEST, "test-run", "fixture-v1")

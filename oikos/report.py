@@ -72,6 +72,8 @@ def _exit_mark(
     policy: dict[str, Any],
     portfolio: Portfolio,
 ) -> tuple[Decimal | None, Decimal | None]:
+    if portfolio.inventory == 0:
+        return None, Decimal(0)
     snapshot = ledger.latest_snapshot(run_id, group)
     if snapshot is None:
         return None, None
@@ -213,6 +215,13 @@ def _group_report(
 
 
 def build(ledger: Ledger, run_id: str, costs: Mapping[str, Decimal | None]) -> dict[str, Any]:
+    with ledger.read_snapshot() as snapshot:
+        return _build_snapshot(snapshot, run_id, costs)
+
+
+def _build_snapshot(
+    ledger: Ledger, run_id: str, costs: Mapping[str, Decimal | None]
+) -> dict[str, Any]:
     identity = ledger.identity(run_id)
     config = json.loads(identity["config_json"])
     groups = {group.value: _group_report(ledger, run_id, group, config, costs) for group in Group}
@@ -230,6 +239,8 @@ def build(ledger: Ledger, run_id: str, costs: Mapping[str, Decimal | None]) -> d
             groups["HOLD"]["trading_pnl_jpy"] - groups["CASH"]["trading_pnl_jpy"]
         ),
         "AI_SELECT_minus_CASH_trading_pnl_jpy": None,
+        "AI_SELECT_minus_FIXED_trading_pnl_jpy": None,
+        "AI_SELECT_minus_HOLD_trading_pnl_jpy": None,
         "AI_SELECT_status": "NOT_RUN",
         "AI_SELECT_comparison_unavailable": "No recorded proposal; AI_SELECT was not evaluated.",
     }

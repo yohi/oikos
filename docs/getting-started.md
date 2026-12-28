@@ -42,10 +42,13 @@ python3 -m oikos pause --db oikos-backtest.sqlite3 --run-id fixture-backtest
 python3 -m oikos resume --db oikos-backtest.sqlite3 --run-id fixture-backtest
 ```
 
-Pause is durable and cancels open virtual orders while releasing their unused
-reservations. Resume only clears a manual pause; a halted or inconsistent run
-cannot be resumed through this command. Re-running backtest/replay with the
-same run, policy and frozen dataset safely reopens the existing SQLite ledger.
+Pause is durable. Whether open virtual orders are canceled and their unused
+reservations released depends on the policy's `cancel_on_pause` setting. When
+it is `false`, orders remain open and reservations are retained; when `true`,
+`Ledger.set_state` cancels open orders and releases their reservations. Resume
+only clears a manual pause; a halted or inconsistent run cannot be resumed
+through this command. Re-running backtest/replay with the same run, policy and
+frozen dataset safely reopens the existing SQLite ledger.
 
 ## Scope and limitations
 

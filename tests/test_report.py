@@ -1,11 +1,14 @@
 import tempfile
 import unittest
 from dataclasses import replace
+from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import patch
 
+import oikos.report as report_module
 from oikos.data import load_config, load_frozen
-from oikos.domain import Group, Mode, RuntimeState
+from oikos.domain import Fill, Group, Mode, OrderIntent, OrderStatus, RuntimeState, Side
 from oikos.engine import Engine
 from oikos.ledger import Ledger
 from oikos.report import build, render_json
@@ -33,7 +36,7 @@ class ReportTests(unittest.TestCase):
 
     def test_nav_counts_reserved_assets_once(self):
         engine = Engine(self.config, self.ledger)
-        self.assertTrue(engine.step(EVENTS[0]).ok)
+        self.assertTrue(engine.run((EVENTS[0],)).ok)
         report = self._report({"incremental_cost_jpy": Decimal("0")})
         hold = report["groups"]["HOLD"]
         self.assertGreater(hold["reserved_cash_jpy"], Decimal("0"))
@@ -72,8 +75,100 @@ class ReportTests(unittest.TestCase):
         ai = report["groups"]["AI_SELECT"]
         self.assertEqual(ai["execution_status"], "NOT_RUN")
         self.assertIsNone(ai["trading_pnl_jpy"])
+        self.assertIsNone(report["comparisons"]["AI_SELECT_minus_FIXED_trading_pnl_jpy"])
+        self.assertIsNone(report["comparisons"]["AI_SELECT_minus_HOLD_trading_pnl_jpy"])
+        self.assertIn("AI_SELECT_comparison_unavailable", report["comparisons"])
         self.assertNotIn("rank", ai)
         self.assertNotIn("winner", report)
+
+    def test_empty_inventory_has_nav_without_any_price_observation(self):
+        report = self._report({"incremental_cost_jpy": Decimal("0")})
+
+        self.assertEqual(report["groups"]["CASH"]["nav_jpy"], Decimal("10000"))
+        self.assertEqual(report["groups"]["CASH"]["trading_pnl_jpy"], Decimal("0"))
+        self.assertEqual(report["groups"]["HOLD"]["nav_jpy"], Decimal("10000"))
+
+    def test_report_uses_one_read_snapshot_for_all_groups(self):
+        original_group_report = report_module._group_report
+        changed = False
+
+        def mutate_after_first_group(ledger, run_id, group, config, costs):
+            nonlocal changed
+            result = original_group_report(ledger, run_id, group, config, costs)
+            if not changed:
+                changed = True
+                self.ledger.connection.execute(
+                    "UPDATE portfolio SET cash='1' WHERE run_id=?", ("report-run",)
+                )
+            return result
+
+        with patch.object(report_module, "_group_report", mutate_after_first_group):
+            report = self._report({"incremental_cost_jpy": Decimal("0")})
+
+        self.assertTrue(changed)
+        self.assertEqual(
+            {group["cash_jpy"] for group in report["groups"].values()},
+            {Decimal("10000")},
+        )
+
+    def test_fixed_buy_buy_sell_accounting_has_independent_expected_values(self):
+        config = replace(
+            self.config,
+            run_id="fixed-accounting",
+            policy=replace(
+                self.config.policy,
+                max_slippage_bps=Decimal("0"),
+                candle_spread_bps=Decimal("0"),
+            ),
+        )
+        ledger = Ledger(Path(self.temp.name) / "fixed-accounting.sqlite3")
+        self.assertTrue(ledger.initialize(config, tuple(Group)).ok)
+        events = tuple(
+            replace(
+                event,
+                bid=Decimal(price),
+                ask=Decimal(price),
+                bid_qty=Decimal("10"),
+                ask_qty=Decimal("10"),
+                close=Decimal(price),
+            )
+            for event, price in zip(EVENTS[:4], ("100", "100", "120", "150"))
+        )
+        orders = (
+            OrderIntent("buy-100", config.run_id, Group.HOLD, events[0].id, Side.BUY,
+                        Decimal("1"), None, events[0].available_at),
+            OrderIntent("buy-120", config.run_id, Group.HOLD, events[1].id, Side.BUY,
+                        Decimal("1"), None, events[1].available_at),
+            OrderIntent("sell-150", config.run_id, Group.HOLD, events[2].id, Side.SELL,
+                        Decimal("1"), None, events[2].available_at),
+        )
+        fills = (
+            Fill("fill-buy-100", orders[0].id, events[1].id, Decimal("1"), Decimal("100"),
+                 Decimal("1"), events[1].available_at),
+            Fill("fill-buy-120", orders[1].id, events[2].id, Decimal("1"), Decimal("120"),
+                 Decimal("1"), events[2].available_at),
+            Fill("fill-sell-150", orders[2].id, events[3].id, Decimal("1"), Decimal("150"),
+                 Decimal("1"), events[3].available_at),
+        )
+        for index, (order, fill) in enumerate(zip(orders, fills)):
+            reserve_cash = Decimal("122") if index == 1 else Decimal("101") if index == 0 else Decimal("0")
+            reserve_qty = Decimal("1") if index == 2 else Decimal("0")
+            self.assertTrue(ledger.record_intent(order, reserve_cash, reserve_qty).ok)
+            self.assertTrue(
+                ledger.apply_event(
+                    config.run_id,
+                    Group.HOLD,
+                    events[index + 1],
+                    (fill,),
+                    ((order.id, OrderStatus.FILLED),),
+                ).ok
+            )
+
+        report = build(ledger, config.run_id, {"incremental_cost_jpy": Decimal("0")})
+
+        self.assertEqual(report["groups"]["HOLD"]["realized_pnl_jpy"], Decimal("38"))
+        self.assertEqual(report["groups"]["HOLD"]["fees_jpy"], Decimal("3"))
+        ledger.close()
 
     def test_json_output_deterministic(self):
         self.assertTrue(Engine(self.config, self.ledger).run(EVENTS).ok)

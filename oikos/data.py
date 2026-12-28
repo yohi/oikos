@@ -37,9 +37,11 @@ def _read(path: Path) -> Any:
         resolved = Path(path).resolve()
         if not resolved.is_relative_to(Path.cwd().resolve()):
             raise InputError("input path must stay within the current working directory")
-        text = resolved.read_text(encoding="utf-8")
-        if len(text.encode("utf-8")) > 4_000_000:
+        with resolved.open("rb") as source:
+            contents = source.read(4_000_001)
+        if len(contents) > 4_000_000:
             raise InputError("input exceeds 4 MiB")
+        text = contents.decode("utf-8")
         return json.loads(text, object_pairs_hook=_pairs_no_duplicates, parse_constant=_reject_constant)
     except (OSError, UnicodeError, json.JSONDecodeError, InputError) as exc:
         raise InputError(str(exc)) from exc
@@ -132,7 +134,7 @@ def _rules(raw: Any, pair: str) -> InstrumentRules:
         raise InputError("unsupported order type")
     values = {name: _decimal(raw[name], name, positive=name in {
         "min_qty", "qty_step", "price_step", "min_notional", "max_qty"
-    }, nonnegative=name in {"maker_rate", "taker_rate"}) for name in (
+    }, nonnegative=name == "maker_rate") for name in (
         "min_qty", "qty_step", "price_step", "min_notional", "max_qty", "maker_rate", "taker_rate"
     )}
     if values["max_qty"] < values["min_qty"]:
@@ -159,10 +161,16 @@ def _ordered_unique_events(events: tuple[Snapshot, ...]) -> tuple[Snapshot, ...]
     return tuple(unique)
 
 
+def _schema_version_valid(value: Any) -> bool:
+    return not isinstance(value, bool) and isinstance(value, int) and value == 1
+
+
 def load_frozen_dataset(path: Path) -> Result[FrozenDataset]:
     try:
         raw = _keys(_read(path), {"schema_version", "dataset_id", "pair", "rules", "observations"})
-        if raw["schema_version"] != 1 or not isinstance(raw["dataset_id"], str) or not raw["dataset_id"]:
+        if (not _schema_version_valid(raw["schema_version"])
+                or not isinstance(raw["dataset_id"], str)
+                or not raw["dataset_id"]):
             raise InputError("unsupported schema or missing dataset identity")
         pair = raw["pair"]
         if not isinstance(pair, str) or not pair or not isinstance(raw["observations"], list) or not raw["observations"]:
@@ -182,7 +190,7 @@ def load_frozen_dataset(path: Path) -> Result[FrozenDataset]:
         if any(not event.closed for event in events):
             raise InputError("unclosed candle")
         return Result(FrozenDataset(raw["dataset_id"], rules, _ordered_unique_events(events)))
-    except (InputError, TypeError, KeyError) as exc:
+    except (InputError, TypeError, KeyError, ValueError) as exc:
         return Result(None, "INVALID_INPUT", str(exc))
 
 
@@ -196,10 +204,12 @@ def load_frozen(path: Path) -> Result[tuple[Snapshot, ...]]:
 def frozen_dataset_id(path: Path) -> Result[str]:
     try:
         raw = _keys(_read(path), {"schema_version", "dataset_id", "pair", "rules", "observations"})
-        if raw["schema_version"] != 1 or not isinstance(raw["dataset_id"], str) or not raw["dataset_id"]:
+        if (not _schema_version_valid(raw["schema_version"])
+                or not isinstance(raw["dataset_id"], str)
+                or not raw["dataset_id"]):
             raise InputError("unsupported schema or missing dataset identity")
         return Result(raw["dataset_id"])
-    except (InputError, TypeError, KeyError) as exc:
+    except (InputError, TypeError, KeyError, ValueError) as exc:
         return Result(None, "INVALID_INPUT", str(exc))
 
 
@@ -208,7 +218,9 @@ def load_config(path: Path, mode: Mode, run_id: str, dataset_id: str) -> Result[
         raw = _keys(_read(path), {"schema_version", "policy_id", "pair", "max_age_seconds",
                                   "max_order_jpy", "max_exposure_jpy", "max_slippage_bps",
                                   "candle_spread_bps", "candle_liquidity_qty", "cancel_on_pause", "rules"})
-        if raw["schema_version"] != 1 or not isinstance(raw["policy_id"], str) or not raw["policy_id"]:
+        if (not _schema_version_valid(raw["schema_version"])
+                or not isinstance(raw["policy_id"], str)
+                or not raw["policy_id"]):
             raise InputError("invalid policy identity")
         age = raw["max_age_seconds"]
         if isinstance(age, bool) or not isinstance(age, int) or age < 0:

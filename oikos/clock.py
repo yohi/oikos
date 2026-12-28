@@ -44,11 +44,11 @@ class SimulationClock:
         return Result(self.now)
 
     def _validate_event(self, event: Snapshot) -> tuple[str, str] | None:
-        if not event.closed or event.available_at > event.ingested_at:
-            return "INVALID_INPUT", "event is unclosed or unavailable at ingestion"
         timestamps = (event.event_at, event.available_at, event.ingested_at)
         if any(value.tzinfo is None or value.utcoffset() is None for value in timestamps):
             return "INVALID_INPUT", "event timestamps must be offset-aware"
+        if not event.closed or event.available_at > event.ingested_at:
+            return "INVALID_INPUT", "event is unclosed or unavailable at ingestion"
         if event.available_at < event.event_at or event.ingested_at < event.available_at:
             return "INVALID_INPUT", "event timestamps violate causal order"
         if self._is_stale(event):
@@ -63,6 +63,8 @@ class SimulationClock:
 
     def _order_error(self, event: Snapshot) -> tuple[str, str] | None:
         if self._last_event_at is None:
+            if event.available_at < self.now:
+                return "DATA_GAP", "event is earlier than the simulation start time"
             return None
         if event.event_at <= self._last_event_at or event.available_at <= self._last_available_at:
             return "DATA_GAP", "event order is not strictly increasing"

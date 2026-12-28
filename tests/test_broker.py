@@ -6,7 +6,7 @@ from pathlib import Path
 
 from oikos.broker import Broker
 from oikos.data import load_config, load_frozen
-from oikos.domain import Group, Mode, OrderIntent, OrderStatus, Side
+from oikos.domain import Group, Mode, OrderIntent, OrderStatus, RuntimeState, Side
 from oikos.ledger import Ledger
 
 
@@ -113,13 +113,169 @@ class BrokerTests(unittest.TestCase):
         self.assertFalse(self.broker.submit(wrong_intent, wrong_pair).ok)
 
     def test_fee_included_insufficient_cash_rejected_without_negative_balance(self):
-        expensive = replace(EVENTS[1], ask=Decimal("1000000000"), ask_qty=Decimal("1"))
-        intent = self._intent(qty="0.001")
-        result = self.broker.submit(intent, expensive)
+        config, ledger, broker = self._unit_broker(
+            "fee-inclusive-insufficient", max_order="10000", taker_rate="0.001"
+        )
+        expensive = self._unit_event(EVENTS[0], "1000", "10")
+        intent = OrderIntent(
+            broker.intent_id(Group.HOLD, expensive, Side.BUY, Decimal("10")),
+            config.run_id, Group.HOLD, expensive.id, Side.BUY, Decimal("10"),
+            None, expensive.available_at,
+        )
+
+        result = broker.submit(intent, expensive)
+
         self.assertFalse(result.ok)
-        portfolio = self.ledger.portfolio(CONFIG.run_id, Group.HOLD)
+        self.assertEqual(result.code, "INSUFFICIENT_BALANCE")
+        portfolio = ledger.portfolio(config.run_id, Group.HOLD)
         self.assertEqual(portfolio.cash, Decimal("10000"))
         self.assertEqual(portfolio.reserved_cash, Decimal("0"))
+        ledger.close()
+
+    def test_limit_buy_with_adverse_slippage_does_not_fill_above_limit(self):
+        config, ledger, broker = self._unit_broker("limit-slippage")
+        config = replace(
+            config,
+            policy=replace(config.policy, max_slippage_bps=Decimal("100")),
+        )
+        broker = Broker(ledger, config)
+        first = self._unit_event(EVENTS[0], "900", "10")
+        observed = self._unit_event(EVENTS[1], "1000", "10")
+        intent = OrderIntent(
+            broker.intent_id(Group.HOLD, first, Side.BUY, Decimal("1"), Decimal("1000")),
+            config.run_id, Group.HOLD, first.id, Side.BUY, Decimal("1"),
+            Decimal("1000"), first.available_at,
+        )
+
+        self.assertTrue(broker.submit(intent, first).ok)
+        fills = broker.process(Group.HOLD, observed)
+
+        self.assertTrue(fills.ok)
+        self.assertEqual(fills.value, ())
+        self.assertEqual(ledger.portfolio(config.run_id, Group.HOLD).inventory, Decimal("0"))
+        ledger.close()
+
+    def test_same_event_buy_orders_share_observed_capacity(self):
+        config, ledger, broker = self._unit_broker("shared-capacity")
+        first = self._unit_event(EVENTS[0], "1000", "10")
+        observed = self._unit_event(EVENTS[1], "1000", "1")
+        intents = tuple(
+            replace(
+                self._intent(qty="1", snapshot=first, limit="1000"),
+                id=f"capacity-{index}",
+                run_id=config.run_id,
+            )
+            for index in (1, 2)
+        )
+        for intent in intents:
+            self.assertTrue(broker.submit(intent, first).ok)
+
+        fills = broker.process(Group.HOLD, observed)
+
+        self.assertTrue(fills.ok)
+        self.assertEqual(sum((fill.qty for fill in fills.value), Decimal("0")), Decimal("1"))
+        ledger.close()
+
+    def test_same_event_buy_orders_share_exposure_limit(self):
+        config, ledger, broker = self._unit_broker(
+            "shared-exposure", max_exposure="1500"
+        )
+        first = self._unit_event(EVENTS[0], "1000", "10")
+        observed = self._unit_event(EVENTS[1], "1000", "2")
+        intents = tuple(
+            replace(
+                self._intent(qty="1", snapshot=first, limit="1000"),
+                id=f"exposure-{index}",
+                run_id=config.run_id,
+            )
+            for index in (1, 2)
+        )
+        for intent in intents:
+            self.assertTrue(broker.submit(intent, first).ok)
+
+        fills = broker.process(Group.HOLD, observed)
+
+        self.assertTrue(fills.ok)
+        self.assertEqual(sum((fill.qty for fill in fills.value), Decimal("0")), Decimal("1"))
+        self.assertLessEqual(
+            ledger.portfolio(config.run_id, Group.HOLD).inventory * Decimal("1000"),
+            config.policy.max_exposure_jpy,
+        )
+        ledger.close()
+
+    def test_resubmitting_same_intent_returns_existing_state_before_reserving(self):
+        intent = self._intent()
+        first = self.broker.submit(intent, EVENTS[0])
+
+        repeated = self.broker.submit(intent, EVENTS[0])
+
+        self.assertEqual(first.value, OrderStatus.OPEN)
+        self.assertEqual(repeated.value, OrderStatus.OPEN)
+        self.assertEqual(self.ledger.reservation(intent.id)[0], Decimal("10000"))
+        conflict = self.broker.submit(replace(intent, qty=Decimal("0.0002")), EVENTS[0])
+        self.assertFalse(conflict.ok)
+        self.assertEqual(conflict.code, "CONFLICT")
+
+    def test_reprocessing_same_partial_fill_event_returns_saved_fill(self):
+        config, ledger, broker = self._unit_broker("same-event-replay")
+        first = self._unit_event(EVENTS[0], "1000", "10")
+        observed = self._unit_event(EVENTS[1], "1000", "1")
+        intent = OrderIntent(
+            broker.intent_id(Group.HOLD, first, Side.BUY, Decimal("2")),
+            config.run_id, Group.HOLD, first.id, Side.BUY, Decimal("2"),
+            None, first.available_at,
+        )
+        self.assertTrue(broker.submit(intent, first).ok)
+        initial = broker.process(Group.HOLD, observed)
+
+        repeated = broker.process(Group.HOLD, observed)
+
+        self.assertTrue(repeated.ok)
+        self.assertEqual(repeated.value, initial.value)
+        self.assertEqual(len(ledger.fills(config.run_id, Group.HOLD)), 1)
+        ledger.close()
+
+    def test_reprocessing_older_committed_event_returns_its_saved_fills(self):
+        config, ledger, broker = self._unit_broker("older-event-replay")
+        first = self._unit_event(EVENTS[0], "1000", "10")
+        observed = self._unit_event(EVENTS[1], "1000", "1")
+        later = self._unit_event(EVENTS[2], "1000", "1")
+        intent = OrderIntent(
+            broker.intent_id(Group.HOLD, first, Side.BUY, Decimal("2")),
+            config.run_id,
+            Group.HOLD,
+            first.id,
+            Side.BUY,
+            Decimal("2"),
+            None,
+            first.available_at,
+        )
+        self.assertTrue(broker.submit(intent, first).ok)
+        initial = broker.process(Group.HOLD, observed)
+        self.assertTrue(initial.ok, initial)
+        self.assertTrue(broker.process(Group.HOLD, later).ok)
+
+        repeated = broker.process(Group.HOLD, observed)
+
+        self.assertTrue(repeated.ok, repeated)
+        self.assertEqual(repeated.value, initial.value)
+        self.assertEqual(len(ledger.fills(config.run_id, Group.HOLD)), 2)
+        ledger.close()
+
+    def test_conflicting_replay_of_committed_event_keeps_reconciliation_halt(self):
+        intent = self._intent()
+        self.assertTrue(self.broker.submit(intent, EVENTS[0]).ok)
+        self.assertTrue(self.broker.process(Group.HOLD, EVENTS[1]).ok)
+        conflict = replace(EVENTS[1], close=EVENTS[1].close + Decimal("1"))
+
+        result = self.broker.process(Group.HOLD, conflict)
+
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, "CONFLICT")
+        self.assertEqual(
+            self.ledger.state(CONFIG.run_id),
+            RuntimeState.HALTED_RECONCILIATION,
+        )
 
     def test_no_unowned_sell(self):
         intent = self._intent(side=Side.SELL)
@@ -181,6 +337,7 @@ class BrokerTests(unittest.TestCase):
 
         ledger.close()
         ledger = Ledger(Path(self.temp.name) / "gap-partial.sqlite3")
+        self.assertTrue(ledger.initialize(config, tuple(Group)).ok)
         broker = Broker(ledger, config)
         reopened = ledger.portfolio(config.run_id, Group.HOLD)
         self.assertEqual(reopened.cash, Decimal("4000"))

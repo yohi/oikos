@@ -33,6 +33,7 @@ class Engine:
         self._history: list[Snapshot] = []
         self._by_id: dict[str, Snapshot] = {}
         self._active_frozen_rules: InstrumentRules | None = None
+        self._active_frozen_events: tuple[Snapshot, ...] | None = None
 
     def run(
         self, events: Iterable[Snapshot], frozen_rules: InstrumentRules | None = None
@@ -40,6 +41,9 @@ class Engine:
         frozen = tuple(events)
         if not frozen:
             return Result(None, "INVALID_INPUT", "no market observations")
+        writer = self.ledger.claim_writer(self.config.run_id)
+        if not writer.ok:
+            return writer
         rules = self.config.rules if frozen_rules is None else frozen_rules
         if frozen_rules is not None and frozen_rules != self.config.rules:
             reason = "frozen instrument rules differ from policy instrument rules"
@@ -60,6 +64,7 @@ class Engine:
         if not identity.ok:
             return identity
         self._active_frozen_rules = frozen_rules
+        self._active_frozen_events = frozen
         for event in frozen:
             result = self.step(event, frozen_rules=frozen_rules)
             if not result.ok:
@@ -69,6 +74,14 @@ class Engine:
     def step(
         self, event: Snapshot, frozen_rules: InstrumentRules | None = None
     ) -> Result[None]:
+        if self._active_frozen_events is None:
+            return Result(
+                None,
+                "INVALID_INPUT",
+                "step requires a complete dataset bound through run()",
+            )
+        if event not in self._active_frozen_events:
+            return Result(None, "INVALID_INPUT", "event is outside the bound frozen dataset")
         rules = frozen_rules or self._active_frozen_rules or self.config.rules
         rejected = self._validate_rule_identity(rules)
         if rejected is not None:

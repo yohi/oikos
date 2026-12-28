@@ -50,13 +50,9 @@ class EngineTests(unittest.TestCase):
         replay.close()
 
     def test_no_lookahead_and_only_later_event_can_fill(self):
-        ledger, engine = self._run(Mode.BACKTEST, "causal", self.directory / "causal.sqlite3", EVENTS[:1])
-        self.assertEqual(ledger.fills("causal"), ())
-        self.assertEqual(ledger.open_intents("causal", Group.HOLD)[0].snapshot_id, EVENTS[0].id)
-        self.assertEqual(ledger.checkpoint("causal", Group.HOLD), EVENTS[0].id)
-        result = engine.step(EVENTS[1])
-        self.assertTrue(result.ok, result)
-        self.assertTrue(all(fill.snapshot_id == EVENTS[1].id for fill in ledger.fills("causal")))
+        ledger, _ = self._run(Mode.BACKTEST, "causal", self.directory / "causal.sqlite3", EVENTS)
+        self.assertTrue(any(fill.snapshot_id == EVENTS[1].id for fill in ledger.fills("causal")))
+        self.assertFalse(any(fill.snapshot_id == EVENTS[0].id for fill in ledger.fills("causal")))
         ledger.close()
 
     def test_invalid_event_durably_halts_without_advancing_checkpoint(self):
@@ -64,9 +60,8 @@ class EngineTests(unittest.TestCase):
         ledger = Ledger(self.directory / "invalid-event.sqlite3")
         ledger.initialize(config, tuple(Group))
         engine = Engine(config, ledger)
-        self.assertTrue(engine.step(EVENTS[0]).ok)
         invalid = replace(EVENTS[1], available_at=EVENTS[1].available_at.replace(year=2030))
-        result = engine.step(invalid)
+        result = engine.run((EVENTS[0], invalid))
         self.assertFalse(result.ok)
         self.assertEqual(ledger.state("invalid-event"), RuntimeState.HALTED_DATA)
         self.assertEqual(ledger.checkpoint("invalid-event", Group.CASH), EVENTS[0].id)
@@ -77,8 +72,7 @@ class EngineTests(unittest.TestCase):
         ledger = Ledger(self.directory / "conflicting-event.sqlite3")
         ledger.initialize(config, tuple(Group))
         engine = Engine(config, ledger)
-        self.assertTrue(engine.step(EVENTS[0]).ok)
-        result = engine.step(replace(EVENTS[0], close=EVENTS[0].close + 1))
+        result = engine.run((EVENTS[0], replace(EVENTS[0], close=EVENTS[0].close + 1)))
         self.assertFalse(result.ok)
         self.assertEqual(ledger.state("conflicting-event"), RuntimeState.HALTED_DATA)
         self.assertEqual(ledger.checkpoint("conflicting-event", Group.CASH), EVENTS[0].id)
@@ -90,7 +84,7 @@ class EngineTests(unittest.TestCase):
         ledger.initialize(config, tuple(Group))
         engine = Engine(config, ledger)
         wrong = replace(EVENTS[0], pair="other_jpy")
-        self.assertFalse(engine.step(wrong).ok)
+        self.assertFalse(engine.run((wrong,)).ok)
         self.assertEqual(ledger.state("wrong-pair"), RuntimeState.HALTED_DATA)
         self.assertIsNone(ledger.checkpoint("wrong-pair", Group.CASH))
         ledger.close()
@@ -318,7 +312,7 @@ class EngineTests(unittest.TestCase):
 
         inject_failure(engine, ledger)
         with self.assertRaisesRegex(RuntimeError, "injected interruption"):
-            engine.step(EVENTS[0])
+            engine.run(EVENTS[:1])
         ledger.close()
 
         reopened = Ledger(db)
@@ -377,7 +371,7 @@ class EngineTests(unittest.TestCase):
 
         ledger.record_decision = interrupt_on_hold
         with self.assertRaisesRegex(RuntimeError, "injected interruption"):
-            engine.step(EVENTS[0])
+            engine.run(EVENTS[:1])
         before = (
             ledger.fills(run_id),
             ledger.decisions(run_id),
@@ -390,8 +384,7 @@ class EngineTests(unittest.TestCase):
         if reuse_engine:
             resumed.ledger = ledger
             resumed.broker.ledger = ledger
-        event = EVENTS[0] if same_event else EVENTS[1]
-        result = resumed.step(event)
+        result = resumed.run(EVENTS)
 
         self.assertFalse(result.ok)
         self.assertEqual(ledger.state(run_id), RuntimeState.HALTED_RECONCILIATION)
@@ -418,24 +411,23 @@ class EngineTests(unittest.TestCase):
         ledger = Ledger(db)
         self.assertTrue(ledger.initialize(config, tuple(Group)).ok)
         engine = Engine(config, ledger)
-        self.assertTrue(engine.step(EVENTS[0]).ok)
         original_decision = engine._decision_for
 
         def interrupt_after_hold_fill(group, event, history):
-            if group is Group.HOLD:
+            if group is Group.HOLD and event.id == EVENTS[1].id:
                 raise RuntimeError("injected interruption")
             return original_decision(group, event, history)
 
         engine._decision_for = interrupt_after_hold_fill
         with self.assertRaisesRegex(RuntimeError, "injected interruption"):
-            engine.step(EVENTS[1])
+            engine.run(EVENTS)
         committed_fills = ledger.fills(config.run_id, Group.HOLD)
         committed_portfolio = ledger.portfolio(config.run_id, Group.HOLD)
         self.assertEqual(len(committed_fills), 1)
         ledger.close()
 
         reopened = Ledger(db)
-        result = Engine(config, reopened).run(EVENTS[:2])
+        result = Engine(config, reopened).run(EVENTS)
 
         self.assertFalse(result.ok)
         self.assertEqual(reopened.state(config.run_id), RuntimeState.HALTED_RECONCILIATION)
@@ -580,6 +572,76 @@ class EngineTests(unittest.TestCase):
         )
         ledger.close()
 
+    def test_bound_frozen_dataset_rejects_out_of_dataset_step(self):
+        ledger, engine = self._run(
+            Mode.BACKTEST, "bound-step", self.directory / "bound-step.sqlite3", EVENTS
+        )
+        extra = replace(
+            EVENTS[-1],
+            id="outside-frozen-dataset",
+            event_at=EVENTS[-1].event_at + timedelta(seconds=60),
+            available_at=EVENTS[-1].available_at + timedelta(seconds=60),
+            ingested_at=EVENTS[-1].ingested_at + timedelta(seconds=60),
+        )
+        before = ledger.decisions("bound-step")
+
+        result = engine.step(extra)
+
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, "INVALID_INPUT")
+        self.assertEqual(ledger.decisions("bound-step"), before)
+        self.assertEqual(ledger.checkpoint("bound-step", Group.HOLD), EVENTS[-1].id)
+        ledger.close()
+
+    def test_step_requires_a_complete_bound_frozen_dataset(self):
+        config = load_config(POLICY, Mode.BACKTEST, "unbound-step", "synthetic-btc-jpy-v1").value
+        config = replace(
+            config,
+            rules=replace(
+                config.rules,
+                effective_at=EVENTS[0].available_at + timedelta(seconds=1),
+            ),
+        )
+        ledger = Ledger(self.directory / "unbound-step.sqlite3")
+        self.assertTrue(ledger.initialize(config, tuple(Group)).ok)
+        engine = Engine(config, ledger)
+
+        result = engine.step(EVENTS[0])
+
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, "INVALID_INPUT")
+        self.assertEqual(ledger.state(config.run_id), RuntimeState.PAPER_ACTIVE)
+        self.assertIsNone(ledger.checkpoint(config.run_id, Group.CASH))
+        self.assertEqual(ledger.decisions(config.run_id), ())
+        ledger.close()
+
+    def test_restart_requires_full_history_before_fixed_step_and_replays_same_decisions(self):
+        db = self.directory / "restart-fixed-history.sqlite3"
+        ledger, _ = self._run(Mode.BACKTEST, "restart-fixed", db, EVENTS)
+        fixed_before = tuple(
+            (item["event_id"], item["action"], item["reason"])
+            for item in ledger.decisions("restart-fixed", Group.FIXED)
+        )
+        ledger.close()
+
+        reopened = Ledger(db)
+        restarted = Engine(
+            load_config(POLICY, Mode.BACKTEST, "restart-fixed", "synthetic-btc-jpy-v1").value,
+            reopened,
+        )
+        direct = restarted.step(EVENTS[-1])
+        replay = restarted.run(EVENTS)
+        fixed_after = tuple(
+            (item["event_id"], item["action"], item["reason"])
+            for item in reopened.decisions("restart-fixed", Group.FIXED)
+        )
+
+        self.assertFalse(direct.ok)
+        self.assertEqual(direct.code, "INVALID_INPUT")
+        self.assertTrue(replay.ok, replay)
+        self.assertEqual(fixed_after, fixed_before)
+        reopened.close()
+
     def test_direct_step_rejects_future_policy_rules_without_processing_event(self):
         config = load_config(POLICY, Mode.BACKTEST, "future-rules-step", "synthetic-btc-jpy-v1").value
         future_rules = replace(
@@ -592,7 +654,7 @@ class EngineTests(unittest.TestCase):
         engine = Engine(config, ledger)
         initial_clock = engine.clock.now
 
-        result = engine.step(EVENTS[0])
+        result = engine.run((EVENTS[0],))
 
         self.assertFalse(result.ok)
         self.assertEqual(result.code, "INVALID_INPUT")
@@ -616,7 +678,7 @@ class EngineTests(unittest.TestCase):
         self.assertTrue(ledger.initialize(config, tuple(Group)).ok)
         engine = Engine(config, ledger)
 
-        result = engine.step(EVENTS[0], frozen_rules=future_rules)
+        result = engine.run((EVENTS[0],), frozen_rules=future_rules)
 
         self.assertFalse(result.ok)
         self.assertEqual(result.code, "INVALID_INPUT")
@@ -634,7 +696,7 @@ class EngineTests(unittest.TestCase):
         self.assertTrue(ledger.initialize(config, tuple(Group)).ok)
         engine = Engine(config, ledger)
 
-        result = engine.step(EVENTS[0], frozen_rules=boundary_rules)
+        result = engine.run((EVENTS[0],), frozen_rules=boundary_rules)
 
         self.assertTrue(result.ok, result)
         self.assertEqual(ledger.checkpoint(config.run_id, Group.HOLD), EVENTS[0].id)
@@ -678,14 +740,17 @@ class EngineTests(unittest.TestCase):
         config = load_config(POLICY, Mode.REPLAY, "pause", "synthetic-btc-jpy-v1").value
         ledger = Ledger(db)
         ledger.initialize(config, tuple(Group))
-        engine = Engine(config, ledger)
-        self.assertTrue(engine.step(EVENTS[0]).ok)
         self.assertTrue(ledger.set_state("pause", RuntimeState.PAPER_PAUSED, "test pause").ok)
-        self.assertTrue(engine.step(EVENTS[1]).ok)
+        self.assertTrue(Engine(config, ledger).run(EVENTS).ok)
         self.assertEqual(ledger.fills("pause"), ())
         self.assertTrue(ledger.set_state("pause", RuntimeState.PAPER_ACTIVE, "test resume").ok)
-        self.assertTrue(engine.run(EVENTS[2:]).ok)
-        self.assertGreaterEqual(len(ledger.fills("pause", Group.HOLD)), 0)
+        ledger.close()
+        ledger = Ledger(db)
+        self.assertTrue(ledger.initialize(config, tuple(Group)).ok)
+        self.assertTrue(Engine(config, ledger).run(EVENTS).ok)
+        self.assertGreater(len(ledger.fills("pause", Group.HOLD)), 0)
+        for group in Group:
+            self.assertEqual(ledger.checkpoint("pause", group), EVENTS[-1].id)
         ledger.close()
 
     def test_cli_exit_codes_and_no_live_mode(self):

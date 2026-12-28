@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -23,6 +24,11 @@ from .domain import (
     Side,
     Snapshot,
 )
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 _TERMINAL = {OrderStatus.REJECTED, OrderStatus.FILLED, OrderStatus.CANCELED}
 _ALLOWED = {
@@ -76,6 +82,7 @@ class Ledger:
         self.connection.execute("PRAGMA journal_mode=WAL")
         self.connection.execute("PRAGMA synchronous=FULL")
         self._schema()
+        self._writer_lock_fds: dict[str, int] = {}
 
     def _schema(self) -> None:
         self.connection.executescript(
@@ -183,7 +190,9 @@ class Ledger:
         )
 
     @contextmanager
-    def transaction(self) -> Iterator[sqlite3.Connection]:
+    def transaction(self, run_id: str) -> Iterator[sqlite3.Connection]:
+        if run_id not in self._writer_lock_fds:
+            raise RuntimeError("transaction requires active run writer ownership")
         self.connection.execute("BEGIN IMMEDIATE")
         try:
             yield self.connection
@@ -195,14 +204,87 @@ class Ledger:
     def close(self) -> None:
         if self.connection:
             self.connection.close()
+            self.connection = None
+        for fd in self._writer_lock_fds.values():
+            self._unlock_fd(fd)
+            os.close(fd)
+        self._writer_lock_fds.clear()
+
+    @contextmanager
+    def read_snapshot(self) -> Iterator[Ledger]:
+        connection = sqlite3.connect(
+            f"{self.path.as_uri()}?mode=ro",
+            isolation_level=None,
+            uri=True,
+        )
+        connection.row_factory = _dict_row
+        connection.execute("PRAGMA query_only=ON")
+        connection.execute("BEGIN")
+        reader = object.__new__(Ledger)
+        reader.path = self.path
+        reader.connection = connection
+        reader._writer_lock_fds = {}
+        try:
+            yield reader
+        finally:
+            connection.execute("ROLLBACK")
+            connection.close()
+
+    @staticmethod
+    def _lock_fd(fd: int) -> None:
+        if os.name == "nt":
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b"\0")
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    @staticmethod
+    def _unlock_fd(fd: int) -> None:
+        if os.name == "nt":
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+
+    def _acquire_writer_lock(self, run_id: str) -> bool:
+        if run_id in self._writer_lock_fds:
+            return True
+        suffix = hashlib.sha256(run_id.encode("utf-8")).hexdigest()[:24]
+        path = self.path.with_name(f".{self.path.name}.{suffix}.writer-lock")
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        except OSError:
+            return False
+        try:
+            self._lock_fd(fd)
+        except OSError:
+            os.close(fd)
+            return False
+        self._writer_lock_fds[run_id] = fd
+        return True
+
+    def _release_writer_lock(self, run_id: str) -> None:
+        fd = self._writer_lock_fds.pop(run_id, None)
+        if fd is not None:
+            self._unlock_fd(fd)
+            os.close(fd)
+
+    def _owns_writer(self, run_id: str) -> bool:
+        return run_id in self._writer_lock_fds
 
     def initialize(self, config: RunConfig, groups: tuple[Group, ...]) -> Result[None]:
         if len(set(groups)) != len(groups) or not groups:
             return Result(None, "INVALID_INPUT", "groups must be unique and non-empty")
+        already_owned = self._owns_writer(config.run_id)
+        if not self._acquire_writer_lock(config.run_id):
+            return Result(None, "CONFLICT", "run already has an active ledger writer")
         config_json = canonical_json(config)
         digest = hashlib.sha256(config_json.encode("utf-8")).hexdigest()
+        initialized = False
         try:
-            with self.transaction() as db:
+            with self.transaction(config.run_id) as db:
                 row = db.execute("SELECT config_digest FROM run WHERE run_id=?", (config.run_id,)).fetchone()
                 if row:
                     if row["config_digest"] != digest:
@@ -214,6 +296,7 @@ class Ledger:
                     }
                     if existing != {group.value for group in groups}:
                         return Result(None, "CONFLICT", "run group set differs from initialized groups")
+                    initialized = True
                     return Result(None)
                 db.execute(
                     "INSERT INTO run VALUES(?,?,?,?,?,?)",
@@ -224,9 +307,29 @@ class Ledger:
                                (config.run_id, group.value, "10000", "0"))
                     db.execute("INSERT INTO portfolio VALUES(?,?,?,?)",
                                (config.run_id, group.value, "10000", "0"))
+            initialized = True
             return Result(None)
         except sqlite3.Error as exc:
             return Result(None, "HALTED", str(exc))
+        finally:
+            if not initialized and not already_owned:
+                self._release_writer_lock(config.run_id)
+
+    def claim_writer(self, run_id: str) -> Result[None]:
+        already_owned = self._owns_writer(run_id)
+        if not self._acquire_writer_lock(run_id):
+            return Result(None, "CONFLICT", "run already has an active ledger writer")
+        run = self.connection.execute(
+            "SELECT 1 FROM run WHERE run_id=?", (run_id,)
+        ).fetchone()
+        groups = self.connection.execute(
+            "SELECT 1 FROM portfolio_initial WHERE run_id=? LIMIT 1", (run_id,)
+        ).fetchone()
+        if run is None or groups is None:
+            if not already_owned:
+                self._release_writer_lock(run_id)
+            return Result(None, "INVALID_INPUT", "unknown or uninitialized run")
+        return Result(None)
 
     def portfolio(self, run_id: str, group: Group) -> Portfolio:
         row = self.connection.execute(
@@ -244,11 +347,13 @@ class Ledger:
     def record_intent(
         self, intent: OrderIntent, reserved_cash: Decimal = Decimal(0), reserved_qty: Decimal = Decimal(0)
     ) -> Result[None]:
+        if not self._owns_writer(intent.run_id):
+            return Result(None, "CONFLICT", "intent write requires active run writer ownership")
         if reserved_cash < 0 or reserved_qty < 0:
             return Result(None, "INVALID_INPUT", "reservation cannot be negative")
         payload = canonical_json(intent)
         try:
-            with self.transaction() as db:
+            with self.transaction(intent.run_id) as db:
                 existing = db.execute("SELECT payload FROM order_intent WHERE intent_id=?", (intent.id,)).fetchone()
                 if existing:
                     if existing["payload"] != payload:
@@ -320,8 +425,15 @@ class Ledger:
         return (Decimal(0), Decimal(0)) if row is None else (Decimal(row["cash"]), Decimal(row["qty"]))
 
     def transition(self, intent_id: str, status: OrderStatus) -> Result[None]:
+        intent_row = self.connection.execute(
+            "SELECT run_id FROM order_intent WHERE intent_id=?", (intent_id,)
+        ).fetchone()
+        if intent_row is None:
+            return Result(None, "INVALID_INPUT", "unknown intent")
+        if intent_row["run_id"] not in self._writer_lock_fds:
+            return Result(None, "CONFLICT", "transition requires active run writer ownership")
         try:
-            with self.transaction() as db:
+            with self.transaction(intent_row["run_id"]) as db:
                 row = db.execute(_INTENT_SELECT, (intent_id,)).fetchone()
                 if row is None:
                     return Result(None, "INVALID_INPUT", "unknown intent")
@@ -359,9 +471,11 @@ class Ledger:
         fills: tuple[Fill, ...],
         transitions: tuple[tuple[str, OrderStatus], ...],
     ) -> Result[None]:
+        if not self._owns_writer(run_id):
+            return Result(None, "CONFLICT", "event write requires active run writer ownership")
         payload_event = canonical_json(event)
         try:
-            with self.transaction() as db:
+            with self.transaction(run_id) as db:
                 duplicate = self._duplicate_event_result(db, run_id, group, event, fills, payload_event)
                 if duplicate is not None:
                     return duplicate
@@ -373,7 +487,7 @@ class Ledger:
                 db.execute("INSERT INTO market_snapshot VALUES(?,?,?,?)",
                            (run_id, group.value, event.id, payload_event))
                 self._apply_fills(db, run_id, group, event, fills)
-                self._apply_transitions(db, run_id, event, transitions)
+                self._apply_transitions(db, run_id, group, event, transitions)
                 db.execute(
                     "INSERT INTO event_checkpoint VALUES(?,?,?,?) ON CONFLICT(run_id,group_id) "
                     "DO UPDATE SET event_id=excluded.event_id,event_at=excluded.event_at",
@@ -396,15 +510,14 @@ class Ledger:
         fills: tuple[Fill, ...],
         payload_event: str,
     ) -> Result[None] | None:
-        prior = db.execute(_CHECKPOINT_EVENT_SELECT, (run_id, group.value)).fetchone()
-        if prior is None or prior["event_id"] != event.id:
-            return None
         saved_event = db.execute(
             "SELECT payload FROM market_snapshot WHERE run_id=? AND group_id=? AND event_id=?",
             (run_id, group.value, event.id),
         ).fetchone()
-        if saved_event is None or saved_event["payload"] != payload_event:
-            raise _Abort("CONFLICT", "checkpoint event id has conflicting snapshot payload", halt=True)
+        if saved_event is None:
+            return None
+        if saved_event["payload"] != payload_event:
+            raise _Abort("CONFLICT", "committed event id has conflicting snapshot payload", halt=True)
         for fill in fills:
             row = db.execute("SELECT payload FROM fill WHERE fill_id=?", (fill.id,)).fetchone()
             if row is None or row["payload"] != canonical_json(fill):
@@ -421,7 +534,9 @@ class Ledger:
             "SELECT payload FROM market_snapshot WHERE run_id=? AND group_id=? AND event_id=?",
             (run_id, group.value, prior["event_id"]),
         ).fetchone()
-        if previous_event and event.available_at.isoformat() <= json.loads(previous_event["payload"])["available_at"]:
+        if previous_event and event.available_at <= datetime.fromisoformat(
+            json.loads(previous_event["payload"])["available_at"].replace("Z", "+00:00")
+        ):
             self._halt(db, run_id, "out-of-order event checkpoint")
             return Result(None, "CONFLICT", "event checkpoint cannot move backward")
         return None
@@ -504,15 +619,19 @@ class Ledger:
         self,
         db: sqlite3.Connection,
         run_id: str,
+        group: Group,
         event: Snapshot,
         transitions: tuple[tuple[str, OrderStatus], ...],
     ) -> None:
         for intent_id, status in transitions:
             row = db.execute(
-                "SELECT status,created_at,qty FROM order_intent WHERE intent_id=?", (intent_id,)
+                "SELECT status,created_at,qty,run_id,group_id FROM order_intent WHERE intent_id=?",
+                (intent_id,),
             ).fetchone()
             if row is None:
                 raise _Abort("INVALID_INPUT", "unknown order transition")
+            if row["run_id"] != run_id or row["group_id"] != group.value:
+                raise _Abort("CONFLICT", "order transition does not belong to run/group")
             current = OrderStatus(row["status"])
             filled_qty = self._filled_qty(db, intent_id)
             order_qty = Decimal(row["qty"])
@@ -564,9 +683,40 @@ class Ledger:
                           Decimal(row["price"]), Decimal(row["fee_jpy"]),
                           datetime.fromisoformat(row["filled_at"])) for row in rows)
 
+    def event_fills(
+        self, run_id: str, group: Group, event: Snapshot
+    ) -> Result[tuple[Fill, ...]] | None:
+        saved = self.connection.execute(
+            "SELECT payload FROM market_snapshot WHERE run_id=? AND group_id=? AND event_id=?",
+            (run_id, group.value, event.id),
+        ).fetchone()
+        if saved is None:
+            return None
+        if saved["payload"] != canonical_json(event):
+            return Result(None, "CONFLICT", "committed event id has conflicting snapshot payload")
+        rows = self.connection.execute(
+            "SELECT f.* FROM fill f JOIN order_intent i ON i.intent_id=f.intent_id "
+            "WHERE i.run_id=? AND i.group_id=? AND f.snapshot_id=? ORDER BY f.fill_id",
+            (run_id, group.value, event.id),
+        ).fetchall()
+        return Result(tuple(
+            Fill(
+                row["fill_id"],
+                row["intent_id"],
+                row["snapshot_id"],
+                Decimal(row["qty"]),
+                Decimal(row["price"]),
+                Decimal(row["fee_jpy"]),
+                datetime.fromisoformat(row["filled_at"]),
+            )
+            for row in rows
+        ))
+
     def record_decision(self, run_id: str, decision: Decision) -> Result[None]:
+        if not self._owns_writer(run_id):
+            return Result(None, "CONFLICT", "decision write requires active run writer ownership")
         try:
-            with self.transaction() as db:
+            with self.transaction(run_id) as db:
                 prior = db.execute(
                     "SELECT action,reason,target_fraction FROM decision "
                     "WHERE run_id=? AND group_id=? AND event_id=?",
@@ -604,12 +754,14 @@ class Ledger:
         return tuple(dict(row) for row in rows)
 
     def record_equity(self, run_id: str, group: Group, event: Snapshot, mark_price: Decimal) -> Result[None]:
+        if not self._owns_writer(run_id):
+            return Result(None, "CONFLICT", "equity write requires active run writer ownership")
         portfolio = self.portfolio(run_id, group)
         nav = portfolio.cash + portfolio.inventory * mark_price
         values = (event.event_at.isoformat(), format(portfolio.cash, "f"), format(portfolio.inventory, "f"),
                   format(mark_price, "f"), format(nav, "f"))
         try:
-            with self.transaction() as db:
+            with self.transaction(run_id) as db:
                 prior = db.execute(
                     "SELECT event_at,cash,inventory,mark_price,nav FROM equity_snapshot "
                     "WHERE run_id=? AND group_id=? AND event_id=?",
@@ -663,8 +815,10 @@ class Ledger:
         )
 
     def set_dataset_digest(self, run_id: str, digest: str) -> Result[None]:
+        if not self._owns_writer(run_id):
+            return Result(None, "CONFLICT", "dataset write requires active run writer ownership")
         try:
-            with self.transaction() as db:
+            with self.transaction(run_id) as db:
                 row = db.execute("SELECT dataset_digest FROM run_identity WHERE run_id=?", (run_id,)).fetchone()
                 if row is not None and row["dataset_digest"] not in {None, digest}:
                     self._halt(db, run_id, "dataset digest mismatch")
@@ -691,8 +845,10 @@ class Ledger:
         }
 
     def reconcile(self, run_id: str) -> Result[None]:
+        if not self._owns_writer(run_id):
+            return Result(None, "CONFLICT", "reconciliation requires active run writer ownership")
         try:
-            with self.transaction() as db:
+            with self.transaction(run_id) as db:
                 return self._reconcile_in_transaction(db, run_id)
         except (sqlite3.Error, ValueError) as exc:
             return Result(None, "HALTED", str(exc))
@@ -712,8 +868,10 @@ class Ledger:
         return self._reconcile_checkpoints(db, run_id)
 
     def verify_event_completion(self, run_id: str) -> Result[None]:
+        if not self._owns_writer(run_id):
+            return Result(None, "CONFLICT", "checkpoint verification requires active run writer ownership")
         try:
-            with self.transaction() as db:
+            with self.transaction(run_id) as db:
                 return self._verify_event_completion_in_transaction(db, run_id)
         except sqlite3.Error as exc:
             return Result(None, "HALTED", str(exc))
@@ -845,8 +1003,10 @@ class Ledger:
         return row["state_reason"]
 
     def set_state(self, run_id: str, state: RuntimeState, reason: str) -> Result[None]:
+        if not self._owns_writer(run_id):
+            return Result(None, "CONFLICT", "state write requires active run writer ownership")
         try:
-            with self.transaction() as db:
+            with self.transaction(run_id) as db:
                 run_row = db.execute(
                     "SELECT runtime_state,config_json FROM run WHERE run_id=?", (run_id,)
                 ).fetchone()

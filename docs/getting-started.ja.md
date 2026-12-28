@@ -36,7 +36,7 @@ python3 -m oikos pause --db oikos-backtest.sqlite3 --run-id fixture-backtest
 python3 -m oikos resume --db oikos-backtest.sqlite3 --run-id fixture-backtest
 ```
 
-Pause状態はSQLiteに保存され、未約定の仮想注文を取消して未使用のReservationを解放します。Resumeで解除できるのは手動Pauseだけです。停止状態や不整合のある実行は、このコマンドでは再開できません。同じ実行ID、policy、固定データで再実行すると、既存のSQLite台帳を安全に再開します。
+Pause状態はSQLiteに保存されます。未約定注文の取消しと未使用Reservationの解放は、policyの`cancel_on_pause`設定に依存します。`false`の場合は注文を取り消さずReservationも保持し、`true`の場合は`Ledger.set_state`が未約定注文を取り消してReservationを解放します。Resumeで解除できるのは手動Pauseだけです。停止状態や不整合のある実行は、このコマンドでは再開できません。同じ実行ID、policy、固定データで再実行すると、既存のSQLite台帳を安全に再開します。
 
 ## 範囲と制約
 
