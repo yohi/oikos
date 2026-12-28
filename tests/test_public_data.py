@@ -1,0 +1,246 @@
+import hashlib
+import unittest
+from datetime import datetime, timezone
+from decimal import Decimal
+from unittest.mock import Mock
+
+from oikos.domain import Result, Snapshot
+from oikos.public_data import HTTPSPublicTransport, PublicDataAdapter, normalize
+from oikos.public_policy import PublicPolicy, PublicRequest, ResolvedRequest
+
+
+class PublicPolicyTests(unittest.TestCase):
+    def test_exact_allowlist_and_fixed_argv(self):
+        policy = PublicPolicy()
+        ticker = policy.resolve(PublicRequest("ticker", "btc_jpy"))
+        self.assertTrue(ticker.ok)
+        self.assertEqual(
+            ticker.value, ResolvedRequest("GET", "public.bitbank.cc", "/btc_jpy/ticker")
+        )
+
+        candle = policy.resolve(PublicRequest("candlestick", "btc_jpy", "20261229"))
+        self.assertTrue(candle.ok)
+        self.assertEqual(
+            candle.value,
+            ResolvedRequest(
+                "GET", "public.bitbank.cc", "/btc_jpy/candlestick/1min/20261229"
+            ),
+        )
+
+    def test_shared_host_private_denied_before_transport(self):
+        policy = PublicPolicy()
+        for request in (
+            PublicRequest("private", "btc_jpy"),
+            PublicRequest("ticker", "btc_jpy/../../v1/user/assets"),
+            PublicRequest("ticker", "eth_jpy"),
+        ):
+            with self.subTest(request=request):
+                self.assertFalse(policy.resolve(request).ok)
+
+    def test_path_traversal_arbitrary_operation_and_query_are_denied(self):
+        policy = PublicPolicy()
+        invalid = (
+            PublicRequest("ticker", "btc_jpy/../v1/user/assets"),
+            PublicRequest("ticker?url=https://example.invalid", "btc_jpy"),
+            PublicRequest("--private", "btc_jpy"),
+            PublicRequest("candlestick", "btc_jpy", "../20261229"),
+        )
+        for request in invalid:
+            with self.subTest(request=request):
+                self.assertFalse(policy.resolve(request).ok)
+
+    def test_disabled_adapter_never_calls_transport_even_with_proxy_environment(self):
+        transport = Mock()
+        adapter = PublicDataAdapter(PublicPolicy(), transport)
+        result = adapter.read(PublicRequest("ticker", "btc_jpy"))
+        self.assertEqual(result.code, "PAPER_BLOCKED")
+        transport.get.assert_not_called()
+
+    def test_https_transport_refuses_unverified_boundary_without_opening(self):
+        class Guard:
+            def allow_https(self, method, host, path):
+                return True
+
+        class Opener:
+            calls = 0
+
+            def open(self, *args, **kwargs):
+                self.calls += 1
+                raise AssertionError("unverified transport must not open")
+
+        policy = PublicPolicy()
+        transport = HTTPSPublicTransport(policy, Guard())
+        opener = Opener()
+        transport._opener = opener
+        request = policy.resolve(PublicRequest("depth", "btc_jpy")).value
+        result = transport.get(request, timeout_seconds=1, max_response_bytes=1024)
+        self.assertEqual(result.code, "PAPER_BLOCKED")
+        self.assertEqual(opener.calls, 0)
+
+    def test_unvalidated_cli_artifact_and_boundary_stay_disabled(self):
+        policy = PublicPolicy()
+        self.assertTrue(policy.artifact_verified)
+        self.assertFalse(policy.boundary_verified)
+        self.assertTrue(policy.enabled)
+        self.assertIn("api_schema_id", policy.identity)
+        self.assertEqual(len(policy.digest), 64)
+
+    def test_only_official_public_paths_are_resolvable(self):
+        policy = PublicPolicy()
+        self.assertTrue(policy.resolve(PublicRequest("circuit_break_info", "btc_jpy")).ok)
+        self.assertFalse(policy.resolve(PublicRequest("pairs", "btc_jpy")).ok)
+        self.assertFalse(policy.resolve(PublicRequest("status", "btc_jpy")).ok)
+        self.assertFalse(
+            policy.resolve(PublicRequest("candlestick", "btc_jpy", "20261229", "unlisted")).ok
+        )
+
+    def test_normalize_requires_exact_canonical_payload_and_preserves_receipt(self):
+        received = datetime(2026, 12, 29, 12, tzinfo=timezone.utc)
+        result = normalize(
+            {
+                "pair": "btc_jpy", "operation": "ticker", "source_timestamp": None,
+                "bid": "100.0", "ask": "101.0", "bid_qty": "0.2", "ask_qty": "0.3",
+                "close": None, "closed": True,
+            },
+            received,
+        )
+        self.assertTrue(result.ok, result)
+        self.assertIsInstance(result.value["snapshot"], Snapshot)
+        self.assertEqual(result.value["snapshot"].ingested_at, received)
+        self.assertEqual(result.value["snapshot"].bid, Decimal("100.0"))
+        self.assertIsNone(result.value["source_timestamp"])
+        self.assertEqual(len(result.value["source_payload_digest"]), 64)
+
+    def test_malformed_response_and_decimal_rejected(self):
+        received = datetime(2026, 12, 29, 12, tzinfo=timezone.utc)
+        self.assertEqual(normalize([], received).code, "INVALID_INPUT")
+        malformed_operation = {
+            "pair": "btc_jpy", "operation": [], "source_timestamp": None,
+            "bid": "100", "ask": "101", "bid_qty": "1", "ask_qty": "1",
+            "close": None, "closed": True,
+        }
+        self.assertEqual(normalize(malformed_operation, received).code, "INVALID_INPUT")
+        result = normalize(
+            {
+                "pair": "btc_jpy", "operation": "ticker", "source_timestamp": None,
+                "bid": "NaN", "ask": "101", "bid_qty": "1", "ask_qty": "1",
+                "close": None, "closed": True,
+            },
+            received,
+        )
+        self.assertEqual(result.code, "INVALID_INPUT")
+
+    def test_official_depth_schema_maps_exact_decimal_levels_and_millisecond_time(self):
+        received = datetime(2026, 12, 29, 12, tzinfo=timezone.utc)
+        result = normalize(
+            {
+                "success": 1,
+                "data": {
+                    "asks": [["100.2", "0.3"], ["100.3", "0.4"]],
+                    "bids": [["100.1", "0.2"], ["100.0", "0.5"]],
+                    "timestamp": 1_798_531_200_000,
+                    "sequenceId": "seq-7",
+                },
+            },
+            received,
+            operation="depth",
+        )
+        self.assertTrue(result.ok, result)
+        snapshot = result.value["snapshot"]
+        self.assertEqual(snapshot.bid, Decimal("100.1"))
+        self.assertEqual(snapshot.ask, Decimal("100.2"))
+        self.assertEqual(snapshot.bid_qty, Decimal("0.2"))
+        self.assertEqual(snapshot.ask_qty, Decimal("0.3"))
+        self.assertEqual(snapshot.event_at, datetime.fromtimestamp(
+            1_798_531_200_000 / 1000, tz=timezone.utc
+        ))
+
+    def test_official_schema_normalization_preserves_mock_provider(self):
+        received = datetime(2026, 12, 29, 12, tzinfo=timezone.utc)
+        class OfficialMockTransport:
+            offline_fixture = True
+            received_at = received
+
+            def get(self, request, *, timeout_seconds, max_response_bytes):
+                return Result({
+                    "success": 1,
+                    "data": {
+                        "asks": [["100.2", "0.3"]],
+                        "bids": [["100.1", "0.2"]],
+                        "timestamp": 1_798_531_200_000,
+                        "sequenceId": "mock-seq-7",
+                    },
+                })
+
+        adapter = PublicDataAdapter(
+            PublicPolicy(), OfficialMockTransport(), offline_fixture=True
+        )
+        result = adapter.read(PublicRequest("depth", "btc_jpy"))
+        self.assertTrue(result.ok, result)
+        self.assertEqual(dict(result.value["snapshot"].provenance)["provider"], "mock")
+        self.assertEqual(result.value["provider"], "mock")
+        self.assertEqual(
+            result.value["snapshot"].id,
+            hashlib.sha256(
+                f"mock:depth:btc_jpy:{result.value['source_payload_digest']}".encode()
+            ).hexdigest(),
+        )
+
+    def test_official_ticker_does_not_invent_quote_liquidity(self):
+        received = datetime(2026, 12, 29, 12, tzinfo=timezone.utc)
+        result = normalize(
+            {
+                "success": 1,
+                "data": {
+                    "sell": "101", "buy": "100", "high": "110", "low": "90",
+                    "open": "95", "last": "100.5", "vol": "12.3",
+                    "timestamp": 1_798_531_200_000,
+                },
+            },
+            received,
+            operation="ticker",
+        )
+        self.assertEqual(result.code, "NO_TRADE")
+        self.assertEqual(result.reason, "ticker does not provide quote quantities")
+
+    def test_circuit_break_mode_type_error_is_invalid_input_through_adapter(self):
+        received = datetime(2026, 12, 29, 12, tzinfo=timezone.utc)
+        response = {
+            "success": 1,
+            "data": {
+                "mode": [],
+                "estimated_itayose_price": None,
+                "estimated_itayose_amount": None,
+                "itayose_upper_price": None,
+                "itayose_lower_price": None,
+                "upper_trigger_price": None,
+                "lower_trigger_price": None,
+                "fee_type": "normal",
+                "reopen_timestamp": None,
+                "timestamp": 1_798_531_200_000,
+            },
+        }
+
+        class InvalidModeTransport:
+            offline_fixture = True
+            received_at = received
+
+            def get(self, request, *, timeout_seconds, max_response_bytes):
+                return Result(response)
+
+        direct = normalize(
+            response, received, operation="circuit_break_info", provider="mock"
+        )
+        adapter = PublicDataAdapter(
+            PublicPolicy(), InvalidModeTransport(), offline_fixture=True
+        )
+        forwarded = adapter.read(
+            PublicRequest("circuit_break_info", "btc_jpy")
+        )
+
+        self.assertEqual(direct.code, "INVALID_INPUT")
+        self.assertEqual(forwarded.code, "INVALID_INPUT")
+
+
+if __name__ == "__main__":
+    unittest.main()

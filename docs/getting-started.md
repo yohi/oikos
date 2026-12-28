@@ -63,3 +63,28 @@ frozen dataset safely reopens the existing SQLite ledger.
 - Actual subscription funding is always JPY 0 in this simulation.
 
 See [SPEC.md](../SPEC.md) for the normative technical requirements.
+
+## Forward paper status
+
+The `paper` CLI is present only as a fail-closed gate. It currently exits with
+`PAPER_BLOCKED` before opening a database or making a request:
+
+```bash
+python3 -m oikos paper \
+  --policy tests/fixtures/policy.json \
+  --db oikos-paper.sqlite3 \
+  --run-id paper-example \
+  --max-polls 1
+```
+
+This is expected. The Python standard-library HTTPS transport and official
+response-schema normalizer exist, but no independent egress boundary was proven.
+The `PaperLoop` can be exercised with an offline Mock Transport in the test
+suite; this is not a live market-data connection. Do not treat the CLI as a
+verified public forward-paper run. No current exchange fees, minimums, or
+precision are asserted.
+
+The public policy maps only fixed BTC/JPY paths documented at the pinned
+official API-spec commit. A mock response is not evidence of live connectivity
+or network isolation. Historical BACKTEST and REPLAY remain available offline;
+their synthetic rules are not current or historical bitbank rules.

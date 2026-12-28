@@ -1,3 +1,4 @@
+import json
 import shutil
 import subprocess
 import sys
@@ -8,7 +9,13 @@ from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 
-from oikos.data import dataset_digest, load_config, load_frozen
+from oikos.data import (
+    dataset_digest,
+    load_config,
+    load_frozen,
+    load_frozen_dataset,
+    save_frozen_dataset,
+)
 from oikos.domain import Decision, Group, Mode, RuntimeState
 from oikos.engine import Engine
 from oikos.ledger import Ledger
@@ -48,6 +55,36 @@ class EngineTests(unittest.TestCase):
             )
         backtest.close()
         replay.close()
+
+    def test_replay_uses_clock_contract_bound_to_variable_interval_dataset(self):
+        config = load_config(
+            POLICY, Mode.REPLAY, "variable-clock", "synthetic-btc-jpy-v1"
+        ).value
+        events = tuple(
+            replace(
+                event,
+                event_at=EVENTS[0].event_at + timedelta(seconds=30 * index),
+                available_at=event.available_at
+                + (EVENTS[0].event_at + timedelta(seconds=30 * index) - event.event_at),
+                ingested_at=event.ingested_at
+                + (EVENTS[0].event_at + timedelta(seconds=30 * index) - event.event_at),
+            )
+            for index, event in enumerate(EVENTS)
+        )
+        ledger = Ledger(self.directory / "variable-clock.sqlite3")
+        self.assertTrue(ledger.initialize(config, tuple(Group)).ok)
+
+        result = Engine(config, ledger).run(
+            events,
+            clock_contract={
+                "expected_interval_seconds": None,
+                "max_gap_seconds": 120,
+            },
+        )
+
+        self.assertTrue(result.ok, result)
+        self.assertEqual(ledger.checkpoint(config.run_id, Group.CASH), events[-1].id)
+        ledger.close()
 
     def test_no_lookahead_and_only_later_event_can_fill(self):
         ledger, _ = self._run(Mode.BACKTEST, "causal", self.directory / "causal.sqlite3", EVENTS)
@@ -718,6 +755,55 @@ class EngineTests(unittest.TestCase):
         )
         ledger.close()
 
+    def test_run_reopens_legacy_rules_digest_without_rebinding_or_halt(self):
+        from oikos.data import load_frozen_dataset
+
+        dataset = load_frozen_dataset(ROOT / "fixtures" / "market.json").value
+        config = load_config(
+            ROOT / "fixtures" / "policy.json",
+            Mode.REPLAY,
+            "legacy-rules-digest",
+            dataset.dataset_id,
+        ).value
+        ledger = Ledger(self.directory / "legacy-rules-digest.sqlite3")
+        self.assertTrue(ledger.initialize(config, tuple(Group)).ok)
+        legacy_digest = "2593437e3b7cbc9c7aff25891e607e282da2da483e503bc8b450f965111278b6"
+        self.assertTrue(ledger.set_dataset_digest(config.run_id, legacy_digest).ok)
+
+        result = Engine(config, ledger).run(
+            dataset.events, frozen_rules=dataset.rules
+        )
+
+        self.assertTrue(result.ok, result)
+        self.assertEqual(ledger.identity(config.run_id)["dataset_digest"], legacy_digest)
+        self.assertEqual(ledger.state(config.run_id), RuntimeState.PAPER_ACTIVE)
+        ledger.close()
+
+    def test_legacy_rules_digest_still_rejects_changed_rules(self):
+        from oikos.data import load_frozen_dataset
+
+        dataset = load_frozen_dataset(ROOT / "fixtures" / "market.json").value
+        config = load_config(
+            ROOT / "fixtures" / "policy.json",
+            Mode.REPLAY,
+            "legacy-rules-mismatch",
+            dataset.dataset_id,
+        ).value
+        ledger = Ledger(self.directory / "legacy-rules-mismatch.sqlite3")
+        self.assertTrue(ledger.initialize(config, tuple(Group)).ok)
+        legacy_digest = "2593437e3b7cbc9c7aff25891e607e282da2da483e503bc8b450f965111278b6"
+        self.assertTrue(ledger.set_dataset_digest(config.run_id, legacy_digest).ok)
+        changed_rules = replace(dataset.rules, taker_rate=dataset.rules.taker_rate + 1)
+
+        result = Engine(config, ledger).run(
+            dataset.events, frozen_rules=changed_rules
+        )
+
+        self.assertFalse(result.ok)
+        self.assertEqual(ledger.state(config.run_id), RuntimeState.HALTED_RECONCILIATION)
+        self.assertEqual(ledger.fills(config.run_id), ())
+        ledger.close()
+
     def test_legacy_run_without_frozen_rules_does_not_claim_rules_provenance(self):
         config = load_config(POLICY, Mode.BACKTEST, "unattested-rules", "synthetic-btc-jpy-v1").value
         ledger = Ledger(self.directory / "unattested-rules.sqlite3")
@@ -773,6 +859,74 @@ class EngineTests(unittest.TestCase):
         self.assertTrue(result.stdout.startswith("{"))
         self.assertEqual(result.stderr, "")
 
+    def test_cli_persists_dataset_provenance_into_report(self):
+        dataset = load_frozen_dataset(ROOT / "fixtures" / "market.json").value
+        data_path = self.directory / "provenance-dataset.json"
+        events = tuple(
+            replace(
+                event,
+                event_at=dataset.events[0].event_at + timedelta(seconds=30 * index),
+                available_at=event.available_at
+                + (dataset.events[0].event_at + timedelta(seconds=30 * index) - event.event_at),
+                ingested_at=event.ingested_at
+                + (dataset.events[0].event_at + timedelta(seconds=30 * index) - event.event_at),
+            )
+            for index, event in enumerate(dataset.events)
+        )
+        clock_contract = {
+            "expected_interval_seconds": None,
+            "max_gap_seconds": 120,
+        }
+        saved = save_frozen_dataset(
+            data_path,
+            dataset_id="cli-provenance",
+            rules=dataset.rules,
+            events=events,
+            source_identity="confirmed-synthetic-fixture",
+            clock_contract=clock_contract,
+        )
+        self.assertTrue(saved.ok, saved)
+        expected = json.loads(data_path.read_text(encoding="utf-8"))["provenance"]
+        db = self.directory / "cli-provenance.sqlite3"
+        run = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "oikos",
+                "replay",
+                "--data",
+                str(data_path),
+                "--policy",
+                str(POLICY),
+                "--db",
+                str(db),
+                "--run-id",
+                "cli-provenance",
+            ],
+            capture_output=True,
+            text=True,
+        )
+
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(json.loads(run.stdout)["dataset_provenance"], expected)
+        report = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "oikos",
+                "report",
+                "--db",
+                str(db),
+                "--run-id",
+                "cli-provenance",
+            ],
+            capture_output=True,
+            text=True,
+        )
+
+        self.assertEqual(report.returncode, 0, report.stderr)
+        self.assertEqual(json.loads(report.stdout)["dataset_provenance"], expected)
+
     def test_cli_does_not_echo_malformed_dataset_contents(self):
         marker = "sensitive-file-content-marker"
         data = self.directory / "malformed.json"
@@ -788,6 +942,17 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(result.stdout, "")
         self.assertIn("INVALID_INPUT", result.stderr)
         self.assertNotIn(marker, result.stderr)
+
+    def test_cli_paper_fails_closed_without_boundary_proof(self):
+        db_path = self.directory / "must-not-create.sqlite3"
+        result = subprocess.run(
+            [sys.executable, "-m", "oikos", "paper", "--policy", str(POLICY),
+             "--db", str(db_path), "--run-id", "blocked-paper", "--max-polls", "1"],
+            cwd=ROOT.parent, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 3)
+        self.assertIn("PAPER_BLOCKED", result.stderr)
+        self.assertFalse(db_path.exists())
 
     def test_cli_rejects_paths_outside_working_directory(self):
         with tempfile.TemporaryDirectory() as external_directory:

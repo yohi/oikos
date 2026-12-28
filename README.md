@@ -4,10 +4,10 @@
 
 A token-efficient, simulation-first research framework for comparing AI-assisted strategy selection with deterministic baselines.
 
-Oikos Historical MVP runs fixed synthetic historical data through an offline virtual portfolio simulator. No real funds are used.
+Oikos runs fixed synthetic historical data through an offline virtual portfolio simulator. Phase P adds an offline Mock forward loop and a fail-closed public-data adapter based on the official bitbank API schema. Real public requests remain disabled until an independent network boundary and complete current instrument rules are verified.
 
 > [!IMPORTANT]
-> Historical MVP only. This offline simulator does not connect to an exchange, place real orders, or use an LLM. Synthetic results do not establish real-market profitability. This is research software, not investment advice.
+> Historical simulation and Mock forward tests are offline. The standard-library HTTPS transport refuses to open a socket without independent egress proof; `paper` remains blocked. No real orders, funds, or LLM are used. Synthetic results do not establish real-market profitability. This is research software, not investment advice.
 
 ## Quick start
 
@@ -30,10 +30,13 @@ See [Getting started](docs/getting-started.md) for replay, reporting, pause and 
 - CASH, HOLD and FIXED_V1 comparisons; AI_SELECT is `NOT_RUN` without a proposal.
 - SQLite-authoritative balances, reservations, order lifecycle and checkpoints.
 - Deterministic JSON reporting with explicit synthetic cost assumptions.
+- Mock forward processing through the same Engine, Broker, SQLite ledger and checkpoints.
+- Frozen Dataset export and REPLAY with matching economic results.
+- Fixed public-request mapping and official response-schema normalization; public transport remains fail-closed without independent egress proof and complete trading rules.
 
 ## How it works
 
-Frozen, labelled synthetic observations feed Oikos's causal clock and deterministic simulator. SQLite owns virtual state. Each comparison group is isolated. No exchange credentials, API or external network access are used.
+Frozen, labelled synthetic observations feed Oikos's causal clock and deterministic simulator. SQLite owns virtual state. Each comparison group is isolated. Mock forward tests use injected offline fixtures. A Python standard-library HTTPS transport is present, but cannot open a socket unless both its policy and an independent egress guard are verified; those proofs and current trading rules are not available in this build.
 
 ## Documentation
 
@@ -47,7 +50,7 @@ Frozen, labelled synthetic observations feed Oikos's causal clock and determinis
 
 ## Development status
 
-Phase H Historical MVP is implemented for offline synthetic data. Public market adapters, AI Strategist, forward paper operation, and real-market evaluation are not implemented or authorized by this milestone.
+Phase H Historical MVP and Phase P's Mock Forward E2E are implemented for offline synthetic data. Official public response schemas are pinned, while public network activation remains blocked pending independent egress proof and complete current trading rules. AI Strategist and real-market evaluation are not implemented.
 
 ## License
 

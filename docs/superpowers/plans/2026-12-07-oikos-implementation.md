@@ -4,13 +4,13 @@
 
 **Goal:** Deliver a reproducible simulation-only research system that measures the incremental economic value of AI strategy selection.
 
-**Architecture:** Oikos owns one deterministic Thin Simulator, clock, Decimal accounting and SQLite ledger across all modes. Frozen input works offline; a qualified bitbank-lab-cli public-only adapter is conditional. The optional strategist selects only fixed catalog entries.
+**Architecture:** Oikos owns one deterministic Thin Simulator, clock, Decimal accounting and SQLite ledger across all modes. Frozen input works offline; a narrow Python standard-library bitbank public-data adapter is conditional on independent egress proof and complete current rules. The optional strategist selects only fixed catalog entries.
 
-**Tech Stack:** Python 3.12+, standard library (decimal, sqlite3, dataclasses, argparse, hashlib, json, unittest); Node 22+ only for qualified public CLI use; nonprivileged local execution.
+**Tech Stack:** Python 3.12+, standard library (decimal, sqlite3, dataclasses, argparse, hashlib, json, urllib, unittest); no Node dependency; nonprivileged local execution.
 
 **Spec:** [SPEC.md R0.1.2](../../../SPEC.md), [design record](../specs/2026-12-06-oikos-design.md), [AGENTS.md](../../../AGENTS.md).
 
-**Authority:** Documentation only. Planning base 8687683e54a1b5d0af0689e66fa8bcc7545d021b; pin the approved plan/spec HEAD at execution. Hybrid accepted, implementation and external operations not approved. Test constants, catalog, rounding, interfaces and schedules below are planner proposals, not verified exchange rules or authorized evaluation parameters.
+**Authority:** Task 4 adapter selection update is documentation-only; implementation is separately scoped. Planning base 8687683e54a1b5d0af0689e66fa8bcc7545d021b. Test constants, catalog, rounding, interfaces and schedules below are planner proposals, not verified exchange rules or authorized evaluation parameters.
 
 ## Global Constraints
 
@@ -120,16 +120,16 @@ CLI: `python -m oikos backtest --data tests/fixtures/market.json --policy tests/
 
 ## Task 4: Conditional public adapter and forward loop
 
-**Files:** Create `oikos/public_policy.py`, `oikos/public_data.py`, `oikos/paper.py`, `tests/test_public_data.py`, `tests/test_paper.py`; update CLI and verified onboarding. Minimal isolated runner config only if separately authorized.
+**Files:** Create `oikos/public_policy.py`, `oikos/public_data.py`, `oikos/paper.py`, `tests/test_public_data.py`, `tests/test_paper.py`; update CLI and verified onboarding. No new agent or isolated-runner configuration.
 
 **Interfaces:** PublicRequest(operation: str, pair: str | None, date: str | None); `PublicPolicy.resolve(request: PublicRequest) -> Result` (exact method, host, path); `PublicDataAdapter.read(request: PublicRequest) -> Result` (dict); `normalize(response: dict, received_at: datetime) -> Result` (Snapshot or InstrumentRules); `PaperLoop(engine: Engine, adapter: PublicDataAdapter).poll_once() -> Result`. Public run uses same simulator and ledger. Duplicates no new fill, stale/outage gap halt, changed material rule pauses for new approved policy/run. Poll cadence explicit, bounded retries only for public reads.
 
-Candidate paths (verify pinned source and actual schema before enablement): GET public.bitbank.cc /approved_pair/ticker, /approved_pair/depth, /approved_pair/candlestick/approved_interval/validated_date; GET api.bitbank.cc /v1/spot/pairs, /v1/spot/status. Only fixed validated ASCII parameters, no arbitrary query/headers, auth, userinfo, port, encoded traversal, redirects. The exact path set is not yet live-verified. Separate egress enforcement must prevent direct socket/proxy bypass; candidate isolated worker with only constrained HTTPS public broker, TLS verification, deny-before-transmission. Wrapper alone insufficient. If CLI cannot operate within verified boundary, narrow public-only adapter behind same boundary with separate authorization; otherwise PAPER disabled. No CLI paper backend tests. No private requests even as a denial test.
+The fixed request map is pinned to `bitbankinc/bitbank-api-docs` commit `a57bd5e7e0460b73baefa22082b892bfb33b4afd`: GET public.bitbank.cc `/btc_jpy/ticker`, `/btc_jpy/depth`, `/btc_jpy/circuit_break_info`, and dated candlestick paths with an allowlisted interval. Do not enable unverified `/pairs` or `/status` paths. Only fixed validated ASCII parameters; no arbitrary query/headers, auth, userinfo, port, encoded traversal or redirects. This is documentation/schema qualification, not live network verification. The Python standard-library HTTPS transport disables proxy discovery and redirects, verifies TLS, and requires a separately supplied egress guard plus policy proof before opening a socket. Mock transport is offline-only. No private requests even as a denial test. Public transport remains disabled in this work because independent egress proof and complete current trading rules are absent.
 
 - [ ] Write failing tests: test_exact_allowlist_and_fixed_argv, test_shared_host_private_denied, test_redirect_proxy_bypass_denied, test_path_traversal_and_arbitrary_flags_denied, test_no_auth_profile_env, test_artifact_mismatch_disabled, test_rule_incomplete_disabled_stale, test_malformed_response; mock transport receives zero denied calls. Forward tests test_same_broker, test_duplicate_event, test_gap_halt_recovery, test_restart_checkpoint, test_no_boundary_proof_disabled.
 - [ ] Run `python -m unittest discover -s tests -p test_public_data.py -v` and `python -m unittest discover -s tests -p test_paper.py -v`; expect RED.
-- [ ] Implement policy, adapter and forward loop. Pin artifact/lock and qualify compatibility before approved installation. Demonstrate boundary with isolated local test transport; live public requests only after explicit network approval. Preserve receipt/source hash, exact rule versions and observation gaps. If rules unknown, no trade; historical rules must not be silently replaced by today's fee.
-- [ ] Run full suite and authorized public demonstration, observe actual adapter identity, no private requests, stop/restart and rule coverage. Public reachability is not containment proof. If unavailable report PAPER BLOCKED, retain H. If authorized historical download, freeze dataset digest/provenance/coverage and distinguish scenario rules from historically sourced rules.
+- [ ] Implement policy, adapter and forward loop from the pinned official schema. Preserve receipt/source hash, exact rule versions and observation gaps. If rules unknown, no trade; historical rules must not be silently replaced by today's fee.
+- [ ] Run full Mock E2E including restart, duplicate handling, checkpoint persistence and Frozen Dataset→REPLAY economic equivalence. Keep real public transport fail-closed and explicitly report missing independent egress proof/current rules. Public reachability is not containment proof.
 - [ ] Commit scoped adapter, loop, tests and CLI/docs, no CI: `git add oikos/public_policy.py oikos/public_data.py oikos/paper.py oikos/__main__.py tests/test_public_data.py tests/test_paper.py && git commit -m "feat: add gated public data and forward paper loop"` (add only authorized changed docs/config before commit).
 
 **P checkpoint:** public adapter use remains disabled unless proof obtained; no actual financial activity.

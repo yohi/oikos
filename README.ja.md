@@ -7,10 +7,10 @@
 
 AI支援型の戦略選択と決定論的な基準戦略を比較する、省トークン・シミュレーション優先の研究フレームワークです。
 
-Historical MVPは固定された合成の過去データを、オフラインの仮想資産シミュレーターで実行します。実資金は使用しません。
+Historical MVPは固定された合成の過去データを、オフラインの仮想資産シミュレーターで実行します。Phase PではオフラインMock Forward Loopと、bitbank公式API Schemaに基づくFail-Closedの公開データAdapterを追加しました。独立した通信境界と現行取引Ruleが確認されるまで、実際の公開通信は無効です。
 
 > [!IMPORTANT]
-> Historical MVPのみを実装しています。このシミュレーターは取引所に接続せず、実注文やLLM推論を行いません。合成データの結果は実市場での収益性を示しません。本ソフトウェアは研究目的であり、投資助言ではありません。
+> HistoricalシミュレーションとMock Forwardテストはオフラインで動きます。標準ライブラリーのHTTPS Transportは独立Egress証明なしではSocketを開かず、`paper`は引き続き拒否されます。実注文、実資金、LLM推論は使用しません。合成データの結果は実市場での収益性を示しません。本ソフトウェアは研究目的であり、投資助言ではありません。
 
 ## クイックスタート
 
@@ -33,10 +33,13 @@ python3 -m oikos backtest \
 - CASH、HOLD、FIXED_V1の比較。ProposalがないAI_SELECTは`NOT_RUN`。
 - SQLiteを正本とする残高、Reservation、注文状態、Checkpoint。
 - 合成コスト条件を明示する決定論的なJSONレポート。
+- 同一Engine、Broker、SQLite Ledger、Checkpointを使うMock Forward処理。
+- Frozen Dataset出力と、経済結果が一致するREPLAY。
+- 固定された公開Request対応表と公式Response Schemaの正規化。独立Egress証明と完全な取引Ruleがない場合、公開Transportは無効です。
 
 ## 動作概要
 
-固定された合成観測データを、因果関係を保つOikosの時計と決定論的シミュレーターに渡します。仮想状態はSQLiteが所有し、比較グループは相互に独立しています。取引所の認証情報、API、外部ネットワーク接続は使用しません。
+固定された合成観測データを、因果関係を保つOikosの時計と決定論的シミュレーターに渡します。仮想状態はSQLiteが所有し、比較グループは相互に独立しています。Mock Forwardテストは注入されたオフラインFixtureを使います。Python標準ライブラリーのHTTPS Transportは実装済みですが、Policyと独立Egress Guardの両方が検証されるまではSocketを開きません。この環境では証明と現行取引Ruleが未確認です。
 
 ## ドキュメント
 
@@ -50,7 +53,7 @@ python3 -m oikos backtest \
 
 ## 開発状況
 
-Phase H Historical MVPを合成データでオフライン実行できます。公開市場アダプター、AI Strategist、Forward Paper運用、実市場評価は未実装です。
+Phase H Historical MVPとPhase PのMock Forward E2Eを、合成データでオフライン実行できます。bitbank公式公開Schemaを固定していますが、独立Egress証明と完全な現行取引Ruleが未取得のため、実際の公開通信は無効です。AI Strategistと実市場評価は未実装です。
 
 ## ライセンス
 

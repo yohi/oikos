@@ -69,6 +69,7 @@ class Snapshot:
     ask_qty: Decimal | None
     close: Decimal | None
     closed: bool
+    provenance: tuple[tuple[str, str | None], ...] = ()
 
 
 @dataclass(frozen=True)
