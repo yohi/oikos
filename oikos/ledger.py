@@ -521,7 +521,7 @@ class Ledger:
         ).fetchone()
         if saved_event is None:
             return None
-        if saved_event["payload"] != payload_event:
+        if not self._snapshot_payload_matches(saved_event["payload"], payload_event):
             raise _Abort("CONFLICT", "committed event id has conflicting snapshot payload", halt=True)
         for fill in fills:
             row = db.execute("SELECT payload FROM fill WHERE fill_id=?", (fill.id,)).fetchone()
@@ -697,7 +697,7 @@ class Ledger:
         ).fetchone()
         if saved is None:
             return None
-        if saved["payload"] != canonical_json(event):
+        if not self._snapshot_payload_matches(saved["payload"], canonical_json(event)):
             return Result(None, "CONFLICT", "committed event id has conflicting snapshot payload")
         rows = self.connection.execute(
             "SELECT f.* FROM fill f JOIN order_intent i ON i.intent_id=f.intent_id "
@@ -716,6 +716,19 @@ class Ledger:
             )
             for row in rows
         ))
+
+    @staticmethod
+    def _snapshot_payload_matches(saved_payload: str, expected_payload: str) -> bool:
+        try:
+            saved = json.loads(saved_payload)
+            expected = json.loads(expected_payload)
+        except (TypeError, ValueError):
+            return False
+        if not isinstance(saved, dict) or not isinstance(expected, dict):
+            return False
+        saved.setdefault("provenance", [])
+        expected.setdefault("provenance", [])
+        return canonical_json(saved) == canonical_json(expected)
 
     def record_decision(self, run_id: str, decision: Decision) -> Result[None]:
         if not self._owns_writer(run_id):

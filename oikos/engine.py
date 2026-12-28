@@ -34,6 +34,7 @@ class Engine:
         self._by_id: dict[str, Snapshot] = {}
         self._active_frozen_rules: InstrumentRules | None = None
         self._active_frozen_events: tuple[Snapshot, ...] | None = None
+        self._forward_halted = False
 
     def run(
         self,
@@ -122,6 +123,8 @@ class Engine:
         return Result(None)
 
     def run_forward(self, event: Snapshot) -> Result[None]:
+        if self._forward_halted:
+            return Result(None, "HALTED", "forward engine is halted after a failed event")
         writer = self.ledger.claim_writer(self.config.run_id)
         if not writer.ok:
             return writer
@@ -169,9 +172,25 @@ class Engine:
         for group in Group:
             result = self._process_group(group, event, history)
             if not result.ok:
+                if result.code == "HALTED":
+                    self._forward_halted = True
                 completion = self.ledger.verify_event_completion(self.config.run_id)
                 if not completion.ok:
+                    self._forward_halted = True
                     return completion
+                if result.code == "HALTED":
+                    reason = result.reason or "forward event persistence failed"
+                    halted = self.ledger.set_state(
+                        self.config.run_id,
+                        RuntimeState.HALTED_RECONCILIATION,
+                        reason,
+                    )
+                    if not halted.ok:
+                        return Result(
+                            None,
+                            "HALTED",
+                            f"{reason}; durable halt failed: {halted.reason or halted.code}",
+                        )
                 return result
         return Result(None)
 

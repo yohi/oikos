@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from contextlib import contextmanager
@@ -6,7 +7,8 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
-from oikos.data import load_config, load_frozen
+from oikos.broker import Broker
+from oikos.data import canonical_json, load_config, load_frozen
 from oikos.domain import Decision, Group, Mode, OrderIntent, OrderStatus, RuntimeState, Side
 from oikos.ledger import Ledger
 
@@ -30,6 +32,77 @@ class LedgerTests(unittest.TestCase):
     def _intent(self, group=Group.HOLD, intent_id="intent-1", event=EVENTS[0], side=Side.BUY, qty="0.0001"):
         return OrderIntent(intent_id, CONFIG.run_id, group, event.id, side, Decimal(qty), None,
                            event.available_at, OrderStatus.INTENT_RECORDED)
+
+    @staticmethod
+    def _base_snapshot_payload(event):
+        raw = json.loads(canonical_json(event))
+        raw.pop("provenance", None)
+        return json.dumps(raw, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+    def _persist_base_snapshot_payload(self, event):
+        self.assertTrue(
+            self.ledger.apply_event(CONFIG.run_id, Group.CASH, event, (), ()).ok
+        )
+        payload = self._base_snapshot_payload(event)
+        self.ledger.connection.execute(
+            "UPDATE market_snapshot SET payload=? "
+            "WHERE run_id=? AND group_id=? AND event_id=?",
+            (payload, CONFIG.run_id, Group.CASH.value, event.id),
+        )
+        return payload
+
+    def test_base_snapshot_without_provenance_is_idempotent_without_rewrite(self):
+        event = EVENTS[0]
+        legacy_payload = self._persist_base_snapshot_payload(event)
+
+        saved = self.ledger.event_fills(CONFIG.run_id, Group.CASH, event)
+        duplicate = self.ledger.apply_event(CONFIG.run_id, Group.CASH, event, (), ())
+        broker_duplicate = Broker(self.ledger, CONFIG).process(Group.CASH, event)
+
+        self.assertTrue(saved.ok, saved)
+        self.assertEqual(saved.value, ())
+        self.assertTrue(duplicate.ok, duplicate)
+        self.assertTrue(broker_duplicate.ok, broker_duplicate)
+        self.assertEqual(
+            self.ledger.connection.execute(
+                "SELECT payload FROM market_snapshot WHERE run_id=? AND group_id=? "
+                "AND event_id=?",
+                (CONFIG.run_id, Group.CASH.value, event.id),
+            ).fetchone()["payload"],
+            legacy_payload,
+        )
+        self.assertEqual(self.ledger.checkpoint(CONFIG.run_id, Group.CASH), event.id)
+        self.assertEqual(self.ledger.state(CONFIG.run_id), RuntimeState.PAPER_ACTIVE)
+
+    def test_base_snapshot_still_conflicts_with_nonempty_provenance(self):
+        event = EVENTS[0]
+        legacy_payload = self._persist_base_snapshot_payload(event)
+        changed = replace(event, provenance=(("provider", "mock"),))
+
+        saved = self.ledger.event_fills(CONFIG.run_id, Group.CASH, changed)
+        duplicate = self.ledger.apply_event(CONFIG.run_id, Group.CASH, changed, (), ())
+        broker_duplicate = Broker(self.ledger, CONFIG).process(Group.CASH, changed)
+        changed_economics = replace(event, ask=event.ask + Decimal("1"))
+        economics_conflict = self.ledger.apply_event(
+            CONFIG.run_id, Group.CASH, changed_economics, (), ()
+        )
+
+        self.assertEqual(saved.code, "CONFLICT")
+        self.assertEqual(duplicate.code, "CONFLICT")
+        self.assertEqual(broker_duplicate.code, "CONFLICT")
+        self.assertEqual(economics_conflict.code, "CONFLICT")
+        self.assertEqual(
+            self.ledger.connection.execute(
+                "SELECT payload FROM market_snapshot WHERE run_id=? AND group_id=? "
+                "AND event_id=?",
+                (CONFIG.run_id, Group.CASH.value, event.id),
+            ).fetchone()["payload"],
+            legacy_payload,
+        )
+        self.assertEqual(self.ledger.checkpoint(CONFIG.run_id, Group.CASH), event.id)
+        self.assertEqual(
+            self.ledger.state(CONFIG.run_id), RuntimeState.HALTED_RECONCILIATION
+        )
 
     def test_four_groups_once_and_config_mismatch_halts(self):
         for group in Group:

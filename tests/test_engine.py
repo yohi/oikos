@@ -1,3 +1,4 @@
+import json
 import shutil
 import subprocess
 import sys
@@ -8,7 +9,13 @@ from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 
-from oikos.data import dataset_digest, load_config, load_frozen
+from oikos.data import (
+    dataset_digest,
+    load_config,
+    load_frozen,
+    load_frozen_dataset,
+    save_frozen_dataset,
+)
 from oikos.domain import Decision, Group, Mode, RuntimeState
 from oikos.engine import Engine
 from oikos.ledger import Ledger
@@ -821,6 +828,58 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(result.stdout.startswith("{"))
         self.assertEqual(result.stderr, "")
+
+    def test_cli_persists_dataset_provenance_into_report(self):
+        dataset = load_frozen_dataset(ROOT / "fixtures" / "market.json").value
+        data_path = self.directory / "provenance-dataset.json"
+        saved = save_frozen_dataset(
+            data_path,
+            dataset_id="cli-provenance",
+            rules=dataset.rules,
+            events=dataset.events,
+            source_identity="confirmed-synthetic-fixture",
+        )
+        self.assertTrue(saved.ok, saved)
+        expected = json.loads(data_path.read_text(encoding="utf-8"))["provenance"]
+        db = self.directory / "cli-provenance.sqlite3"
+        run = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "oikos",
+                "replay",
+                "--data",
+                str(data_path),
+                "--policy",
+                str(POLICY),
+                "--db",
+                str(db),
+                "--run-id",
+                "cli-provenance",
+            ],
+            capture_output=True,
+            text=True,
+        )
+
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(json.loads(run.stdout)["dataset_provenance"], expected)
+        report = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "oikos",
+                "report",
+                "--db",
+                str(db),
+                "--run-id",
+                "cli-provenance",
+            ],
+            capture_output=True,
+            text=True,
+        )
+
+        self.assertEqual(report.returncode, 0, report.stderr)
+        self.assertEqual(json.loads(report.stdout)["dataset_provenance"], expected)
 
     def test_cli_does_not_echo_malformed_dataset_contents(self):
         marker = "sensitive-file-content-marker"

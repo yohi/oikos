@@ -103,6 +103,176 @@ class PaperLoopTests(unittest.TestCase):
         engine._process_group = process
         self.assertEqual(result.code, "HALTED")
 
+    def _fail_next_snapshot_insert(self, ledger):
+        remaining = 1
+
+        def fail_once():
+            nonlocal remaining
+            if remaining:
+                remaining -= 1
+                raise RuntimeError("synthetic market snapshot insert failure")
+
+        ledger.connection.create_function("synthetic_fail_once", 0, fail_once)
+        ledger.connection.execute(
+            "CREATE TEMP TRIGGER fail_next_snapshot BEFORE INSERT ON market_snapshot "
+            "BEGIN SELECT synthetic_fail_once(); END"
+        )
+
+    def test_snapshot_insert_failure_blocks_same_and_later_event_on_engine(self):
+        engine, ledger = self._engine(
+            "snapshot-failure", self.directory / "snapshot-failure.sqlite3"
+        )
+        self._fail_next_snapshot_insert(ledger)
+
+        first = engine.run_forward(FIXTURE.events[0])
+        duplicate = engine.run_forward(FIXTURE.events[0])
+        later = engine.run_forward(FIXTURE.events[1])
+
+        self.assertEqual(first.code, "HALTED")
+        self.assertEqual(duplicate.code, "HALTED")
+        self.assertEqual(later.code, "HALTED")
+        self.assertEqual(
+            ledger.state("snapshot-failure"), RuntimeState.HALTED_RECONCILIATION
+        )
+        self.assertEqual(
+            ledger.connection.execute(
+                "SELECT COUNT(*) AS n FROM market_snapshot WHERE run_id=?",
+                ("snapshot-failure",),
+            ).fetchone()["n"],
+            0,
+        )
+        self.assertEqual(ledger.fills("snapshot-failure"), ())
+        self.assertEqual(ledger.decisions("snapshot-failure"), ())
+        for group in Group:
+            self.assertEqual(ledger.equity_points("snapshot-failure", group), ())
+        for group in Group:
+            self.assertIsNone(ledger.checkpoint("snapshot-failure", group))
+        ledger.close()
+
+        resumed, reopened = self._engine(
+            "snapshot-failure", self.directory / "snapshot-failure.sqlite3"
+        )
+        after_restart = resumed.run_forward(FIXTURE.events[0])
+        later_after_restart = resumed.run_forward(FIXTURE.events[1])
+
+        self.assertEqual(after_restart.code, "HALTED")
+        self.assertEqual(later_after_restart.code, "HALTED")
+        self.assertEqual(
+            reopened.state("snapshot-failure"), RuntimeState.HALTED_RECONCILIATION
+        )
+        for group in Group:
+            self.assertIsNone(reopened.checkpoint("snapshot-failure", group))
+        reopened.close()
+
+    def test_snapshot_insert_failure_after_complete_event_blocks_followup(self):
+        engine, ledger = self._engine(
+            "snapshot-failure-after-event",
+            self.directory / "snapshot-failure-after-event.sqlite3",
+        )
+        self.assertTrue(engine.run_forward(FIXTURE.events[0]).ok)
+        before_fills = ledger.fills("snapshot-failure-after-event")
+        before_decisions = ledger.decisions("snapshot-failure-after-event")
+        before_balances = {
+            group: ledger.portfolio("snapshot-failure-after-event", group)
+            for group in Group
+        }
+        before_equity = {
+            group: ledger.equity_points("snapshot-failure-after-event", group)
+            for group in Group
+        }
+        self._fail_next_snapshot_insert(ledger)
+
+        first = engine.run_forward(FIXTURE.events[1])
+        duplicate = engine.run_forward(FIXTURE.events[1])
+        later = engine.run_forward(FIXTURE.events[2])
+
+        self.assertEqual(first.code, "HALTED")
+        self.assertEqual(duplicate.code, "HALTED")
+        self.assertEqual(later.code, "HALTED")
+        self.assertEqual(
+            ledger.state("snapshot-failure-after-event"),
+            RuntimeState.HALTED_RECONCILIATION,
+        )
+        for group in Group:
+            expected = FIXTURE.events[0].id
+            self.assertEqual(
+                ledger.checkpoint("snapshot-failure-after-event", group), expected
+            )
+            self.assertEqual(
+                ledger.portfolio("snapshot-failure-after-event", group),
+                before_balances[group],
+            )
+            self.assertEqual(
+                ledger.equity_points("snapshot-failure-after-event", group),
+                before_equity[group],
+            )
+        self.assertEqual(ledger.fills("snapshot-failure-after-event"), before_fills)
+        self.assertEqual(
+            ledger.decisions("snapshot-failure-after-event"), before_decisions
+        )
+        ledger.close()
+
+    def test_fully_committed_exact_duplicate_remains_successful_and_idempotent(self):
+        engine, ledger = self._engine(
+            "complete-duplicate", self.directory / "complete-duplicate.sqlite3"
+        )
+        event = FIXTURE.events[0]
+        self.assertTrue(engine.run_forward(event).ok)
+        before = {
+            "fills": ledger.fills("complete-duplicate"),
+            "decisions": ledger.decisions("complete-duplicate"),
+            "equity": {
+                group: ledger.equity_points("complete-duplicate", group)
+                for group in Group
+            },
+            "portfolios": {
+                group: ledger.portfolio("complete-duplicate", group)
+                for group in Group
+            },
+        }
+
+        duplicate = engine.run_forward(event)
+
+        self.assertTrue(duplicate.ok, duplicate)
+        self.assertEqual(ledger.fills("complete-duplicate"), before["fills"])
+        self.assertEqual(ledger.decisions("complete-duplicate"), before["decisions"])
+        for group in Group:
+            self.assertEqual(
+                ledger.equity_points("complete-duplicate", group),
+                before["equity"][group],
+            )
+            self.assertEqual(
+                ledger.portfolio("complete-duplicate", group),
+                before["portfolios"][group],
+            )
+        self.assertEqual(
+            ledger.state("complete-duplicate"), RuntimeState.PAPER_ACTIVE
+        )
+        ledger.close()
+
+    def test_engine_blocks_retry_when_sqlite_cannot_persist_halt(self):
+        engine, ledger = self._engine(
+            "unwritable-halt", self.directory / "unwritable-halt.sqlite3"
+        )
+        self._fail_next_snapshot_insert(ledger)
+        ledger.connection.execute(
+            "CREATE TEMP TRIGGER block_halt BEFORE UPDATE OF runtime_state ON run "
+            "WHEN NEW.runtime_state='HALTED_RECONCILIATION' "
+            "BEGIN SELECT RAISE(ABORT, 'synthetic halt write failure'); END"
+        )
+
+        first = engine.run_forward(FIXTURE.events[0])
+        duplicate = engine.run_forward(FIXTURE.events[0])
+        later = engine.run_forward(FIXTURE.events[1])
+
+        self.assertEqual(first.code, "HALTED")
+        self.assertIn("durable halt failed", first.reason or "")
+        self.assertEqual(duplicate.code, "HALTED")
+        self.assertEqual(later.code, "HALTED")
+        self.assertEqual(ledger.state("unwritable-halt"), RuntimeState.PAPER_ACTIVE)
+        self.assertIsNone(ledger.checkpoint("unwritable-halt", Group.CASH))
+        ledger.close()
+
     def test_partial_group_event_is_durably_quarantined_on_retry(self):
         database = self.directory / "partial.sqlite3"
         engine, ledger = self._engine("partial", database)
@@ -189,6 +359,27 @@ class PaperLoopTests(unittest.TestCase):
         self.assertEqual(loop.poll_once().code, "NO_TRADE")
         self.assertEqual(ledger.state("no-trade"), RuntimeState.PAPER_ACTIVE)
         self.assertIsNone(ledger.checkpoint("no-trade", Group.CASH))
+        ledger.close()
+
+    def test_adapter_ok_without_value_reports_failure_after_durable_halt(self):
+        engine, ledger = self._engine(
+            "empty-ok", self.directory / "empty-ok.sqlite3"
+        )
+
+        class EmptyOkAdapter:
+            enabled = True
+            offline_fixture = True
+
+            def read(self, request):
+                return Result(None)
+
+        result = PaperLoop(engine, EmptyOkAdapter(), max_polls=1).poll_once()
+
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, "INVALID_INPUT")
+        self.assertEqual(ledger.state("empty-ok"), RuntimeState.HALTED_DATA)
+        self.assertEqual(ledger.fills("empty-ok"), ())
+        self.assertEqual(ledger.decisions("empty-ok"), ())
         ledger.close()
 
     def test_invalid_or_missing_adapter_data_durably_halts_and_blocks_retry(self):

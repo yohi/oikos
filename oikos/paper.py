@@ -35,6 +35,8 @@ class PaperLoop:
                 )
                 if not halted.ok:
                     return halted
+            if received.code == "OK":
+                return Result(None, "INVALID_INPUT", "adapter returned no data")
             return Result(None, received.code, received.reason)
         event = received.value.get("snapshot")
         if event is None:
