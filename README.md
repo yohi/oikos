@@ -2,28 +2,44 @@
 
 [日本語](README.ja.md)
 
-A token-efficient, simulation-first autonomous trading research framework for investigating whether AI-assisted strategies can offset AI agent operating costs.
+A token-efficient, simulation-first research framework for comparing AI-assisted strategy selection with deterministic baselines.
 
-Oikos compares AI-assisted strategy selection against deterministic baselines under the same market conditions, without risking real funds.
+Oikos Historical MVP runs fixed synthetic historical data through an offline virtual portfolio simulator. No real funds are used.
 
 > [!IMPORTANT]
-> Design stage only. No runnable trading engine, CI, or release is available yet. The initial product is simulation-only; paper profits are not income. This is research software, not investment advice.
+> Historical MVP only. This offline simulator does not connect to an exchange, place real orders, or use an LLM. Synthetic results do not establish real-market profitability. This is research software, not investment advice.
 
-## Planned capabilities
+## Quick start
 
-- Historical backtesting, chronological market replay, and forward paper trading.
+Requires Python 3.12+; no third-party packages are needed.
+
+```bash
+python3 -m oikos backtest \
+  --data tests/fixtures/market.json \
+  --policy tests/fixtures/policy.json \
+  --db oikos-backtest.sqlite3 \
+  --run-id fixture-backtest
+```
+
+See [Getting started](docs/getting-started.md) for replay, reporting, pause and resume.
+
+## Features
+
+- Offline BACKTEST and REPLAY over the same deterministic engine.
 - Independent virtual portfolios starting at JPY 10,000 each.
-- Low-frequency, budgeted LLM strategy selection with deterministic execution and risk controls.
-- Comparable performance, transaction costs, inference usage, and operational costs.
+- CASH, HOLD and FIXED_V1 comparisons; AI_SELECT is `NOT_RUN` without a proposal.
+- SQLite-authoritative balances, reservations, order lifecycle and checkpoints.
+- Deterministic JSON reporting with explicit synthetic cost assumptions.
 
 ## How it works
 
-A public-data adapter (bitbank-lab-cli is the first candidate) feeds Oikos's deterministic simulator. SQLite owns all virtual state. An optional LLM proposes a strategy from a fixed catalog; the engine validates the proposal and applies simulation rules. No exchange credentials or private trading API are required.
+Frozen, labelled synthetic observations feed Oikos's causal clock and deterministic simulator. SQLite owns virtual state. Each comparison group is isolated. No exchange credentials, API or external network access are used.
 
 ## Documentation
 
 | I want to... | Start here |
 | --- | --- |
+| Run the Historical MVP | [Getting started](docs/getting-started.md) |
 | Understand the technical requirements | [Specification](SPEC.md) |
 | Understand the OSS selection and design rationale | [Design record](docs/superpowers/specs/2026-12-06-oikos-design.md) |
 | Understand the implementation sequence | [Implementation plan](docs/superpowers/plans/2026-12-07-oikos-implementation.md) |
@@ -31,7 +47,7 @@ A public-data adapter (bitbank-lab-cli is the first candidate) feeds Oikos's det
 
 ## Development status
 
-The initial design and Hybrid architecture have been accepted. The implementation plan is documented for review. There is no installation or execution procedure yet. Product implementation and external execution require separate authorization.
+Phase H Historical MVP is implemented for offline synthetic data. Public market adapters, AI Strategist, forward paper operation, and real-market evaluation are not implemented or authorized by this milestone.
 
 ## License
 

@@ -1,0 +1,299 @@
+import json
+import tempfile
+import unittest
+from dataclasses import replace
+from datetime import datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+
+from oikos.clock import SimulationClock
+from oikos.data import (
+    dataset_digest,
+    frozen_dataset_id,
+    load_config,
+    load_frozen,
+    load_frozen_dataset,
+)
+from oikos.domain import Mode
+
+
+ROOT = Path(__file__).parent
+MARKET = ROOT / "fixtures" / "market.json"
+POLICY = ROOT / "fixtures" / "policy.json"
+
+
+class FrozenDataTests(unittest.TestCase):
+    def test_explicit_relative_and_absolute_data_paths_are_supported(self):
+        relative = load_frozen(Path("tests/fixtures/market.json"))
+        absolute = load_frozen(MARKET.resolve())
+
+        self.assertTrue(relative.ok, relative)
+        self.assertTrue(absolute.ok, absolute)
+        self.assertEqual(relative.value, absolute.value)
+
+    def test_data_loader_rejects_paths_outside_working_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            external = Path(directory) / "market.json"
+            external.write_bytes(MARKET.read_bytes())
+
+            result = load_frozen(external)
+
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, "INVALID_INPUT")
+        self.assertIn("current working directory", result.reason or "")
+
+    def test_malformed_file_content_is_not_in_input_error(self):
+        marker = "sensitive-file-content-marker"
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            path = Path(directory) / "malformed.json"
+            path.write_text(marker, encoding="utf-8")
+
+            result = load_frozen(path)
+
+        self.assertFalse(result.ok)
+        self.assertNotIn(marker, result.reason or "")
+
+    def test_exact_decimal_and_digest(self):
+        loaded = load_frozen(MARKET)
+        self.assertTrue(loaded.ok, loaded)
+        events = loaded.value
+        self.assertEqual(events[0].bid, Decimal("9999000"))
+        self.assertEqual(
+            dataset_digest(events),
+            "c0d77b28953e66523c6142f80841aa703f618ed00451e043afd7239bb99968b8",
+        )
+        self.assertEqual(len(dataset_digest(events)), 64)
+
+    def test_frozen_dataset_retains_rules_and_binds_them_into_digest(self):
+        loaded = load_frozen_dataset(MARKET)
+
+        self.assertTrue(loaded.ok, loaded)
+        self.assertEqual(loaded.value.rules.source_id, "synthetic-fixture-only")
+        config = load_config(POLICY, Mode.BACKTEST, "rules-bind", loaded.value.dataset_id).value
+        self.assertEqual(loaded.value.rules, config.rules)
+        changed_rules = replace(loaded.value.rules, taker_rate=Decimal("0.002"))
+        self.assertNotEqual(
+            dataset_digest(loaded.value.events, loaded.value.rules),
+            dataset_digest(loaded.value.events, changed_rules),
+        )
+
+    def test_frozen_rules_must_be_effective_by_observation_availability(self):
+        raw = json.loads(MARKET.read_text(encoding="utf-8"))
+        raw["rules"]["effective_at"] = "2026-12-06T00:00:02Z"
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            path = Path(directory) / "future-rules.json"
+            path.write_text(json.dumps(raw), encoding="utf-8")
+
+            result = load_frozen_dataset(path)
+
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, "INVALID_INPUT")
+        self.assertIn("effective", result.reason or "")
+
+    def test_frozen_policy_rule_differences_are_detectable(self):
+        loaded = load_frozen_dataset(MARKET)
+        config = load_config(POLICY, Mode.BACKTEST, "rules-differ", loaded.value.dataset_id).value
+        variants = (
+            replace(loaded.value.rules, min_qty=Decimal("0.0002")),
+            replace(loaded.value.rules, taker_rate=Decimal("0.002")),
+            replace(loaded.value.rules, source_id="other-synthetic-source"),
+        )
+
+        for frozen_rules in variants:
+            with self.subTest(frozen_rules=frozen_rules):
+                self.assertNotEqual(frozen_rules, config.rules)
+
+    def test_future_unclosed_and_stale_rejected_without_clock_advance(self):
+        events = load_frozen(MARKET).value
+        clock = SimulationClock(events[0].available_at, max_age_seconds=120)
+        self.assertTrue(clock.advance(events[0]).ok)
+        prior = clock.now
+        future = events[1].__class__(
+            **{**events[1].__dict__, "available_at": datetime(2030, 1, 1, tzinfo=timezone.utc)}
+        )
+        self.assertFalse(clock.advance(future).ok)
+        self.assertEqual(clock.now, prior)
+        unclosed = events[1].__class__(**{**events[1].__dict__, "closed": False})
+        closed_clock = SimulationClock(events[0].available_at)
+        self.assertTrue(closed_clock.advance(events[0]).ok)
+        closed_prior = closed_clock.now
+        self.assertFalse(closed_clock.advance(unclosed).ok)
+        self.assertEqual(closed_clock.now, closed_prior)
+        stale = events[1].__class__(
+            **{
+                **events[1].__dict__,
+                "ingested_at": events[1].available_at.replace(minute=events[1].available_at.minute + 10),
+            }
+        )
+        stale_clock = SimulationClock(events[0].available_at, max_age_seconds=120)
+        self.assertTrue(stale_clock.advance(events[0]).ok)
+        stale_prior = stale_clock.now
+        self.assertFalse(stale_clock.advance(stale).ok)
+        self.assertEqual(stale_clock.now, stale_prior)
+
+    def test_duplicate_same_payload_is_idempotent(self):
+        events = load_frozen(MARKET).value
+        clock = SimulationClock(events[0].available_at)
+        self.assertTrue(clock.advance(events[0]).ok)
+        repeated = clock.advance(events[0])
+        self.assertTrue(repeated.ok, repeated)
+        self.assertEqual(repeated.value, events[0].available_at)
+
+    def test_conflicting_duplicate_and_out_of_order_halt(self):
+        events = load_frozen(MARKET).value
+        clock = SimulationClock(events[0].available_at)
+        self.assertTrue(clock.advance(events[0]).ok)
+        conflict = events[0].__class__(**{**events[0].__dict__, "close": Decimal("1")})
+        self.assertFalse(clock.advance(conflict).ok)
+        self.assertFalse(clock.advance(events[1]).ok)
+        self.assertEqual(clock.now, events[0].available_at)
+
+        other = SimulationClock(events[1].available_at)
+        self.assertTrue(other.advance(events[1]).ok)
+        self.assertFalse(other.advance(events[0]).ok)
+
+    def test_gap_detection_halts_clock(self):
+        events = load_frozen(MARKET).value
+        clock = SimulationClock(events[0].available_at, expected_interval_seconds=60)
+        self.assertTrue(clock.advance(events[0]).ok)
+        before = clock.now
+        gap = replace(events[2])
+        result = clock.advance(gap)
+        self.assertEqual(result.code, "DATA_GAP")
+        self.assertEqual(clock.now, before)
+
+    def test_clock_rejects_naive_timestamps_before_comparison(self):
+        event = replace(
+            load_frozen(MARKET).value[0],
+            available_at=datetime(2026, 12, 6, 0, 0, 0),
+        )
+        clock = SimulationClock(datetime(2026, 12, 6, 0, 0, 0, tzinfo=timezone.utc))
+
+        result = clock.advance(event)
+
+        self.assertEqual(result.code, "INVALID_INPUT")
+
+    def test_clock_rejects_first_event_before_start_but_allows_equal_time(self):
+        event = load_frozen(MARKET).value[0]
+        equal_clock = SimulationClock(event.available_at)
+        earlier_clock = SimulationClock(load_frozen(MARKET).value[1].available_at)
+
+        self.assertTrue(equal_clock.advance(event).ok)
+        earlier = earlier_clock.advance(event)
+
+        self.assertFalse(earlier.ok)
+        self.assertEqual(earlier.code, "DATA_GAP")
+
+    def test_input_size_is_rejected_over_four_megabytes(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            path = Path(directory) / "oversized.json"
+            path.write_bytes(b" " * 4_000_001)
+
+            result = load_frozen(path)
+
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, "INVALID_INPUT")
+        self.assertIn("4 MiB", result.reason or "")
+
+    def test_huge_json_integer_returns_invalid_input(self):
+        raw = MARKET.read_text(encoding="utf-8").replace('"schema_version": 1', '"schema_version": ' + "9" * 5000, 1)
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            path = Path(directory) / "huge-integer.json"
+            path.write_text(raw, encoding="utf-8")
+
+            result = load_frozen_dataset(path)
+
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, "INVALID_INPUT")
+
+    def test_schema_version_requires_non_boolean_integer_one_at_each_entry(self):
+        for value in (True, 1.0):
+            with self.subTest(value=value):
+                raw_dataset = json.loads(MARKET.read_text(encoding="utf-8"))
+                raw_dataset["schema_version"] = value
+                raw_policy = json.loads(POLICY.read_text(encoding="utf-8"))
+                raw_policy["schema_version"] = value
+                with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+                    dataset_path = Path(directory) / "market.json"
+                    policy_path = Path(directory) / "policy.json"
+                    dataset_path.write_text(json.dumps(raw_dataset), encoding="utf-8")
+                    policy_path.write_text(json.dumps(raw_policy), encoding="utf-8")
+
+                    self.assertFalse(load_frozen_dataset(dataset_path).ok)
+                    self.assertFalse(frozen_dataset_id(dataset_path).ok)
+                    self.assertFalse(
+                        load_config(policy_path, Mode.BACKTEST, "schema-test", "fixture-v1").ok
+                    )
+
+    def test_negative_finite_taker_rate_is_allowed_but_negative_maker_rate_is_not(self):
+        raw = json.loads(POLICY.read_text(encoding="utf-8"))
+        raw["rules"]["taker_rate"] = "-0.001"
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            path = Path(directory) / "negative-taker.json"
+            path.write_text(json.dumps(raw), encoding="utf-8")
+            allowed = load_config(path, Mode.BACKTEST, "negative-taker", "fixture-v1")
+
+            raw["rules"]["maker_rate"] = "-0.001"
+            path.write_text(json.dumps(raw), encoding="utf-8")
+            rejected = load_config(path, Mode.BACKTEST, "negative-maker", "fixture-v1")
+
+        self.assertTrue(allowed.ok, allowed)
+        self.assertEqual(allowed.value.rules.taker_rate, Decimal("-0.001"))
+        self.assertFalse(rejected.ok)
+
+    def test_missing_or_disabled_rules_do_not_enable_trading(self):
+        result = load_config(POLICY, Mode.BACKTEST, "test-run", "fixture-v1")
+        self.assertTrue(result.ok, result)
+        self.assertTrue(result.value.rules.enabled)
+        self.assertEqual(result.value.rules.min_qty, Decimal("0.0001"))
+        disabled = json.loads(POLICY.read_text())
+        disabled["rules"]["enabled"] = False
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            path = Path(directory) / "policy.json"
+            path.write_text(json.dumps(disabled))
+            config = load_config(path, Mode.BACKTEST, "test-run", "fixture-v1")
+        self.assertTrue(config.ok, config)
+        self.assertFalse(config.value.rules.enabled)
+
+    def test_invalid_decimal_and_timestamp_rejected(self):
+        raw = json.loads(MARKET.read_text())
+        raw["observations"][0]["close"] = 1.25
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            path = Path(directory) / "market.json"
+            path.write_text(json.dumps(raw))
+            self.assertFalse(load_frozen(path).ok)
+        raw = json.loads(MARKET.read_text())
+        raw["observations"][0]["event_at"] = "2026-12-07T00:00:00"
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            path = Path(directory) / "market.json"
+            path.write_text(json.dumps(raw))
+            self.assertFalse(load_frozen(path).ok)
+
+    def test_invalid_config_fields_return_invalid_input(self):
+        raw = json.loads(POLICY.read_text(encoding="utf-8"))
+        raw["max_age_seconds"] = -1
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            path = Path(directory) / "policy.json"
+            path.write_text(json.dumps(raw), encoding="utf-8")
+
+            result = load_config(path, Mode.BACKTEST, "invalid-policy", "fixture-v1")
+
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, "INVALID_INPUT")
+        self.assertIn("max_age_seconds", result.reason or "")
+
+    def test_strict_schema_rejects_unknown_fields_and_missing_values(self):
+        for mutate in (
+            lambda raw: raw.update({"unexpected": True}),
+            lambda raw: raw["observations"][0].pop("close"),
+        ):
+            raw = json.loads(MARKET.read_text())
+            mutate(raw)
+            with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+                path = Path(directory) / "market.json"
+                path.write_text(json.dumps(raw))
+                self.assertFalse(load_frozen(path).ok)
+
+
+if __name__ == "__main__":
+    unittest.main()

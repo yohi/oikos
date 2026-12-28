@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "policy_id": "synthetic-policy-v1",
+  "pair": "btc_jpy",
+  "max_age_seconds": 120,
+  "max_order_jpy": "10000",
+  "max_exposure_jpy": "10000",
+  "max_slippage_bps": "20",
+  "candle_spread_bps": "10",
+  "candle_liquidity_qty": "0.0002",
+  "cancel_on_pause": true,
+  "rules": {
+    "source_id": "synthetic-fixture-only",
+    "effective_at": "2026-12-06T00:00:00Z",
+    "min_qty": "0.0001",
+    "qty_step": "0.0001",
+    "price_step": "1",
+    "min_notional": "1",
+    "max_qty": "1",
+    "maker_rate": "0.001",
+    "taker_rate": "0.001",
+    "enabled": true,
+    "order_types": ["market", "limit"]
+  }
+}
