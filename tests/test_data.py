@@ -25,9 +25,20 @@ class FrozenDataTests(unittest.TestCase):
         self.assertTrue(absolute.ok, absolute)
         self.assertEqual(relative.value, absolute.value)
 
+    def test_data_loader_rejects_paths_outside_working_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            external = Path(directory) / "market.json"
+            external.write_bytes(MARKET.read_bytes())
+
+            result = load_frozen(external)
+
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, "INVALID_INPUT")
+        self.assertIn("current working directory", result.reason or "")
+
     def test_malformed_file_content_is_not_in_input_error(self):
         marker = "sensitive-file-content-marker"
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
             path = Path(directory) / "malformed.json"
             path.write_text(marker, encoding="utf-8")
 
@@ -113,7 +124,7 @@ class FrozenDataTests(unittest.TestCase):
         self.assertEqual(result.value.rules.min_qty, Decimal("0.0001"))
         disabled = json.loads(POLICY.read_text())
         disabled["rules"]["enabled"] = False
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
             path = Path(directory) / "policy.json"
             path.write_text(json.dumps(disabled))
             config = load_config(path, Mode.BACKTEST, "test-run", "fixture-v1")
@@ -123,13 +134,13 @@ class FrozenDataTests(unittest.TestCase):
     def test_invalid_decimal_and_timestamp_rejected(self):
         raw = json.loads(MARKET.read_text())
         raw["observations"][0]["close"] = 1.25
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
             path = Path(directory) / "market.json"
             path.write_text(json.dumps(raw))
             self.assertFalse(load_frozen(path).ok)
         raw = json.loads(MARKET.read_text())
         raw["observations"][0]["event_at"] = "2026-12-07T00:00:00"
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
             path = Path(directory) / "market.json"
             path.write_text(json.dumps(raw))
             self.assertFalse(load_frozen(path).ok)
@@ -137,7 +148,7 @@ class FrozenDataTests(unittest.TestCase):
     def test_invalid_config_fields_return_invalid_input(self):
         raw = json.loads(POLICY.read_text(encoding="utf-8"))
         raw["max_age_seconds"] = -1
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
             path = Path(directory) / "policy.json"
             path.write_text(json.dumps(raw), encoding="utf-8")
 
@@ -154,7 +165,7 @@ class FrozenDataTests(unittest.TestCase):
         ):
             raw = json.loads(MARKET.read_text())
             mutate(raw)
-            with tempfile.TemporaryDirectory() as directory:
+            with tempfile.TemporaryDirectory(dir=ROOT) as directory:
                 path = Path(directory) / "market.json"
                 path.write_text(json.dumps(raw))
                 self.assertFalse(load_frozen(path).ok)

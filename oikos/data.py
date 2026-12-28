@@ -27,7 +27,10 @@ def _pairs_no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 def _read(path: Path) -> Any:
     try:
-        text = Path(path).read_text(encoding="utf-8")
+        resolved = Path(path).resolve()
+        if not resolved.is_relative_to(Path.cwd().resolve()):
+            raise InputError("input path must stay within the current working directory")
+        text = resolved.read_text(encoding="utf-8")
         if len(text.encode("utf-8")) > 4_000_000:
             raise InputError("input exceeds 4 MiB")
         return json.loads(text, object_pairs_hook=_pairs_no_duplicates, parse_constant=_reject_constant)

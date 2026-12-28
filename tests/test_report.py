@@ -17,7 +17,7 @@ POLICY = ROOT / "fixtures" / "policy.json"
 
 class ReportTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
+        self.temp = tempfile.TemporaryDirectory(dir=ROOT)
         self.db = Path(self.temp.name) / "report.sqlite3"
         self.config = load_config(POLICY, Mode.BACKTEST, "report-run", "synthetic-btc-jpy-v1").value
         self.ledger = Ledger(self.db)

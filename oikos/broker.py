@@ -68,26 +68,53 @@ class Broker:
         rules = self.config.rules
         if not rules.enabled or not rules.order_types:
             return Result(None, "NO_TRADE", "instrument rules are disabled or missing")
-        if intent.run_id != self.config.run_id or observed.pair != rules.pair:
+        identity = self._validate_submission_identity(intent, observed)
+        if not identity.ok:
+            return identity
+        quantity = self._validate_submission_quantity(intent)
+        if not quantity.ok:
+            return quantity
+        if not self._fresh(observed) or not observed.closed:
+            return Result(None, "DATA_STALE", "order observation is stale or unclosed")
+        quantity_rules = self._validate_submission_quantity_rules(intent)
+        if not quantity_rules.ok:
+            return quantity_rules
+        order_type = "limit" if intent.limit_price is not None else "market"
+        if order_type not in rules.order_types:
+            return Result(None, "UNSUPPORTED_ORDER", f"{order_type} orders are disabled")
+        price = self._validate_submission_price(intent)
+        if not price.ok:
+            return price
+        return Result(None)
+
+    def _validate_submission_identity(
+        self, intent: OrderIntent, observed: Snapshot
+    ) -> Result[None]:
+        if intent.run_id != self.config.run_id or observed.pair != self.config.rules.pair:
             return Result(None, "INVALID_INPUT", "intent run or observation pair differs from configuration")
-        if not isinstance(intent.qty, Decimal) or not intent.qty.is_finite() or intent.qty <= 0:
-            return Result(None, "INVALID_INPUT", "quantity must be a positive finite Decimal")
         if intent.snapshot_id != observed.id:
             return Result(None, "INVALID_INPUT", "intent identity does not match observation")
         if intent.status is not OrderStatus.INTENT_RECORDED or intent.created_at != observed.available_at:
             return Result(None, "INVALID_INPUT", "intent must bind to its decision observation and initial state")
-        if not self._fresh(observed) or not observed.closed:
-            return Result(None, "DATA_STALE", "order observation is stale or unclosed")
+        return Result(None)
+
+    def _validate_submission_quantity(self, intent: OrderIntent) -> Result[None]:
+        if not isinstance(intent.qty, Decimal) or not intent.qty.is_finite() or intent.qty <= 0:
+            return Result(None, "INVALID_INPUT", "quantity must be a positive finite Decimal")
+        return Result(None)
+
+    def _validate_submission_quantity_rules(self, intent: OrderIntent) -> Result[None]:
+        rules = self.config.rules
         if intent.qty < rules.min_qty or intent.qty > rules.max_qty or intent.qty % rules.qty_step != 0:
             return Result(None, "INVALID_INPUT", "quantity violates minimum, maximum or step")
-        order_type = "limit" if intent.limit_price is not None else "market"
-        if order_type not in rules.order_types:
-            return Result(None, "UNSUPPORTED_ORDER", f"{order_type} orders are disabled")
+        return Result(None)
+
+    def _validate_submission_price(self, intent: OrderIntent) -> Result[None]:
         if intent.limit_price is not None and (
             not isinstance(intent.limit_price, Decimal)
             or not intent.limit_price.is_finite()
             or intent.limit_price <= 0
-            or intent.limit_price % rules.price_step != 0
+            or intent.limit_price % self.config.rules.price_step != 0
         ):
             return Result(None, "INVALID_INPUT", "limit price violates price step")
         return Result(None)

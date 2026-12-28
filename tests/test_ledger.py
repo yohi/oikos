@@ -17,7 +17,7 @@ CONFIG = load_config(ROOT / "fixtures" / "policy.json", Mode.BACKTEST, "ledger-t
 
 class LedgerTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
+        self.temp = tempfile.TemporaryDirectory(dir=ROOT)
         self.db = Path(self.temp.name) / "ledger.sqlite3"
         self.ledger = Ledger(self.db)
         self.assertTrue(self.ledger.initialize(CONFIG, tuple(Group)))
@@ -51,6 +51,13 @@ class LedgerTests(unittest.TestCase):
             self.assertEqual(ledger.state(CONFIG.run_id), RuntimeState.PAPER_ACTIVE)
         finally:
             ledger.close()
+
+    def test_ledger_rejects_database_paths_outside_working_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            external = Path(directory) / "outside.sqlite3"
+
+            with self.assertRaisesRegex(ValueError, "current working directory"):
+                Ledger(external)
 
     def test_isolated_reservations(self):
         intent = self._intent()
@@ -93,7 +100,12 @@ class LedgerTests(unittest.TestCase):
         self.assertIsNone(self.ledger.checkpoint(CONFIG.run_id, Group.HOLD))
         self.assertEqual(self.ledger.portfolio(CONFIG.run_id, Group.HOLD).cash, Decimal("10000"))
         self.assertEqual(self.ledger.portfolio(CONFIG.run_id, Group.HOLD).reserved_cash, Decimal("2000"))
-        self.assertEqual(self.ledger.connection.execute("SELECT COUNT(*) FROM market_snapshot").fetchone()[0], 0)
+        self.assertEqual(
+            self.ledger.connection.execute(
+                "SELECT COUNT(*) AS count FROM market_snapshot"
+            ).fetchone()["count"],
+            0,
+        )
 
     def test_duplicate_checkpoint_with_conflicting_snapshot_halts(self):
         self.assertTrue(self.ledger.apply_event(CONFIG.run_id, Group.CASH, EVENTS[0], (), ()).ok)

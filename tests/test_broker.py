@@ -17,7 +17,7 @@ CONFIG = load_config(ROOT / "fixtures" / "policy.json", Mode.BACKTEST, "broker-t
 
 class BrokerTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
+        self.temp = tempfile.TemporaryDirectory(dir=ROOT)
         self.ledger = Ledger(Path(self.temp.name) / "broker.sqlite3")
         self.ledger.initialize(CONFIG, tuple(Group))
         self.broker = Broker(self.ledger, CONFIG)

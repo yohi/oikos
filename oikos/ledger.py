@@ -39,7 +39,12 @@ _ORDER_TRANSITION_INSERT = "INSERT INTO order_transition(intent_id,status,at) VA
 _RUN_STATE_SELECT = "SELECT runtime_state FROM run WHERE run_id=?"
 _FILL_QTY_SELECT = "SELECT qty FROM fill WHERE intent_id=?"
 _INTENT_SELECT = "SELECT * FROM order_intent WHERE intent_id=?"
+_CHECKPOINT_EVENT_SELECT = "SELECT event_id FROM event_checkpoint WHERE run_id=? AND group_id=?"
 _UTC_OFFSET_SUFFIX = "+00:00"
+
+
+def _dict_row(cursor: sqlite3.Cursor, values: tuple[object, ...]) -> dict[str, object]:
+    return dict(zip((column[0] for column in cursor.description), values))
 
 
 class _Abort(Exception):
@@ -61,10 +66,12 @@ class Ledger:
     """SQLite-only authority for virtual balances, orders, reservations and checkpoints."""
 
     def __init__(self, path: Path):
-        self.path = Path(path)
+        self.path = Path(path).resolve()
+        if not self.path.is_relative_to(Path.cwd().resolve()):
+            raise ValueError("database path must stay within the current working directory")
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.connection = sqlite3.connect(self.path, isolation_level=None, uri=False)
-        self.connection.row_factory = sqlite3.Row
+        self.connection.row_factory = _dict_row
         self.connection.execute("PRAGMA foreign_keys=ON")
         self.connection.execute("PRAGMA journal_mode=WAL")
         self.connection.execute("PRAGMA synchronous=FULL")
@@ -392,9 +399,7 @@ class Ledger:
         fills: tuple[Fill, ...],
         payload_event: str,
     ) -> Result[None] | None:
-        prior = db.execute(
-            "SELECT event_id FROM event_checkpoint WHERE run_id=? AND group_id=?", (run_id, group.value)
-        ).fetchone()
+        prior = db.execute(_CHECKPOINT_EVENT_SELECT, (run_id, group.value)).fetchone()
         if prior is None or prior["event_id"] != event.id:
             return None
         saved_event = db.execute(
@@ -412,9 +417,7 @@ class Ledger:
     def _checkpoint_order_result(
         self, db: sqlite3.Connection, run_id: str, group: Group, event: Snapshot
     ) -> Result[None] | None:
-        prior = db.execute(
-            "SELECT event_id FROM event_checkpoint WHERE run_id=? AND group_id=?", (run_id, group.value)
-        ).fetchone()
+        prior = db.execute(_CHECKPOINT_EVENT_SELECT, (run_id, group.value)).fetchone()
         if prior is None:
             return None
         previous_event = db.execute(
@@ -483,7 +486,7 @@ class Ledger:
                     format(Decimal(reservation["qty"]) * fraction, "f"), intent.id))
 
     def _validate_fill_reservation(
-        self, intent: OrderIntent, fill: Fill, reservation: sqlite3.Row
+        self, intent: OrderIntent, fill: Fill, reservation: dict[str, object]
     ) -> None:
         if intent.side is Side.BUY:
             reserved_cash = Decimal(reservation["cash"])
@@ -690,7 +693,7 @@ class Ledger:
             return Result(None, "HALTED", str(exc))
 
     def _reconcile_group(
-        self, db: sqlite3.Connection, run_id: str, group_row: sqlite3.Row
+        self, db: sqlite3.Connection, run_id: str, group_row: dict[str, object]
     ) -> Result[None]:
         group_id = group_row["group_id"]
         initial = db.execute(
@@ -745,7 +748,7 @@ class Ledger:
         return Result(None)
 
     def _intent_reconciliation_error(
-        self, db: sqlite3.Connection, intent: sqlite3.Row
+        self, db: sqlite3.Connection, intent: dict[str, object]
     ) -> tuple[str, str] | None:
         filled_qty = self._filled_qty(db, intent["intent_id"])
         status = OrderStatus(intent["status"])
