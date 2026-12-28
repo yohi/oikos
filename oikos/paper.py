@@ -29,10 +29,20 @@ class PaperLoop:
         self.poll_count += 1
         received = self.adapter.read(PublicRequest("depth", self.engine.config.rules.pair))
         if not received.ok or received.value is None:
+            if received.code not in {"PAPER_BLOCKED", "NO_TRADE"}:
+                halted = self.engine.halt_data(
+                    received.reason or f"public adapter returned {received.code}"
+                )
+                if not halted.ok:
+                    return halted
             return Result(None, received.code, received.reason)
         event = received.value.get("snapshot")
         if event is None:
-            return Result(None, "NO_TRADE", "adapter response has no executable market observation")
+            reason = "adapter response has no executable market observation"
+            halted = self.engine.halt_data(reason)
+            if not halted.ok:
+                return halted
+            return Result(None, "INVALID_INPUT", reason)
         if (not self.adapter.offline_fixture
                 and self.engine.config.rules.source_id.startswith("synthetic-")):
             return Result(None, "NO_TRADE", "synthetic instrument rules cannot enable public trading")

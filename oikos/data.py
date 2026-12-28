@@ -21,7 +21,7 @@ class FrozenDataset:
     dataset_id: str
     rules: InstrumentRules
     events: tuple[Snapshot, ...]
-    provenance: tuple[tuple[str, str], ...] = ()
+    provenance: tuple[tuple[str, str], ...] | None = None
 
 
 def _pairs_no_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -204,11 +204,11 @@ def load_frozen_dataset(path: Path) -> Result[FrozenDataset]:
             raise InputError("observation is unavailable at ingestion")
         if any(not event.closed for event in events):
             raise InputError("unclosed candle")
-        provenance = raw.get("provenance", {})
-        if not isinstance(provenance, dict) or any(
+        provenance = raw.get("provenance")
+        if provenance is not None and (not isinstance(provenance, dict) or any(
             not isinstance(key, str) or not isinstance(value, str)
             for key, value in provenance.items()
-        ):
+        )):
             raise InputError("dataset provenance must be a string mapping")
         ordered = _ordered_unique_events(events)
         saved_digest = raw.get("dataset_digest")
@@ -216,7 +216,10 @@ def load_frozen_dataset(path: Path) -> Result[FrozenDataset]:
         if saved_digest is not None and saved_digest != digest:
             raise InputError("frozen dataset digest does not match its content")
         return Result(FrozenDataset(
-            raw["dataset_id"], rules, ordered, tuple(sorted(provenance.items()))
+            raw["dataset_id"],
+            rules,
+            ordered,
+            None if provenance is None else tuple(sorted(provenance.items())),
         ))
     except (InputError, TypeError, KeyError, ValueError) as exc:
         return Result(None, "INVALID_INPUT", str(exc))
@@ -310,9 +313,13 @@ def dataset_digest(
         | ({"provenance": dict(event.provenance)} if event.provenance else {})
         for event in events
     )
-    payload: Any = observations if rules is None else {
-        "rules": rules, "observations": observations, "provenance": provenance or {}
-    }
+    payload: Any = observations
+    if rules is not None:
+        payload = {"rules": rules, "observations": observations}
+    if provenance is not None:
+        if rules is None:
+            payload = {"observations": observations}
+        payload["provenance"] = provenance
     return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
 
 
@@ -334,16 +341,36 @@ def save_frozen_dataset(
             raise InputError("dataset observations must be unique and ordered")
         if any(rules.effective_at > event.available_at for event in events):
             raise InputError("dataset rules are not effective for every observation")
+        intervals = tuple(
+            (events[index].event_at - events[index - 1].event_at).total_seconds()
+            for index in range(1, len(events))
+        )
+        if intervals and any(interval != 60 for interval in intervals):
+            raise InputError("gap or unexpected interval between observations")
+        providers = tuple(dict(event.provenance).get("provider") for event in events)
+        provider = (
+            providers[0]
+            if providers and providers[0] in {"mock", "bitbank"}
+            and all(value == providers[0] for value in providers)
+            else "unknown"
+        )
+        observation_kind = {
+            "mock": "synthetic",
+            "bitbank": "actual",
+            "unknown": "unknown",
+        }[provider]
         target = Path(path).resolve()
         if not target.is_relative_to(Path.cwd().resolve()):
             raise InputError("dataset output path must stay within the current working directory")
         provenance = {
             "source_identity": source_identity,
-            "provider": "mock" if source_identity.startswith("mock") else "bitbank",
-            "observation_kind": "synthetic" if source_identity.startswith("mock") else "actual",
+            "provider": provider,
+            "observation_kind": observation_kind,
             "coverage_start": events[0].event_at.isoformat(),
             "coverage_end": events[-1].event_at.isoformat(),
-            "gap_information": "validated-contiguous",
+            "gap_information": (
+                "observed-contiguous:60s" if intervals else "unverified-single-observation"
+            ),
             "rules_identity": rules.source_id,
         }
         payload = {

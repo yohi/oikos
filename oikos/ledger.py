@@ -164,6 +164,10 @@ class Ledger:
                 run_id TEXT PRIMARY KEY REFERENCES run(run_id),
                 dataset_digest TEXT
             );
+            CREATE TABLE IF NOT EXISTS dataset_provenance (
+                run_id TEXT PRIMARY KEY REFERENCES run(run_id),
+                provenance_json TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS decision (
                 run_id TEXT NOT NULL,
                 group_id TEXT NOT NULL,
@@ -295,6 +299,7 @@ class Ledger:
                         for item in db.execute("SELECT group_id FROM portfolio_initial WHERE run_id=?", (config.run_id,))
                     }
                     if existing != {group.value for group in groups}:
+                        self._halt(db, config.run_id, "run group identity mismatch")
                         return Result(None, "CONFLICT", "run group set differs from initialized groups")
                     initialized = True
                     return Result(None)
@@ -832,7 +837,13 @@ class Ledger:
             raw["closed"], provenance,
         )
 
-    def set_dataset_digest(self, run_id: str, digest: str) -> Result[None]:
+    def set_dataset_digest(
+        self,
+        run_id: str,
+        digest: str,
+        *,
+        provenance: dict[str, str] | None = None,
+    ) -> Result[None]:
         if not self._owns_writer(run_id):
             return Result(None, "CONFLICT", "dataset write requires active run writer ownership")
         try:
@@ -841,25 +852,47 @@ class Ledger:
                 if row is not None and row["dataset_digest"] not in {None, digest}:
                     self._halt(db, run_id, "dataset digest mismatch")
                     return Result(None, "CONFLICT", "run is bound to another dataset")
+                provenance_json = (
+                    None if provenance is None else canonical_json(provenance)
+                )
+                persisted_provenance = db.execute(
+                    "SELECT provenance_json FROM dataset_provenance WHERE run_id=?",
+                    (run_id,),
+                ).fetchone()
+                if (provenance_json is not None and persisted_provenance is not None
+                        and persisted_provenance["provenance_json"] != provenance_json):
+                    self._halt(db, run_id, "dataset provenance mismatch")
+                    return Result(None, "CONFLICT", "run is bound to different dataset provenance")
                 db.execute(
                     "INSERT INTO run_identity VALUES(?,?) ON CONFLICT(run_id) "
                     "DO UPDATE SET dataset_digest=excluded.dataset_digest",
                     (run_id, digest),
                 )
+                if provenance_json is not None and persisted_provenance is None:
+                    db.execute(
+                        "INSERT INTO dataset_provenance VALUES(?,?)",
+                        (run_id, provenance_json),
+                    )
             return Result(None)
         except sqlite3.Error as exc:
             return Result(None, "HALTED", str(exc))
 
-    def identity(self, run_id: str) -> dict[str, str | None]:
+    def identity(self, run_id: str) -> dict[str, object]:
         run = self.connection.execute("SELECT * FROM run WHERE run_id=?", (run_id,)).fetchone()
         if run is None:
             raise KeyError(run_id)
         dataset = self.connection.execute("SELECT dataset_digest FROM run_identity WHERE run_id=?", (run_id,)).fetchone()
+        provenance = self.connection.execute(
+            "SELECT provenance_json FROM dataset_provenance WHERE run_id=?", (run_id,)
+        ).fetchone()
         return {
             "config_digest": run["config_digest"],
             "config_json": run["config_json"],
             "mode": run["mode"],
             "dataset_digest": None if dataset is None else dataset["dataset_digest"],
+            "dataset_provenance": (
+                None if provenance is None else json.loads(provenance["provenance_json"])
+            ),
         }
 
     def reconcile(self, run_id: str) -> Result[None]:
@@ -908,7 +941,19 @@ class Ledger:
             (run_id,),
         ).fetchone()
         if incomplete is None:
-            return Result(None)
+            partial = db.execute(
+                "SELECT event_id,COUNT(DISTINCT group_id) AS completed_groups "
+                "FROM event_checkpoint WHERE run_id=? GROUP BY event_id "
+                "HAVING completed_groups != "
+                "(SELECT COUNT(*) FROM portfolio_initial WHERE run_id=?) "
+                "ORDER BY event_id LIMIT 1",
+                (run_id, run_id),
+            ).fetchone()
+            if partial is None:
+                return Result(None)
+            reason = f"event checkpoint group set incomplete for {partial['event_id']}"
+            self._halt(db, run_id, reason)
+            return Result(None, "HALTED", reason)
         reason = f"incomplete checkpoint for {incomplete['group_id']}:{incomplete['event_id']}"
         self._halt(db, run_id, reason)
         return Result(None, "HALTED", reason)

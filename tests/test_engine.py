@@ -718,6 +718,55 @@ class EngineTests(unittest.TestCase):
         )
         ledger.close()
 
+    def test_run_reopens_legacy_rules_digest_without_rebinding_or_halt(self):
+        from oikos.data import load_frozen_dataset
+
+        dataset = load_frozen_dataset(ROOT / "fixtures" / "market.json").value
+        config = load_config(
+            ROOT / "fixtures" / "policy.json",
+            Mode.REPLAY,
+            "legacy-rules-digest",
+            dataset.dataset_id,
+        ).value
+        ledger = Ledger(self.directory / "legacy-rules-digest.sqlite3")
+        self.assertTrue(ledger.initialize(config, tuple(Group)).ok)
+        legacy_digest = "2593437e3b7cbc9c7aff25891e607e282da2da483e503bc8b450f965111278b6"
+        self.assertTrue(ledger.set_dataset_digest(config.run_id, legacy_digest).ok)
+
+        result = Engine(config, ledger).run(
+            dataset.events, frozen_rules=dataset.rules
+        )
+
+        self.assertTrue(result.ok, result)
+        self.assertEqual(ledger.identity(config.run_id)["dataset_digest"], legacy_digest)
+        self.assertEqual(ledger.state(config.run_id), RuntimeState.PAPER_ACTIVE)
+        ledger.close()
+
+    def test_legacy_rules_digest_still_rejects_changed_rules(self):
+        from oikos.data import load_frozen_dataset
+
+        dataset = load_frozen_dataset(ROOT / "fixtures" / "market.json").value
+        config = load_config(
+            ROOT / "fixtures" / "policy.json",
+            Mode.REPLAY,
+            "legacy-rules-mismatch",
+            dataset.dataset_id,
+        ).value
+        ledger = Ledger(self.directory / "legacy-rules-mismatch.sqlite3")
+        self.assertTrue(ledger.initialize(config, tuple(Group)).ok)
+        legacy_digest = "2593437e3b7cbc9c7aff25891e607e282da2da483e503bc8b450f965111278b6"
+        self.assertTrue(ledger.set_dataset_digest(config.run_id, legacy_digest).ok)
+        changed_rules = replace(dataset.rules, taker_rate=dataset.rules.taker_rate + 1)
+
+        result = Engine(config, ledger).run(
+            dataset.events, frozen_rules=changed_rules
+        )
+
+        self.assertFalse(result.ok)
+        self.assertEqual(ledger.state(config.run_id), RuntimeState.HALTED_RECONCILIATION)
+        self.assertEqual(ledger.fills(config.run_id), ())
+        ledger.close()
+
     def test_legacy_run_without_frozen_rules_does_not_claim_rules_provenance(self):
         config = load_config(POLICY, Mode.BACKTEST, "unattested-rules", "synthetic-btc-jpy-v1").value
         ledger = Ledger(self.directory / "unattested-rules.sqlite3")

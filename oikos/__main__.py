@@ -97,7 +97,13 @@ def _run_simulation(args: argparse.Namespace) -> int:
         if not initialized.ok:
             return _error(initialized.code, initialized.reason or "cannot initialize run")
         result = Engine(config.value, ledger).run(
-            dataset.value.events, frozen_rules=dataset.value.rules
+            dataset.value.events,
+            frozen_rules=dataset.value.rules,
+            provenance=(
+                None
+                if dataset.value.provenance is None
+                else dict(dataset.value.provenance)
+            ),
         )
         if not result.ok:
             return _error(result.code, result.reason or "simulation failed")

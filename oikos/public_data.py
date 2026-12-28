@@ -188,7 +188,7 @@ def normalize(
     if received_at.utcoffset().total_seconds() != 0:
         return Result(None, "INVALID_INPUT", "receipt timestamp must be UTC")
     if set(response) == {"success", "data"}:
-        return _normalize_official(response, received_at, operation)
+        return _normalize_official(response, received_at, operation, provider)
     fields = {
         "pair", "operation", "source_timestamp", "bid", "ask", "bid_qty",
         "ask_qty", "close", "closed",
@@ -299,7 +299,10 @@ def normalize(
 
 
 def _normalize_official(
-    response: dict, received_at: datetime, operation: str | None
+    response: dict,
+    received_at: datetime,
+    operation: str | None,
+    provider: str,
 ) -> Result[dict]:
     if isinstance(response["success"], bool) or response["success"] != 1:
         return Result(None, "INVALID_INPUT", "bitbank public API returned an error")
@@ -338,7 +341,7 @@ def _normalize_official(
             return Result(None, "NO_TRADE", "ticker is crossed or locked")
         return Result({
             "snapshot": None,
-            "provider": "bitbank",
+            "provider": provider,
             "operation": "ticker",
             "source_timestamp": timestamp.isoformat(),
             "source_payload_digest": source_digest,
@@ -376,10 +379,10 @@ def _normalize_official(
         if ask <= bid:
             return Result(None, "NO_TRADE", "crossed bitbank depth requires market-state verification")
         event_id = hashlib.sha256(
-            f"bitbank:depth:btc_jpy:{source_digest}".encode()
+            f"{provider}:depth:btc_jpy:{source_digest}".encode()
         ).hexdigest()
         provenance = tuple(sorted({
-            "provider": "bitbank",
+            "provider": provider,
             "operation": "depth",
             "source_payload_digest": source_digest,
             "adapter_version": "oikos-public-v2",
@@ -393,7 +396,7 @@ def _normalize_official(
         normalized = repr(snapshot).encode("utf-8")
         return Result({
             "snapshot": snapshot,
-            "provider": "bitbank",
+            "provider": provider,
             "operation": "depth",
             "source_timestamp": timestamp.isoformat(),
             "source_payload_digest": source_digest,
@@ -418,7 +421,7 @@ def _normalize_official(
             return Result(None, "INVALID_INPUT", "bitbank circuit-break timestamp is invalid")
         return Result({
             "snapshot": None,
-            "provider": "bitbank",
+            "provider": provider,
             "operation": "circuit_break_info",
             "source_timestamp": timestamp.isoformat(),
             "source_payload_digest": source_digest,

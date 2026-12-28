@@ -250,6 +250,7 @@ def _build_snapshot(
         "mode": identity["mode"],
         "dataset_id": config["dataset_id"],
         "dataset_digest": identity["dataset_digest"],
+        "dataset_provenance": identity["dataset_provenance"],
         "config_digest": identity["config_digest"],
         "policy_id": config["policy"]["id"],
         "instrument_rules": {

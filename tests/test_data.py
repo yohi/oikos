@@ -77,6 +77,38 @@ class FrozenDataTests(unittest.TestCase):
             dataset_digest(loaded.value.events, changed_rules),
         )
 
+    def test_rules_digest_preserves_phase_h_legacy_payload(self):
+        loaded = load_frozen_dataset(MARKET)
+        self.assertTrue(loaded.ok, loaded)
+        self.assertEqual(
+            dataset_digest(loaded.value.events, loaded.value.rules),
+            "2593437e3b7cbc9c7aff25891e607e282da2da483e503bc8b450f965111278b6",
+        )
+
+    def test_legacy_absent_provenance_differs_from_explicit_provenance(self):
+        loaded = load_frozen_dataset(MARKET)
+        self.assertNotEqual(
+            dataset_digest(loaded.value.events, loaded.value.rules),
+            dataset_digest(loaded.value.events, loaded.value.rules, {}),
+        )
+        self.assertNotEqual(
+            dataset_digest(loaded.value.events, loaded.value.rules, {"provider": "mock"}),
+            dataset_digest(loaded.value.events, loaded.value.rules, {"provider": "bitbank"}),
+        )
+
+    def test_legacy_frozen_payload_with_saved_rules_digest_still_loads(self):
+        raw = json.loads(MARKET.read_text(encoding="utf-8"))
+        raw["dataset_digest"] = (
+            "2593437e3b7cbc9c7aff25891e607e282da2da483e503bc8b450f965111278b6"
+        )
+        with tempfile.TemporaryDirectory(dir=ROOT) as directory:
+            path = Path(directory) / "legacy-with-digest.json"
+            path.write_text(json.dumps(raw), encoding="utf-8")
+            loaded = load_frozen_dataset(path)
+
+        self.assertTrue(loaded.ok, loaded)
+        self.assertIsNone(loaded.value.provenance)
+
     def test_frozen_rules_must_be_effective_by_observation_availability(self):
         raw = json.loads(MARKET.read_text(encoding="utf-8"))
         raw["rules"]["effective_at"] = "2026-12-06T00:00:02Z"

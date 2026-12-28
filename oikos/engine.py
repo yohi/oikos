@@ -36,7 +36,10 @@ class Engine:
         self._active_frozen_events: tuple[Snapshot, ...] | None = None
 
     def run(
-        self, events: Iterable[Snapshot], frozen_rules: InstrumentRules | None = None
+        self,
+        events: Iterable[Snapshot],
+        frozen_rules: InstrumentRules | None = None,
+        provenance: dict[str, str] | None = None,
     ) -> Result[None]:
         frozen = tuple(events)
         if not frozen:
@@ -59,8 +62,12 @@ class Engine:
         complete = self.ledger.verify_event_completion(self.config.run_id)
         if not complete.ok:
             return complete
-        digest = dataset_digest(frozen) if frozen_rules is None else dataset_digest(frozen, rules)
-        identity = self.ledger.set_dataset_digest(self.config.run_id, digest)
+        digest = dataset_digest(
+            frozen, rules if frozen_rules is not None else None, provenance
+        )
+        identity = self.ledger.set_dataset_digest(
+            self.config.run_id, digest, provenance=provenance
+        )
         if not identity.ok:
             return identity
         self._active_frozen_rules = frozen_rules
@@ -108,15 +115,21 @@ class Engine:
         for group in Group:
             result = self._process_group(group, event, history)
             if not result.ok:
+                completion = self.ledger.verify_event_completion(self.config.run_id)
+                if not completion.ok:
+                    return completion
                 return result
         return Result(None)
 
     def run_forward(self, event: Snapshot) -> Result[None]:
-        if self.config.mode is not Mode.PAPER:
-            return Result(None, "INVALID_INPUT", "forward events require PAPER mode")
         writer = self.ledger.claim_writer(self.config.run_id)
         if not writer.ok:
             return writer
+        initialized = self.ledger.initialize(self.config, tuple(Group))
+        if not initialized.ok:
+            return initialized
+        if self.config.mode is not Mode.PAPER:
+            return Result(None, "INVALID_INPUT", "forward events require PAPER mode")
         state = self.ledger.state(self.config.run_id)
         if state is RuntimeState.PAPER_PAUSED:
             return Result(None, "PAPER_PAUSED", "run is durably paused")
@@ -156,8 +169,25 @@ class Engine:
         for group in Group:
             result = self._process_group(group, event, history)
             if not result.ok:
+                completion = self.ledger.verify_event_completion(self.config.run_id)
+                if not completion.ok:
+                    return completion
                 return result
         return Result(None)
+
+    def halt_data(self, reason: str) -> Result[None]:
+        writer = self.ledger.claim_writer(self.config.run_id)
+        if not writer.ok:
+            return writer
+        initialized = self.ledger.initialize(self.config, tuple(Group))
+        if not initialized.ok:
+            return initialized
+        state = self.ledger.state(self.config.run_id)
+        if state in {RuntimeState.HALTED_DATA, RuntimeState.HALTED_RECONCILIATION}:
+            return Result(None, "HALTED", "run is durably halted")
+        return self.ledger.set_state(
+            self.config.run_id, RuntimeState.HALTED_DATA, reason
+        )
 
     @staticmethod
     def _same_observation(prior: Snapshot, event: Snapshot) -> bool:

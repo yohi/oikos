@@ -1,9 +1,10 @@
+import hashlib
 import unittest
 from datetime import datetime, timezone
 from decimal import Decimal
 from unittest.mock import Mock
 
-from oikos.domain import Snapshot
+from oikos.domain import Result, Snapshot
 from oikos.public_data import HTTPSPublicTransport, PublicDataAdapter, normalize
 from oikos.public_policy import PublicPolicy, PublicRequest, ResolvedRequest
 
@@ -153,6 +154,37 @@ class PublicPolicyTests(unittest.TestCase):
         self.assertEqual(snapshot.event_at, datetime.fromtimestamp(
             1_798_531_200_000 / 1000, tz=timezone.utc
         ))
+
+    def test_official_schema_normalization_preserves_mock_provider(self):
+        received = datetime(2026, 12, 29, 12, tzinfo=timezone.utc)
+        class OfficialMockTransport:
+            offline_fixture = True
+            received_at = received
+
+            def get(self, request, *, timeout_seconds, max_response_bytes):
+                return Result({
+                    "success": 1,
+                    "data": {
+                        "asks": [["100.2", "0.3"]],
+                        "bids": [["100.1", "0.2"]],
+                        "timestamp": 1_798_531_200_000,
+                        "sequenceId": "mock-seq-7",
+                    },
+                })
+
+        adapter = PublicDataAdapter(
+            PublicPolicy(), OfficialMockTransport(), offline_fixture=True
+        )
+        result = adapter.read(PublicRequest("depth", "btc_jpy"))
+        self.assertTrue(result.ok, result)
+        self.assertEqual(dict(result.value["snapshot"].provenance)["provider"], "mock")
+        self.assertEqual(result.value["provider"], "mock")
+        self.assertEqual(
+            result.value["snapshot"].id,
+            hashlib.sha256(
+                f"mock:depth:btc_jpy:{result.value['source_payload_digest']}".encode()
+            ).hexdigest(),
+        )
 
     def test_official_ticker_does_not_invent_quote_liquidity(self):
         received = datetime(2026, 12, 29, 12, tzinfo=timezone.utc)
