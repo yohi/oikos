@@ -64,7 +64,7 @@ class Broker:
             return -_jpy(abs(raw), ROUND_FLOOR)
         return _jpy(raw, ROUND_CEILING)
 
-    def submit(self, intent: OrderIntent, observed: Snapshot) -> Result[OrderStatus]:
+    def _validate_submission(self, intent: OrderIntent, observed: Snapshot) -> Result[None]:
         rules = self.config.rules
         if not rules.enabled or not rules.order_types:
             return Result(None, "NO_TRADE", "instrument rules are disabled or missing")
@@ -90,6 +90,12 @@ class Broker:
             or intent.limit_price % rules.price_step != 0
         ):
             return Result(None, "INVALID_INPUT", "limit price violates price step")
+        return Result(None)
+
+    def _submission_reservation(
+        self, intent: OrderIntent, observed: Snapshot
+    ) -> Result[tuple[Decimal, Decimal]]:
+        rules = self.config.rules
         quote = self._price(observed, intent.side, apply_slippage=intent.limit_price is None)
         if quote is None:
             return Result(None, "NO_TRADE", "no usable quote or closed candle")
@@ -107,22 +113,111 @@ class Broker:
             if exposure > self.config.policy.max_exposure_jpy:
                 return Result(None, "LIMIT_EXCEEDED", "order exceeds exposure cap")
             portfolio = self.ledger.portfolio(intent.run_id, intent.group)
+            required_cash = _jpy(notional, ROUND_CEILING) + max(
+                Decimal(0), self._fee(intent.qty, reservation_price)
+            )
             if intent.limit_price is None:
                 # A later eligible quote may gap. Reserve all currently free cash so
                 # the order cannot consume funds assigned to another intent.
                 reserve = portfolio.cash - portfolio.reserved_cash
             else:
-                reserve = _jpy(notional, ROUND_CEILING) + max(
-                    Decimal(0), self._fee(intent.qty, reservation_price)
-                )
-            result = self.ledger.record_intent(intent, reserve, Decimal(0))
-        else:
-            if self.ledger.portfolio(intent.run_id, intent.group).inventory < intent.qty:
-                return Result(None, "INSUFFICIENT_BALANCE", "cannot sell unowned inventory")
-            result = self.ledger.record_intent(intent, Decimal(0), intent.qty)
+                reserve = required_cash
+            if reserve < required_cash:
+                return Result(None, "INSUFFICIENT_BALANCE", "insufficient free cash for the order")
+            return Result((reserve, Decimal(0)))
+        if self.ledger.portfolio(intent.run_id, intent.group).inventory < intent.qty:
+            return Result(None, "INSUFFICIENT_BALANCE", "cannot sell unowned inventory")
+        return Result((Decimal(0), intent.qty))
+
+    def submit(self, intent: OrderIntent, observed: Snapshot) -> Result[OrderStatus]:
+        validation = self._validate_submission(intent, observed)
+        if not validation.ok:
+            return Result(None, validation.code, validation.reason)
+        reservation = self._submission_reservation(intent, observed)
+        if not reservation.ok or reservation.value is None:
+            return Result(None, reservation.code, reservation.reason)
+        result = self.ledger.record_intent(intent, *reservation.value)
         if not result.ok:
             return Result(None, result.code, result.reason)
         return Result(OrderStatus.OPEN)
+
+    def _remaining(self, intent: OrderIntent) -> Decimal:
+        filled = sum(
+            (Decimal(row["qty"]) for row in self.ledger.connection.execute(
+                "SELECT qty FROM fill WHERE intent_id=?", (intent.id,)
+            )), Decimal(0)
+        )
+        return intent.qty - filled
+
+    def _execution_price(self, intent: OrderIntent, observed: Snapshot) -> Decimal | None:
+        if intent.limit_price is None:
+            return self._price(observed, intent.side, apply_slippage=True)
+        if observed.bid is None or observed.ask is None:
+            return None
+        quote = observed.ask if intent.side is Side.BUY else observed.bid
+        if intent.side is Side.BUY and quote > intent.limit_price:
+            return None
+        if intent.side is Side.SELL and quote < intent.limit_price:
+            return None
+        price = _round_step(
+            quote,
+            self.config.rules.price_step,
+            ROUND_CEILING if intent.side is Side.BUY else ROUND_FLOOR,
+        )
+        if intent.side is Side.BUY and price > intent.limit_price:
+            return None
+        if intent.side is Side.SELL and price < intent.limit_price:
+            return None
+        return price
+
+    def _executable_qty(
+        self, intent: OrderIntent, group: Group, observed: Snapshot, remaining: Decimal, price: Decimal
+    ) -> Decimal | None:
+        qty = _round_step(
+            min(remaining, self._capacity(observed, intent.side)),
+            self.config.rules.qty_step,
+            ROUND_FLOOR,
+        )
+        if qty < self.config.rules.min_qty:
+            return None
+        if _jpy(qty * price, ROUND_CEILING) < self.config.rules.min_notional:
+            return None
+        if intent.side is Side.BUY:
+            available = self.ledger.portfolio(intent.run_id, group).cash
+            cost = _jpy(qty * price, ROUND_CEILING) + max(Decimal(0), self._fee(qty, price))
+            reserved_cash, _ = self.ledger.reservation(intent.id)
+            if cost > available or cost > reserved_cash:
+                return None
+        else:
+            available = self.ledger.portfolio(intent.run_id, group).inventory
+            if qty > available:
+                qty = _round_step(available, self.config.rules.qty_step, ROUND_FLOOR)
+        return qty
+
+    def _prepare_fill(
+        self, intent: OrderIntent, group: Group, observed: Snapshot
+    ) -> tuple[Fill, OrderStatus] | None:
+        # The observation that created an intent can never execute it.
+        if observed.id == intent.snapshot_id or observed.available_at <= intent.created_at:
+            return None
+        remaining = self._remaining(intent)
+        if remaining <= 0:
+            return None
+        price = self._execution_price(intent, observed)
+        if price is None:
+            return None
+        qty = self._executable_qty(intent, group, observed, remaining, price)
+        if qty is None:
+            return None
+        fee = self._fee(qty, price)
+        ordinal = self.ledger.connection.execute(
+            "SELECT COUNT(*) AS n FROM fill WHERE intent_id=?", (intent.id,)
+        ).fetchone()["n"]
+        fill_id = self.fill_id(intent, observed, ordinal)
+        fill = Fill(fill_id, intent.id, observed.id, qty, price, fee, observed.available_at)
+        filled_so_far = intent.qty - remaining + qty
+        status = OrderStatus.FILLED if filled_so_far >= intent.qty else OrderStatus.PARTIAL
+        return fill, status
 
     def process(self, group: Group, observed: Snapshot) -> Result[tuple[Fill, ...]]:
         if observed.pair != self.config.rules.pair:
@@ -132,61 +227,12 @@ class Broker:
         fills: list[Fill] = []
         transitions: list[tuple[str, OrderStatus]] = []
         for intent in self.ledger.open_intents(self.config.run_id, group):
-            # The observation that created an intent can never execute it.
-            if observed.id == intent.snapshot_id or observed.available_at <= intent.created_at:
+            prepared = self._prepare_fill(intent, group, observed)
+            if prepared is None:
                 continue
-            remaining = intent.qty - sum(
-                (Decimal(row["qty"]) for row in self.ledger.connection.execute(
-                    "SELECT qty FROM fill WHERE intent_id=?", (intent.id,)
-                )), Decimal(0)
-            )
-            if remaining <= 0:
-                continue
-            if intent.limit_price is not None:
-                if observed.bid is None or observed.ask is None:
-                    continue
-                executable_quote = observed.ask if intent.side is Side.BUY else observed.bid
-                if (intent.side is Side.BUY and executable_quote > intent.limit_price) or (
-                    intent.side is Side.SELL and executable_quote < intent.limit_price
-                ):
-                    continue
-                price = _round_step(
-                    executable_quote,
-                    self.config.rules.price_step,
-                    ROUND_CEILING if intent.side is Side.BUY else ROUND_FLOOR,
-                )
-                if price > intent.limit_price if intent.side is Side.BUY else price < intent.limit_price:
-                    continue
-            else:
-                price = self._price(observed, intent.side, apply_slippage=True)
-            if price is None:
-                continue
-            capacity = self._capacity(observed, intent.side)
-            qty = _round_step(min(remaining, capacity), self.config.rules.qty_step, ROUND_FLOOR)
-            if qty < self.config.rules.min_qty:
-                continue
-            notional = qty * price
-            if _jpy(notional, ROUND_CEILING) < self.config.rules.min_notional:
-                continue
-            if intent.side is Side.BUY:
-                available = self.ledger.portfolio(intent.run_id, group).cash
-                cost = _jpy(notional, ROUND_CEILING) + max(Decimal(0), self._fee(qty, price))
-                reserved_cash, _ = self.ledger.reservation(intent.id)
-                if cost > available or cost > reserved_cash:
-                    # Never synthesize a fill outside reserved/current cash.
-                    continue
-            else:
-                available = self.ledger.portfolio(intent.run_id, group).inventory
-                if qty > available:
-                    qty = _round_step(available, self.config.rules.qty_step, ROUND_FLOOR)
-            fee = self._fee(qty, price)
-            ordinal = self.ledger.connection.execute(
-                "SELECT COUNT(*) AS n FROM fill WHERE intent_id=?", (intent.id,)
-            ).fetchone()["n"]
-            fill_id = self.fill_id(intent, observed, ordinal)
-            fills.append(Fill(fill_id, intent.id, observed.id, qty, price, fee, observed.available_at))
-            filled_so_far = intent.qty - remaining + qty
-            transitions.append((intent.id, OrderStatus.FILLED if filled_so_far >= intent.qty else OrderStatus.PARTIAL))
+            fill, status = prepared
+            fills.append(fill)
+            transitions.append((intent.id, status))
         applied = self.ledger.apply_event(
             self.config.run_id, group, observed, tuple(fills), tuple(transitions)
         )

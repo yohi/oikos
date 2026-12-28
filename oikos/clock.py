@@ -33,34 +33,45 @@ class SimulationClock:
         if previous is not None:
             if previous == event:
                 return Result(self.now)
-            self._halted = True
-            return Result(None, "CONFLICT", "duplicate event id has a different payload")
-        if not event.closed or event.available_at > event.ingested_at:
-            self._halted = True
-            return Result(None, "INVALID_INPUT", "event is unclosed or unavailable at ingestion")
-        if event.event_at.tzinfo is None or event.available_at.tzinfo is None or event.ingested_at.tzinfo is None:
-            self._halted = True
-            return Result(None, "INVALID_INPUT", "event timestamps must be offset-aware")
-        if event.available_at < event.event_at or event.ingested_at < event.available_at:
-            self._halted = True
-            return Result(None, "INVALID_INPUT", "event timestamps violate causal order")
-        if (
-            self.max_age_seconds is not None
-            and (event.ingested_at - event.event_at).total_seconds() > self.max_age_seconds
-        ):
-            self._halted = True
-            return Result(None, "DATA_STALE", "event is older than the configured maximum age")
-        if self._last_event_at is not None:
-            if event.event_at <= self._last_event_at or event.available_at <= self._last_available_at:
-                self._halted = True
-                return Result(None, "DATA_GAP", "event order is not strictly increasing")
-            if self.expected_interval_seconds is not None:
-                elapsed = (event.event_at - self._last_event_at).total_seconds()
-                if elapsed != self.expected_interval_seconds:
-                    self._halted = True
-                    return Result(None, "DATA_GAP", "expected observation is missing")
+            return self._halt("CONFLICT", "duplicate event id has a different payload")
+        validation = self._validate_event(event)
+        if validation is not None:
+            return self._halt(*validation)
         self._events[event.id] = event
         self._last_event_at = event.event_at
         self._last_available_at = event.available_at
         self.now = event.available_at
         return Result(self.now)
+
+    def _validate_event(self, event: Snapshot) -> tuple[str, str] | None:
+        if not event.closed or event.available_at > event.ingested_at:
+            return "INVALID_INPUT", "event is unclosed or unavailable at ingestion"
+        timestamps = (event.event_at, event.available_at, event.ingested_at)
+        if any(value.tzinfo is None or value.utcoffset() is None for value in timestamps):
+            return "INVALID_INPUT", "event timestamps must be offset-aware"
+        if event.available_at < event.event_at or event.ingested_at < event.available_at:
+            return "INVALID_INPUT", "event timestamps violate causal order"
+        if self._is_stale(event):
+            return "DATA_STALE", "event is older than the configured maximum age"
+        return self._order_error(event)
+
+    def _is_stale(self, event: Snapshot) -> bool:
+        return (
+            self.max_age_seconds is not None
+            and (event.ingested_at - event.event_at).total_seconds() > self.max_age_seconds
+        )
+
+    def _order_error(self, event: Snapshot) -> tuple[str, str] | None:
+        if self._last_event_at is None:
+            return None
+        if event.event_at <= self._last_event_at or event.available_at <= self._last_available_at:
+            return "DATA_GAP", "event order is not strictly increasing"
+        if self.expected_interval_seconds is not None:
+            elapsed = (event.event_at - self._last_event_at).total_seconds()
+            if elapsed != self.expected_interval_seconds:
+                return "DATA_GAP", "expected observation is missing"
+        return None
+
+    def _halt(self, code: str, reason: str) -> Result[datetime]:
+        self._halted = True
+        return Result(None, code, reason)

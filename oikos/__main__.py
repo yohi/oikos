@@ -34,37 +34,61 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _scope_cli_paths(args: argparse.Namespace) -> None:
+    root = Path.cwd().resolve()
+    for name in ("data", "policy", "db"):
+        path = getattr(args, name, None)
+        if path is None:
+            continue
+        try:
+            resolved = path.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise ValueError(f"--{name} path cannot be resolved") from exc
+        if not resolved.is_relative_to(root):
+            raise ValueError(f"--{name} path must stay within the current working directory")
+        setattr(args, name, resolved)
+
+
 def main(argv: list[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
     try:
-        args = _parser().parse_args(argv)
-    except SystemExit as exc:
-        return int(exc.code)
+        _scope_cli_paths(args)
+    except ValueError as exc:
+        return _error("INVALID_INPUT", str(exc))
     if args.command in {"backtest", "replay"}:
-        events = load_frozen(args.data)
-        if not events.ok:
-            return _error("INVALID_INPUT", events.reason or "invalid frozen dataset")
-        dataset = frozen_dataset_id(args.data)
-        if not dataset.ok or dataset.value is None:
-            return _error("INVALID_INPUT", dataset.reason or "invalid dataset identity")
-        mode = Mode.BACKTEST if args.command == "backtest" else Mode.REPLAY
-        config = load_config(args.policy, mode, args.run_id, dataset.value)
-        if not config.ok or config.value is None:
-            return _error("INVALID_INPUT", config.reason or "invalid policy")
-        try:
-            ledger = Ledger(args.db)
-        except (OSError, sqlite3.Error) as exc:
-            return _error("UNAVAILABLE", str(exc))
-        try:
-            initialized = ledger.initialize(config.value, tuple(Group))
-            if not initialized.ok:
-                return _error(initialized.code, initialized.reason or "cannot initialize run")
-            result = Engine(config.value, ledger).run(events.value)
-            if not result.ok:
-                return _error(result.code, result.reason or "simulation failed")
-            sys.stdout.write(render_json(build(ledger, args.run_id, {})))
-            return 0
-        finally:
-            ledger.close()
+        return _run_simulation(args)
+    return _run_control(args)
+
+
+def _run_simulation(args: argparse.Namespace) -> int:
+    events = load_frozen(args.data)
+    if not events.ok:
+        return _error("INVALID_INPUT", events.reason or "invalid frozen dataset")
+    dataset = frozen_dataset_id(args.data)
+    if not dataset.ok or dataset.value is None:
+        return _error("INVALID_INPUT", dataset.reason or "invalid dataset identity")
+    mode = Mode.BACKTEST if args.command == "backtest" else Mode.REPLAY
+    config = load_config(args.policy, mode, args.run_id, dataset.value)
+    if not config.ok or config.value is None:
+        return _error("INVALID_INPUT", config.reason or "invalid policy")
+    try:
+        ledger = Ledger(args.db)
+    except (OSError, sqlite3.Error) as exc:
+        return _error("UNAVAILABLE", str(exc))
+    try:
+        initialized = ledger.initialize(config.value, tuple(Group))
+        if not initialized.ok:
+            return _error(initialized.code, initialized.reason or "cannot initialize run")
+        result = Engine(config.value, ledger).run(events.value)
+        if not result.ok:
+            return _error(result.code, result.reason or "simulation failed")
+        sys.stdout.write(render_json(build(ledger, args.run_id, {})))
+        return 0
+    finally:
+        ledger.close()
+
+
+def _run_control(args: argparse.Namespace) -> int:
     if not args.db.exists():
         return _error("UNAVAILABLE", f"database does not exist: {args.db}")
     try:

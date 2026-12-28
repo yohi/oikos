@@ -17,12 +17,34 @@ POLICY = ROOT / "fixtures" / "policy.json"
 
 
 class FrozenDataTests(unittest.TestCase):
+    def test_explicit_relative_and_absolute_data_paths_are_supported(self):
+        relative = load_frozen(Path("tests/fixtures/market.json"))
+        absolute = load_frozen(MARKET.resolve())
+
+        self.assertTrue(relative.ok, relative)
+        self.assertTrue(absolute.ok, absolute)
+        self.assertEqual(relative.value, absolute.value)
+
+    def test_malformed_file_content_is_not_in_input_error(self):
+        marker = "sensitive-file-content-marker"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "malformed.json"
+            path.write_text(marker, encoding="utf-8")
+
+            result = load_frozen(path)
+
+        self.assertFalse(result.ok)
+        self.assertNotIn(marker, result.reason or "")
+
     def test_exact_decimal_and_digest(self):
         loaded = load_frozen(MARKET)
         self.assertTrue(loaded.ok, loaded)
         events = loaded.value
         self.assertEqual(events[0].bid, Decimal("9999000"))
-        self.assertEqual(dataset_digest(events), dataset_digest(events))
+        self.assertEqual(
+            dataset_digest(events),
+            "c0d77b28953e66523c6142f80841aa703f618ed00451e043afd7239bb99968b8",
+        )
         self.assertEqual(len(dataset_digest(events)), 64)
 
     def test_future_unclosed_and_stale_rejected_without_clock_advance(self):
@@ -111,6 +133,19 @@ class FrozenDataTests(unittest.TestCase):
             path = Path(directory) / "market.json"
             path.write_text(json.dumps(raw))
             self.assertFalse(load_frozen(path).ok)
+
+    def test_invalid_config_fields_return_invalid_input(self):
+        raw = json.loads(POLICY.read_text(encoding="utf-8"))
+        raw["max_age_seconds"] = -1
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "policy.json"
+            path.write_text(json.dumps(raw), encoding="utf-8")
+
+            result = load_config(path, Mode.BACKTEST, "invalid-policy", "fixture-v1")
+
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, "INVALID_INPUT")
+        self.assertIn("max_age_seconds", result.reason or "")
 
     def test_strict_schema_rejects_unknown_fields_and_missing_values(self):
         for mutate in (

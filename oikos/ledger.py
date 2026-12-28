@@ -34,6 +34,12 @@ _ALLOWED = {
     OrderStatus.FILLED: set(),
     OrderStatus.CANCELED: set(),
 }
+_ORDER_STATUS_UPDATE = "UPDATE order_intent SET status=? WHERE intent_id=?"
+_ORDER_TRANSITION_INSERT = "INSERT INTO order_transition(intent_id,status,at) VALUES(?,?,?)"
+_RUN_STATE_SELECT = "SELECT runtime_state FROM run WHERE run_id=?"
+_FILL_QTY_SELECT = "SELECT qty FROM fill WHERE intent_id=?"
+_INTENT_SELECT = "SELECT * FROM order_intent WHERE intent_id=?"
+_UTC_OFFSET_SUFFIX = "+00:00"
 
 
 class _Abort(Exception):
@@ -57,7 +63,7 @@ class Ledger:
     def __init__(self, path: Path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.connection = sqlite3.connect(self.path, isolation_level=None)
+        self.connection = sqlite3.connect(self.path, isolation_level=None, uri=False)
         self.connection.row_factory = sqlite3.Row
         self.connection.execute("PRAGMA foreign_keys=ON")
         self.connection.execute("PRAGMA journal_mode=WAL")
@@ -269,14 +275,14 @@ class Ledger:
                      format(intent.qty, "f"), None if intent.limit_price is None else format(intent.limit_price, "f"),
                      intent.created_at.isoformat(), OrderStatus.INTENT_RECORDED.value, payload),
                 )
-                db.execute("INSERT INTO order_transition(intent_id,status,at) VALUES(?,?,?)",
+                db.execute(_ORDER_TRANSITION_INSERT,
                            (intent.id, OrderStatus.INTENT_RECORDED.value, intent.created_at.isoformat()))
                 db.execute("INSERT INTO reservation VALUES(?,?,?,?,?)",
                            (intent.id, intent.run_id, intent.group.value, format(reserved_cash, "f"),
                             format(reserved_qty, "f")))
-                db.execute("UPDATE order_intent SET status=? WHERE intent_id=?",
+                db.execute(_ORDER_STATUS_UPDATE,
                            (OrderStatus.OPEN.value, intent.id))
-                db.execute("INSERT INTO order_transition(intent_id,status,at) VALUES(?,?,?)",
+                db.execute(_ORDER_TRANSITION_INSERT,
                            (intent.id, OrderStatus.OPEN.value, intent.created_at.isoformat()))
             return Result(None)
         except sqlite3.Error as exc:
@@ -291,13 +297,14 @@ class Ledger:
 
     @staticmethod
     def _row_intent(row: sqlite3.Row) -> OrderIntent:
+        row = dict(row)
         return OrderIntent(row["intent_id"], row["run_id"], Group(row["group_id"]), row["snapshot_id"],
                            Side(row["side"]), Decimal(row["qty"]),
                            None if row["limit_price"] is None else Decimal(row["limit_price"]),
                            datetime.fromisoformat(row["created_at"]), OrderStatus(row["status"]))
 
     def get_intent(self, intent_id: str) -> OrderIntent:
-        row = self.connection.execute("SELECT * FROM order_intent WHERE intent_id=?", (intent_id,)).fetchone()
+        row = self.connection.execute(_INTENT_SELECT, (intent_id,)).fetchone()
         if row is None:
             raise KeyError(intent_id)
         return self._row_intent(row)
@@ -311,7 +318,7 @@ class Ledger:
     def transition(self, intent_id: str, status: OrderStatus) -> Result[None]:
         try:
             with self.transaction() as db:
-                row = db.execute("SELECT * FROM order_intent WHERE intent_id=?", (intent_id,)).fetchone()
+                row = db.execute(_INTENT_SELECT, (intent_id,)).fetchone()
                 if row is None:
                     return Result(None, "INVALID_INPUT", "unknown intent")
                 current = OrderStatus(row["status"])
@@ -321,7 +328,7 @@ class Ledger:
                     return Result(None, "CONFLICT", f"invalid transition {current.value}->{status.value}")
                 filled_qty = sum(
                     (Decimal(item["qty"]) for item in db.execute(
-                        "SELECT qty FROM fill WHERE intent_id=?", (intent_id,)
+                        _FILL_QTY_SELECT, (intent_id,)
                     )),
                     Decimal(0),
                 )
@@ -329,8 +336,8 @@ class Ledger:
                     return Result(None, "CONFLICT", "FILLED transition requires the full intent quantity")
                 if status is OrderStatus.PARTIAL and not (Decimal(0) < filled_qty < Decimal(row["qty"])):
                     return Result(None, "CONFLICT", "PARTIAL transition requires a nonzero remaining quantity")
-                db.execute("UPDATE order_intent SET status=? WHERE intent_id=?", (status.value, intent_id))
-                db.execute("INSERT INTO order_transition(intent_id,status,at) VALUES(?,?,?)",
+                db.execute(_ORDER_STATUS_UPDATE, (status.value, intent_id))
+                db.execute(_ORDER_TRANSITION_INSERT,
                            (intent_id, status.value, datetime.fromisoformat(row["created_at"]).isoformat()))
                 if status in _TERMINAL:
                     db.execute("DELETE FROM reservation WHERE intent_id=?", (intent_id,))
@@ -351,117 +358,18 @@ class Ledger:
         payload_event = canonical_json(event)
         try:
             with self.transaction() as db:
-                prior = db.execute(
-                    "SELECT event_id FROM event_checkpoint WHERE run_id=? AND group_id=?", (run_id, group.value)
-                ).fetchone()
-                if prior and prior["event_id"] == event.id:
-                    saved_event = db.execute(
-                        "SELECT payload FROM market_snapshot WHERE run_id=? AND group_id=? AND event_id=?",
-                        (run_id, group.value, event.id),
-                    ).fetchone()
-                    if saved_event is None or saved_event["payload"] != payload_event:
-                        raise _Abort("CONFLICT", "checkpoint event id has conflicting snapshot payload", halt=True)
-                    for fill in fills:
-                        row = db.execute("SELECT payload FROM fill WHERE fill_id=?", (fill.id,)).fetchone()
-                        if row is None or row["payload"] != canonical_json(fill):
-                            return Result(None, "CONFLICT", "duplicate event conflicts with committed fill")
-                    return Result(None)
-                if prior:
-                    previous_event = db.execute(
-                        "SELECT payload FROM market_snapshot WHERE run_id=? AND group_id=? AND event_id=?",
-                        (run_id, group.value, prior["event_id"]),
-                    ).fetchone()
-                    if previous_event:
-                        prev = json.loads(previous_event["payload"])
-                        if event.available_at.isoformat() <= prev["available_at"]:
-                            self._halt(db, run_id, "out-of-order event checkpoint")
-                            return Result(None, "CONFLICT", "event checkpoint cannot move backward")
+                duplicate = self._duplicate_event_result(db, run_id, group, event, fills, payload_event)
+                if duplicate is not None:
+                    return duplicate
+                checkpoint = self._checkpoint_order_result(db, run_id, group, event)
+                if checkpoint is not None:
+                    return checkpoint
                 if not self._active(db, run_id):
                     return Result(None, "HALTED", "run is paused or halted")
                 db.execute("INSERT INTO market_snapshot VALUES(?,?,?,?)",
                            (run_id, group.value, event.id, payload_event))
-                for fill in fills:
-                    intent_row = db.execute("SELECT * FROM order_intent WHERE intent_id=?", (fill.intent_id,)).fetchone()
-                    if intent_row is None or intent_row["run_id"] != run_id or intent_row["group_id"] != group.value:
-                        raise _Abort("CONFLICT", "fill does not belong to run/group")
-                    intent = self._row_intent(intent_row)
-                    if intent.status not in {OrderStatus.OPEN, OrderStatus.PARTIAL}:
-                        raise _Abort("CONFLICT", "fill applied to non-open intent")
-                    if fill.snapshot_id != event.id or event.available_at <= intent.created_at:
-                        raise _Abort("CONFLICT", "fill is not from a later eligible event")
-                    existing = db.execute("SELECT payload FROM fill WHERE fill_id=?", (fill.id,)).fetchone()
-                    if existing:
-                        if existing["payload"] != canonical_json(fill):
-                            raise _Abort("CONFLICT", "fill id has conflicting payload", halt=True)
-                        continue
-                    remaining = intent.qty - sum(
-                        (Decimal(row["qty"]) for row in db.execute(
-                            "SELECT qty FROM fill WHERE intent_id=?", (intent.id,)
-                        )), Decimal(0)
-                    )
-                    if fill.qty <= 0 or fill.qty > remaining or fill.price <= 0:
-                        raise _Abort("INVALID_INPUT", "fill quantity/price/fee outside intent")
-                    reservation = db.execute(
-                        "SELECT cash,qty FROM reservation WHERE intent_id=?", (intent.id,)
-                    ).fetchone()
-                    if reservation is None:
-                        raise _Abort("CONFLICT", "fill has no active reservation")
-                    if intent.side is Side.BUY:
-                        reserved_cash = Decimal(reservation["cash"])
-                        if self._ceil_jpy(fill.qty * fill.price) + max(Decimal(0), fill.fee_jpy) > reserved_cash:
-                            raise _Abort("INSUFFICIENT_BALANCE", "fill exceeds reserved cash")
-                    elif fill.qty > Decimal(reservation["qty"]):
-                        raise _Abort("INSUFFICIENT_BALANCE", "fill exceeds reserved inventory")
-                    portfolio = db.execute(
-                        "SELECT cash,inventory FROM portfolio WHERE run_id=? AND group_id=?", (run_id, group.value)
-                    ).fetchone()
-                    new_cash = Decimal(portfolio["cash"]) + _cash_leg(intent.side, fill.qty, fill.price, fill.fee_jpy)
-                    new_inventory = Decimal(portfolio["inventory"]) + (
-                        fill.qty if intent.side is Side.BUY else -fill.qty
-                    )
-                    if new_cash < 0 or new_inventory < 0:
-                        raise _Abort("INSUFFICIENT_BALANCE", "fill would create a negative balance")
-                    db.execute("INSERT INTO fill VALUES(?,?,?,?,?,?,?,?)",
-                               (fill.id, fill.intent_id, fill.snapshot_id, format(fill.qty, "f"),
-                                format(fill.price, "f"), format(fill.fee_jpy, "f"), fill.filled_at.isoformat(),
-                                canonical_json(fill)))
-                    db.execute("UPDATE portfolio SET cash=?, inventory=? WHERE run_id=? AND group_id=?",
-                               (format(new_cash, "f"), format(new_inventory, "f"), run_id, group.value))
-                    if reservation:
-                        left = remaining - fill.qty
-                        fraction = left / remaining if remaining else Decimal(0)
-                        next_cash = Decimal(reservation["cash"]) * fraction
-                        next_qty = Decimal(reservation["qty"]) * fraction
-                        db.execute("UPDATE reservation SET cash=?,qty=? WHERE intent_id=?",
-                                   (format(next_cash, "f"), format(next_qty, "f"), intent.id))
-                for intent_id, status in transitions:
-                    row = db.execute(
-                        "SELECT status,created_at,qty FROM order_intent WHERE intent_id=?", (intent_id,)
-                    ).fetchone()
-                    if row is None:
-                        raise _Abort("INVALID_INPUT", "unknown order transition")
-                    current = OrderStatus(row["status"])
-                    if status != current and status not in _ALLOWED[current]:
-                        raise _Abort("CONFLICT", f"invalid transition {current.value}->{status.value}")
-                    filled_qty = sum(
-                        (Decimal(item["qty"]) for item in db.execute(
-                            "SELECT qty FROM fill WHERE intent_id=?", (intent_id,)
-                        )),
-                        Decimal(0),
-                    )
-                    order_qty = Decimal(row["qty"])
-                    if status is OrderStatus.FILLED and filled_qty != order_qty:
-                        raise _Abort("CONFLICT", "FILLED transition requires the full intent quantity")
-                    if status is OrderStatus.PARTIAL and not (Decimal(0) < filled_qty < order_qty):
-                        raise _Abort("CONFLICT", "PARTIAL transition requires a nonzero remaining quantity")
-                    db.execute("UPDATE order_intent SET status=? WHERE intent_id=?", (status.value, intent_id))
-                    if status != current:
-                        db.execute("INSERT INTO order_transition(intent_id,status,at) VALUES(?,?,?)",
-                                   (intent_id, status.value, event.available_at.isoformat()))
-                    if status in _TERMINAL:
-                        db.execute("DELETE FROM reservation WHERE intent_id=?", (intent_id,))
-                    if status is OrderStatus.UNKNOWN:
-                        self._halt(db, run_id, "order entered UNKNOWN state")
+                self._apply_fills(db, run_id, group, event, fills)
+                self._apply_transitions(db, run_id, event, transitions)
                 db.execute(
                     "INSERT INTO event_checkpoint VALUES(?,?,?,?) ON CONFLICT(run_id,group_id) "
                     "DO UPDATE SET event_id=excluded.event_id,event_at=excluded.event_at",
@@ -474,6 +382,151 @@ class Ledger:
             return Result(None, exc.code, exc.reason)
         except (sqlite3.Error, ArithmeticError, ValueError) as exc:
             return Result(None, "HALTED", str(exc))
+
+    def _duplicate_event_result(
+        self,
+        db: sqlite3.Connection,
+        run_id: str,
+        group: Group,
+        event: Snapshot,
+        fills: tuple[Fill, ...],
+        payload_event: str,
+    ) -> Result[None] | None:
+        prior = db.execute(
+            "SELECT event_id FROM event_checkpoint WHERE run_id=? AND group_id=?", (run_id, group.value)
+        ).fetchone()
+        if prior is None or prior["event_id"] != event.id:
+            return None
+        saved_event = db.execute(
+            "SELECT payload FROM market_snapshot WHERE run_id=? AND group_id=? AND event_id=?",
+            (run_id, group.value, event.id),
+        ).fetchone()
+        if saved_event is None or saved_event["payload"] != payload_event:
+            raise _Abort("CONFLICT", "checkpoint event id has conflicting snapshot payload", halt=True)
+        for fill in fills:
+            row = db.execute("SELECT payload FROM fill WHERE fill_id=?", (fill.id,)).fetchone()
+            if row is None or row["payload"] != canonical_json(fill):
+                return Result(None, "CONFLICT", "duplicate event conflicts with committed fill")
+        return Result(None)
+
+    def _checkpoint_order_result(
+        self, db: sqlite3.Connection, run_id: str, group: Group, event: Snapshot
+    ) -> Result[None] | None:
+        prior = db.execute(
+            "SELECT event_id FROM event_checkpoint WHERE run_id=? AND group_id=?", (run_id, group.value)
+        ).fetchone()
+        if prior is None:
+            return None
+        previous_event = db.execute(
+            "SELECT payload FROM market_snapshot WHERE run_id=? AND group_id=? AND event_id=?",
+            (run_id, group.value, prior["event_id"]),
+        ).fetchone()
+        if previous_event and event.available_at.isoformat() <= json.loads(previous_event["payload"])["available_at"]:
+            self._halt(db, run_id, "out-of-order event checkpoint")
+            return Result(None, "CONFLICT", "event checkpoint cannot move backward")
+        return None
+
+    def _filled_qty(self, db: sqlite3.Connection, intent_id: str) -> Decimal:
+        rows = db.execute(_FILL_QTY_SELECT, (intent_id,))
+        return sum((Decimal(row["qty"]) for row in rows), Decimal(0))
+
+    def _apply_fills(
+        self, db: sqlite3.Connection, run_id: str, group: Group, event: Snapshot, fills: tuple[Fill, ...]
+    ) -> None:
+        for fill in fills:
+            self._apply_fill(db, run_id, group, event, fill)
+
+    def _apply_fill(
+        self, db: sqlite3.Connection, run_id: str, group: Group, event: Snapshot, fill: Fill
+    ) -> None:
+        intent_row = db.execute(_INTENT_SELECT, (fill.intent_id,)).fetchone()
+        if intent_row is None or intent_row["run_id"] != run_id or intent_row["group_id"] != group.value:
+            raise _Abort("CONFLICT", "fill does not belong to run/group")
+        intent = self._row_intent(intent_row)
+        if intent.status not in {OrderStatus.OPEN, OrderStatus.PARTIAL}:
+            raise _Abort("CONFLICT", "fill applied to non-open intent")
+        if fill.snapshot_id != event.id or event.available_at <= intent.created_at:
+            raise _Abort("CONFLICT", "fill is not from a later eligible event")
+        existing = db.execute("SELECT payload FROM fill WHERE fill_id=?", (fill.id,)).fetchone()
+        if existing:
+            if existing["payload"] != canonical_json(fill):
+                raise _Abort("CONFLICT", "fill id has conflicting payload", halt=True)
+            return
+        remaining = intent.qty - self._filled_qty(db, intent.id)
+        if fill.qty <= 0 or fill.qty > remaining or fill.price <= 0:
+            raise _Abort("INVALID_INPUT", "fill quantity/price/fee outside intent")
+        reservation = db.execute(
+            "SELECT cash,qty FROM reservation WHERE intent_id=?", (intent.id,)
+        ).fetchone()
+        if reservation is None:
+            raise _Abort("CONFLICT", "fill has no active reservation")
+        self._validate_fill_reservation(intent, fill, reservation)
+        portfolio = db.execute(
+            "SELECT cash,inventory FROM portfolio WHERE run_id=? AND group_id=?", (run_id, group.value)
+        ).fetchone()
+        new_cash = Decimal(portfolio["cash"]) + _cash_leg(intent.side, fill.qty, fill.price, fill.fee_jpy)
+        new_inventory = Decimal(portfolio["inventory"]) + (
+            fill.qty if intent.side is Side.BUY else -fill.qty
+        )
+        if new_cash < 0 or new_inventory < 0:
+            raise _Abort("INSUFFICIENT_BALANCE", "fill would create a negative balance")
+        db.execute("INSERT INTO fill VALUES(?,?,?,?,?,?,?,?)",
+                   (fill.id, fill.intent_id, fill.snapshot_id, format(fill.qty, "f"),
+                    format(fill.price, "f"), format(fill.fee_jpy, "f"), fill.filled_at.isoformat(),
+                    canonical_json(fill)))
+        db.execute("UPDATE portfolio SET cash=?, inventory=? WHERE run_id=? AND group_id=?",
+                   (format(new_cash, "f"), format(new_inventory, "f"), run_id, group.value))
+        left = remaining - fill.qty
+        fraction = left / remaining if remaining else Decimal(0)
+        db.execute("UPDATE reservation SET cash=?,qty=? WHERE intent_id=?",
+                   (format(Decimal(reservation["cash"]) * fraction, "f"),
+                    format(Decimal(reservation["qty"]) * fraction, "f"), intent.id))
+
+    def _validate_fill_reservation(
+        self, intent: OrderIntent, fill: Fill, reservation: sqlite3.Row
+    ) -> None:
+        if intent.side is Side.BUY:
+            reserved_cash = Decimal(reservation["cash"])
+            if self._ceil_jpy(fill.qty * fill.price) + max(Decimal(0), fill.fee_jpy) > reserved_cash:
+                raise _Abort("INSUFFICIENT_BALANCE", "fill exceeds reserved cash")
+        elif fill.qty > Decimal(reservation["qty"]):
+            raise _Abort("INSUFFICIENT_BALANCE", "fill exceeds reserved inventory")
+
+    def _apply_transitions(
+        self,
+        db: sqlite3.Connection,
+        run_id: str,
+        event: Snapshot,
+        transitions: tuple[tuple[str, OrderStatus], ...],
+    ) -> None:
+        for intent_id, status in transitions:
+            row = db.execute(
+                "SELECT status,created_at,qty FROM order_intent WHERE intent_id=?", (intent_id,)
+            ).fetchone()
+            if row is None:
+                raise _Abort("INVALID_INPUT", "unknown order transition")
+            current = OrderStatus(row["status"])
+            filled_qty = self._filled_qty(db, intent_id)
+            order_qty = Decimal(row["qty"])
+            self._validate_transition(current, status, filled_qty, order_qty)
+            db.execute(_ORDER_STATUS_UPDATE, (status.value, intent_id))
+            if status != current:
+                db.execute(_ORDER_TRANSITION_INSERT, (intent_id, status.value, event.available_at.isoformat()))
+            if status in _TERMINAL:
+                db.execute("DELETE FROM reservation WHERE intent_id=?", (intent_id,))
+            if status is OrderStatus.UNKNOWN:
+                self._halt(db, run_id, "order entered UNKNOWN state")
+
+    @staticmethod
+    def _validate_transition(
+        current: OrderStatus, status: OrderStatus, filled_qty: Decimal, order_qty: Decimal
+    ) -> None:
+        if status != current and status not in _ALLOWED[current]:
+            raise _Abort("CONFLICT", f"invalid transition {current.value}->{status.value}")
+        if status is OrderStatus.FILLED and filled_qty != order_qty:
+            raise _Abort("CONFLICT", "FILLED transition requires the full intent quantity")
+        if status is OrderStatus.PARTIAL and not (Decimal(0) < filled_qty < order_qty):
+            raise _Abort("CONFLICT", "PARTIAL transition requires a nonzero remaining quantity")
 
     def checkpoint(self, run_id: str, group: Group) -> str | None:
         row = self.connection.execute(
@@ -580,9 +633,9 @@ class Ledger:
             return None
         raw = json.loads(row["payload"])
         return Snapshot(
-            raw["id"], raw["pair"], datetime.fromisoformat(raw["event_at"].replace("Z", "+00:00")),
-            datetime.fromisoformat(raw["available_at"].replace("Z", "+00:00")),
-            datetime.fromisoformat(raw["ingested_at"].replace("Z", "+00:00")),
+            raw["id"], raw["pair"], datetime.fromisoformat(raw["event_at"].replace("Z", _UTC_OFFSET_SUFFIX)),
+            datetime.fromisoformat(raw["available_at"].replace("Z", _UTC_OFFSET_SUFFIX)),
+            datetime.fromisoformat(raw["ingested_at"].replace("Z", _UTC_OFFSET_SUFFIX)),
             None if raw["bid"] is None else Decimal(raw["bid"]),
             None if raw["ask"] is None else Decimal(raw["ask"]),
             None if raw["bid_qty"] is None else Decimal(raw["bid_qty"]),
@@ -626,84 +679,113 @@ class Ledger:
                 if not groups:
                     return Result(None, "INVALID_INPUT", "unknown run")
                 for group_row in groups:
-                    group_id = group_row["group_id"]
-                    initial = db.execute(
-                        "SELECT cash,inventory FROM portfolio_initial WHERE run_id=? AND group_id=?",
-                        (run_id, group_id),
-                    ).fetchone()
-                    cash, inventory = Decimal(initial["cash"]), Decimal(initial["inventory"])
-                    fills = db.execute(
-                        "SELECT f.qty,f.price,f.fee_jpy,i.side FROM fill f JOIN order_intent i "
-                        "ON i.intent_id=f.intent_id WHERE i.run_id=? AND i.group_id=? ORDER BY f.rowid",
-                        (run_id, group_id),
-                    ).fetchall()
-                    for fill in fills:
-                        qty, price, fee = Decimal(fill["qty"]), Decimal(fill["price"]), Decimal(fill["fee_jpy"])
-                        side = Side(fill["side"])
-                        cash += _cash_leg(side, qty, price, fee)
-                        inventory += qty if side is Side.BUY else -qty
-                    if cash != Decimal(group_row["cash"]) or inventory != Decimal(group_row["inventory"]):
-                        self._halt(db, run_id, "portfolio projection mismatch")
-                        return Result(None, "HALTED", f"projection mismatch for {group_id}")
-                    if cash < 0 or inventory < 0:
-                        self._halt(db, run_id, "negative reconstructed balance")
-                        return Result(None, "HALTED", f"negative balance for {group_id}")
-                    reservations = db.execute(
-                        "SELECT cash,qty FROM reservation WHERE run_id=? AND group_id=?",
-                        (run_id, group_id),
-                    ).fetchall()
-                    reserved_cash = sum((Decimal(item["cash"]) for item in reservations), Decimal(0))
-                    reserved_qty = sum((Decimal(item["qty"]) for item in reservations), Decimal(0))
-                    if (
-                        reserved_cash < 0 or reserved_qty < 0
-                        or reserved_cash > cash or reserved_qty > inventory
-                    ):
-                        self._halt(db, run_id, "reservation projection mismatch")
-                        return Result(None, "HALTED", f"reservation mismatch for {group_id}")
-                    intents = db.execute(
-                        "SELECT intent_id,qty,status FROM order_intent WHERE run_id=? AND group_id=?",
-                        (run_id, group_id),
-                    ).fetchall()
-                    for intent in intents:
-                        filled_qty = sum(
-                            (Decimal(item["qty"]) for item in db.execute(
-                                "SELECT qty FROM fill WHERE intent_id=?", (intent["intent_id"],)
-                            )),
-                            Decimal(0),
-                        )
-                        status = OrderStatus(intent["status"])
-                        has_reservation = db.execute(
-                            "SELECT 1 FROM reservation WHERE intent_id=?", (intent["intent_id"],)
-                        ).fetchone() is not None
-                        if status is OrderStatus.UNKNOWN:
-                            self._halt(db, run_id, "unknown order requires manual reconciliation")
-                            return Result(None, "HALTED", "UNKNOWN order blocks restart")
-                        if status is OrderStatus.FILLED and filled_qty != Decimal(intent["qty"]):
-                            self._halt(db, run_id, "filled intent quantity mismatch")
-                            return Result(None, "HALTED", "FILLED order has an incomplete quantity")
-                        if status in {OrderStatus.OPEN, OrderStatus.PARTIAL} and not has_reservation:
-                            self._halt(db, run_id, "open intent is missing reservation")
-                            return Result(None, "HALTED", "open intent has no reservation")
-                        if status in _TERMINAL and has_reservation:
-                            self._halt(db, run_id, "terminal intent retains reservation")
-                            return Result(None, "HALTED", "terminal intent has a reservation")
-                checkpoint_rows = db.execute(
-                    "SELECT group_id,event_id FROM event_checkpoint WHERE run_id=?", (run_id,)
-                ).fetchall()
-                for checkpoint in checkpoint_rows:
-                    exists = db.execute(
-                        "SELECT 1 FROM market_snapshot WHERE run_id=? AND group_id=? AND event_id=?",
-                        (run_id, checkpoint["group_id"], checkpoint["event_id"]),
-                    ).fetchone()
-                    if exists is None:
-                        self._halt(db, run_id, "checkpoint refers to missing market snapshot")
-                        return Result(None, "HALTED", "checkpoint has no persisted snapshot")
+                    result = self._reconcile_group(db, run_id, group_row)
+                    if not result.ok:
+                        return result
+                result = self._reconcile_checkpoints(db, run_id)
+                if not result.ok:
+                    return result
                 return Result(None)
         except (sqlite3.Error, ValueError) as exc:
             return Result(None, "HALTED", str(exc))
 
+    def _reconcile_group(
+        self, db: sqlite3.Connection, run_id: str, group_row: sqlite3.Row
+    ) -> Result[None]:
+        group_id = group_row["group_id"]
+        initial = db.execute(
+            "SELECT cash,inventory FROM portfolio_initial WHERE run_id=? AND group_id=?",
+            (run_id, group_id),
+        ).fetchone()
+        cash, inventory = Decimal(initial["cash"]), Decimal(initial["inventory"])
+        fills = db.execute(
+            "SELECT f.qty,f.price,f.fee_jpy,i.side FROM fill f JOIN order_intent i "
+            "ON i.intent_id=f.intent_id WHERE i.run_id=? AND i.group_id=? ORDER BY f.rowid",
+            (run_id, group_id),
+        ).fetchall()
+        for fill in fills:
+            qty, price, fee = Decimal(fill["qty"]), Decimal(fill["price"]), Decimal(fill["fee_jpy"])
+            side = Side(fill["side"])
+            cash += _cash_leg(side, qty, price, fee)
+            inventory += qty if side is Side.BUY else -qty
+        if cash != Decimal(group_row["cash"]) or inventory != Decimal(group_row["inventory"]):
+            return self._reconciliation_failure(db, run_id, "portfolio projection mismatch",
+                                                f"projection mismatch for {group_id}")
+        if cash < 0 or inventory < 0:
+            return self._reconciliation_failure(db, run_id, "negative reconstructed balance",
+                                                f"negative balance for {group_id}")
+        reservation_error = self._reservation_error(db, run_id, group_id, cash, inventory)
+        if reservation_error is not None:
+            return self._reconciliation_failure(db, run_id, "reservation projection mismatch",
+                                                f"reservation mismatch for {group_id}")
+        return self._reconcile_intents(db, run_id, group_id)
+
+    def _reservation_error(
+        self, db: sqlite3.Connection, run_id: str, group_id: str, cash: Decimal, inventory: Decimal
+    ) -> str | None:
+        reservations = db.execute(
+            "SELECT cash,qty FROM reservation WHERE run_id=? AND group_id=?",
+            (run_id, group_id),
+        ).fetchall()
+        reserved_cash = sum((Decimal(item["cash"]) for item in reservations), Decimal(0))
+        reserved_qty = sum((Decimal(item["qty"]) for item in reservations), Decimal(0))
+        if reserved_cash < 0 or reserved_qty < 0 or reserved_cash > cash or reserved_qty > inventory:
+            return "reservation projection mismatch"
+        return None
+
+    def _reconcile_intents(self, db: sqlite3.Connection, run_id: str, group_id: str) -> Result[None]:
+        intents = db.execute(
+            "SELECT intent_id,qty,status FROM order_intent WHERE run_id=? AND group_id=?",
+            (run_id, group_id),
+        ).fetchall()
+        for intent in intents:
+            error = self._intent_reconciliation_error(db, intent)
+            if error is not None:
+                return self._reconciliation_failure(db, run_id, error[0], error[1])
+        return Result(None)
+
+    def _intent_reconciliation_error(
+        self, db: sqlite3.Connection, intent: sqlite3.Row
+    ) -> tuple[str, str] | None:
+        filled_qty = self._filled_qty(db, intent["intent_id"])
+        status = OrderStatus(intent["status"])
+        has_reservation = db.execute(
+            "SELECT 1 FROM reservation WHERE intent_id=?", (intent["intent_id"],)
+        ).fetchone() is not None
+        if status is OrderStatus.UNKNOWN:
+            return "unknown order requires manual reconciliation", "UNKNOWN order blocks restart"
+        if status is OrderStatus.FILLED and filled_qty != Decimal(intent["qty"]):
+            return "filled intent quantity mismatch", "FILLED order has an incomplete quantity"
+        if status in {OrderStatus.OPEN, OrderStatus.PARTIAL} and not has_reservation:
+            return "open intent is missing reservation", "open intent has no reservation"
+        if status in _TERMINAL and has_reservation:
+            return "terminal intent retains reservation", "terminal intent has a reservation"
+        return None
+
+    def _reconcile_checkpoints(self, db: sqlite3.Connection, run_id: str) -> Result[None]:
+        checkpoint_rows = db.execute(
+            "SELECT group_id,event_id FROM event_checkpoint WHERE run_id=?", (run_id,)
+        ).fetchall()
+        for checkpoint in checkpoint_rows:
+            exists = db.execute(
+                "SELECT 1 FROM market_snapshot WHERE run_id=? AND group_id=? AND event_id=?",
+                (run_id, checkpoint["group_id"], checkpoint["event_id"]),
+            ).fetchone()
+            if exists is None:
+                return self._reconciliation_failure(
+                    db, run_id, "checkpoint refers to missing market snapshot",
+                    "checkpoint has no persisted snapshot",
+                )
+        return Result(None)
+
+    def _reconciliation_failure(
+        self, db: sqlite3.Connection, run_id: str, reason: str, message: str
+    ) -> Result[None]:
+        self._halt(db, run_id, reason)
+        return Result(None, "HALTED", message)
+
     def state(self, run_id: str) -> RuntimeState:
-        row = self.connection.execute("SELECT runtime_state FROM run WHERE run_id=?", (run_id,)).fetchone()
+        row = self.connection.execute(_RUN_STATE_SELECT, (run_id,)).fetchone()
         if row is None:
             raise KeyError(run_id)
         return RuntimeState(row["runtime_state"])
@@ -715,18 +797,15 @@ class Ledger:
         return row["state_reason"]
 
     def set_state(self, run_id: str, state: RuntimeState, reason: str) -> Result[None]:
-        row = self.connection.execute("SELECT runtime_state FROM run WHERE run_id=?", (run_id,)).fetchone()
+        row = self.connection.execute(_RUN_STATE_SELECT, (run_id,)).fetchone()
         if row is None:
             return Result(None, "INVALID_INPUT", "unknown run")
         current = RuntimeState(row["runtime_state"])
         if state is current:
             return Result(None)
-        if current in {RuntimeState.HALTED_DATA, RuntimeState.HALTED_RECONCILIATION} and state is not current:
-            return Result(None, "HALTED", "halted state cannot be cleared by pause/resume")
-        if state is RuntimeState.PAPER_ACTIVE and current is not RuntimeState.PAPER_PAUSED:
-            return Result(None, "CONFLICT", "resume requires a durably paused run")
-        if state is RuntimeState.PAPER_PAUSED and current is not RuntimeState.PAPER_ACTIVE:
-            return Result(None, "CONFLICT", "pause requires an active run")
+        validation = self._state_transition_error(current, state)
+        if validation is not None:
+            return validation
         if state is RuntimeState.PAPER_ACTIVE and current is RuntimeState.PAPER_PAUSED:
             reconciled = self.reconcile(run_id)
             if not reconciled.ok:
@@ -738,24 +817,37 @@ class Ledger:
                            (state.value, reason, run_id))
                 cancel_on_pause = json.loads(run_row["config_json"])["policy"]["cancel_on_pause"]
                 if state is RuntimeState.PAPER_PAUSED and cancel_on_pause:
-                    rows = db.execute(
-                        "SELECT intent_id FROM order_intent WHERE run_id=? AND status IN (?,?)",
-                        (run_id, OrderStatus.OPEN.value, OrderStatus.PARTIAL.value),
-                    ).fetchall()
-                    for intent in rows:
-                        db.execute("UPDATE order_intent SET status=? WHERE intent_id=?",
-                                   (OrderStatus.CANCELED.value, intent["intent_id"]))
-                        db.execute("INSERT INTO order_transition(intent_id,status,at) VALUES(?,?,?)",
-                                   (intent["intent_id"], OrderStatus.CANCELED.value,
-                                    datetime.now(timezone.utc).isoformat()))
-                    db.execute("DELETE FROM reservation WHERE run_id=?", (run_id,))
+                    self._cancel_open_orders(db, run_id)
             return Result(None)
         except sqlite3.Error as exc:
             return Result(None, "HALTED", str(exc))
 
     @staticmethod
+    def _state_transition_error(
+        current: RuntimeState, state: RuntimeState
+    ) -> Result[None] | None:
+        if current in {RuntimeState.HALTED_DATA, RuntimeState.HALTED_RECONCILIATION} and state is not current:
+            return Result(None, "HALTED", "halted state cannot be cleared by pause/resume")
+        if state is RuntimeState.PAPER_ACTIVE and current is not RuntimeState.PAPER_PAUSED:
+            return Result(None, "CONFLICT", "resume requires a durably paused run")
+        if state is RuntimeState.PAPER_PAUSED and current is not RuntimeState.PAPER_ACTIVE:
+            return Result(None, "CONFLICT", "pause requires an active run")
+        return None
+
+    def _cancel_open_orders(self, db: sqlite3.Connection, run_id: str) -> None:
+        rows = db.execute(
+            "SELECT intent_id FROM order_intent WHERE run_id=? AND status IN (?,?)",
+            (run_id, OrderStatus.OPEN.value, OrderStatus.PARTIAL.value),
+        ).fetchall()
+        for intent in rows:
+            db.execute(_ORDER_STATUS_UPDATE, (OrderStatus.CANCELED.value, intent["intent_id"]))
+            db.execute(_ORDER_TRANSITION_INSERT,
+                       (intent["intent_id"], OrderStatus.CANCELED.value, datetime.now(timezone.utc).isoformat()))
+        db.execute("DELETE FROM reservation WHERE run_id=?", (run_id,))
+
+    @staticmethod
     def _active(db: sqlite3.Connection, run_id: str) -> bool:
-        row = db.execute("SELECT runtime_state FROM run WHERE run_id=?", (run_id,)).fetchone()
+        row = db.execute(_RUN_STATE_SELECT, (run_id,)).fetchone()
         return row is not None and row["runtime_state"] == RuntimeState.PAPER_ACTIVE.value
 
     @staticmethod

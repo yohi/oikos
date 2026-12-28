@@ -42,6 +42,16 @@ class LedgerTests(unittest.TestCase):
         self.ledger = Ledger(self.db)
         self.assertEqual(self.ledger.portfolio(CONFIG.run_id, Group.CASH).cash, Decimal("10000"))
 
+    def test_uri_shaped_database_path_is_used_as_a_literal_filename(self):
+        path = Path(self.temp.name) / "file:ledger.sqlite3?mode=memory&cache=shared"
+        ledger = Ledger(path)
+        try:
+            self.assertTrue(path.is_file())
+            self.assertTrue(ledger.initialize(CONFIG, tuple(Group)).ok)
+            self.assertEqual(ledger.state(CONFIG.run_id), RuntimeState.PAPER_ACTIVE)
+        finally:
+            ledger.close()
+
     def test_isolated_reservations(self):
         intent = self._intent()
         self.assertTrue(self.ledger.record_intent(intent, Decimal("2000"), Decimal("0")).ok)
@@ -102,11 +112,15 @@ class LedgerTests(unittest.TestCase):
 
     def test_crash_before_commit_rolls_back_all_state(self):
         before = self.ledger.portfolio(CONFIG.run_id, Group.HOLD)
-        with self.assertRaises(RuntimeError):
+
+        def simulate_crash():
             with self.ledger.transaction() as connection:
                 connection.execute("UPDATE portfolio SET cash='1' WHERE run_id=? AND group_id=?",
                                    (CONFIG.run_id, Group.HOLD.value))
                 raise RuntimeError("simulated crash before commit")
+
+        with self.assertRaises(RuntimeError):
+            simulate_crash()
         self.ledger.close()
         self.ledger = Ledger(self.db)
         self.assertEqual(self.ledger.portfolio(CONFIG.run_id, Group.HOLD), before)
@@ -153,6 +167,22 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(self.ledger.state(CONFIG.run_id), RuntimeState.PAPER_PAUSED)
         self.assertTrue(self.ledger.set_state(CONFIG.run_id, RuntimeState.PAPER_ACTIVE, "owner resume").ok)
         self.assertEqual(self.ledger.state(CONFIG.run_id), RuntimeState.PAPER_ACTIVE)
+
+    def test_reapplying_current_runtime_state_is_idempotent(self):
+        self.assertTrue(self.ledger.set_state(CONFIG.run_id, RuntimeState.PAPER_ACTIVE, "already active").ok)
+        self.assertTrue(self.ledger.set_state(CONFIG.run_id, RuntimeState.PAPER_PAUSED, "pause").ok)
+        self.assertTrue(self.ledger.set_state(CONFIG.run_id, RuntimeState.PAPER_PAUSED, "already paused").ok)
+
+    def test_pause_cancels_open_order_and_releases_its_reservation(self):
+        intent = self._intent()
+        self.assertTrue(self.ledger.record_intent(intent, Decimal("2000")).ok)
+
+        paused = self.ledger.set_state(CONFIG.run_id, RuntimeState.PAPER_PAUSED, "owner pause")
+
+        self.assertTrue(paused.ok, paused)
+        self.assertEqual(self.ledger.get_intent(intent.id).status, OrderStatus.CANCELED)
+        self.assertEqual(self.ledger.reservation(intent.id), (Decimal(0), Decimal(0)))
+        self.assertEqual(self.ledger.portfolio(CONFIG.run_id, Group.HOLD).reserved_cash, Decimal(0))
 
     def test_unknown_and_halted_states_cannot_be_resumed_by_pause_toggle(self):
         intent = self._intent()

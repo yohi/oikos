@@ -90,6 +90,15 @@ class ReportTests(unittest.TestCase):
         report = self._report({"incremental_cost_jpy": Decimal("0")})
         self.assertEqual(report["halt_reason"], "synthetic stale observation")
 
+    def test_halted_empty_group_is_not_reported_as_no_trade(self):
+        self.assertTrue(self.ledger.set_state(
+            "report-run", RuntimeState.HALTED_DATA, "invalid first observation"
+        ).ok)
+
+        report = self._report({"incremental_cost_jpy": Decimal("0")})
+
+        self.assertEqual(report["groups"]["HOLD"]["execution_status"], "HALTED")
+
 
 if __name__ == "__main__":
     unittest.main()

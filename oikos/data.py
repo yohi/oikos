@@ -84,22 +84,31 @@ def _snapshot(raw: Any, pair: str) -> Snapshot:
     ingested_at = _timestamp(raw["ingested_at"], "ingested_at")
     if available_at < event_at or ingested_at < available_at:
         raise InputError("snapshot timestamps violate event/availability/ingestion order")
+    values = _snapshot_values(raw)
+    _validate_snapshot_quote(values, raw["closed"])
+    return Snapshot(id=raw["id"], pair=pair, event_at=event_at, available_at=available_at,
+                    ingested_at=ingested_at, closed=raw["closed"], **values)
+
+
+def _snapshot_values(raw: dict[str, Any]) -> dict[str, Decimal | None]:
     values: dict[str, Decimal | None] = {}
     for name in ("bid", "ask", "bid_qty", "ask_qty", "close"):
         value = raw[name]
         values[name] = None if value is None else _decimal(
             value, name, positive=name in {"bid", "ask", "close"}, nonnegative=name.endswith("_qty")
         )
+    return values
+
+
+def _validate_snapshot_quote(values: dict[str, Decimal | None], closed: bool) -> None:
     if (values["bid"] is None) != (values["ask"] is None):
         raise InputError("bid and ask must both be present or absent")
     if values["bid"] is not None and values["ask"] < values["bid"]:
         raise InputError("ask cannot be below bid")
     if values["bid"] is not None and (values["bid_qty"] is None or values["ask_qty"] is None):
         raise InputError("quote sizes are required when bid/ask are present")
-    if values["bid"] is None and (values["close"] is None or not raw["closed"]):
+    if values["bid"] is None and (values["close"] is None or not closed):
         raise InputError("candle approximation requires a closed candle close")
-    return Snapshot(id=raw["id"], pair=pair, event_at=event_at, available_at=available_at,
-                    ingested_at=ingested_at, closed=raw["closed"], **values)
 
 
 def _rules(raw: Any, pair: str) -> InstrumentRules:
@@ -122,6 +131,24 @@ def _rules(raw: Any, pair: str) -> InstrumentRules:
                            **values, enabled=raw["enabled"], order_types=tuple(raw["order_types"]))
 
 
+def _ordered_unique_events(events: tuple[Snapshot, ...]) -> tuple[Snapshot, ...]:
+    seen: dict[str, Snapshot] = {}
+    unique: list[Snapshot] = []
+    prior_event: datetime | None = None
+    prior_available: datetime | None = None
+    for event in events:
+        if event.id in seen:
+            if seen[event.id] != event:
+                raise InputError(f"conflicting duplicate snapshot id: {event.id}")
+            continue
+        if prior_event is not None and (event.event_at <= prior_event or event.available_at <= prior_available):
+            raise InputError("observations are not strictly chronological")
+        seen[event.id] = event
+        unique.append(event)
+        prior_event, prior_available = event.event_at, event.available_at
+    return tuple(unique)
+
+
 def load_frozen(path: Path) -> Result[tuple[Snapshot, ...]]:
     try:
         raw = _keys(_read(path), {"schema_version", "dataset_id", "pair", "rules", "observations"})
@@ -134,25 +161,11 @@ def load_frozen(path: Path) -> Result[tuple[Snapshot, ...]]:
         events = tuple(_snapshot(item, pair) for item in raw["observations"])
         if not rules.enabled:
             return Result(events, "NO_TRADE", "instrument rules disabled")
-        seen: dict[str, Snapshot] = {}
-        unique: list[Snapshot] = []
-        prior_event: datetime | None = None
-        prior_available: datetime | None = None
-        for event in events:
-            if event.id in seen:
-                if seen[event.id] != event:
-                    raise InputError(f"conflicting duplicate snapshot id: {event.id}")
-                continue
-            if prior_event is not None and (event.event_at <= prior_event or event.available_at <= prior_available):
-                raise InputError("observations are not strictly chronological")
-            if event.available_at > event.ingested_at:
-                raise InputError("observation is unavailable at ingestion")
-            if not event.closed:
-                raise InputError("unclosed candle")
-            seen[event.id] = event
-            unique.append(event)
-            prior_event, prior_available = event.event_at, event.available_at
-        return Result(tuple(unique))
+        if any(event.available_at > event.ingested_at for event in events):
+            raise InputError("observation is unavailable at ingestion")
+        if any(not event.closed for event in events):
+            raise InputError("unclosed candle")
+        return Result(_ordered_unique_events(events))
     except (InputError, TypeError, KeyError) as exc:
         return Result(None, "INVALID_INPUT", str(exc))
 
@@ -190,7 +203,7 @@ def load_config(path: Path, mode: Mode, run_id: str, dataset_id: str) -> Result[
                         raw["cancel_on_pause"])
         rules = _rules(raw["rules"], pair)
         return Result(RunConfig(run_id, mode, dataset_id, rules, policy, CATALOG_VERSION, SIMULATOR_VERSION))
-    except (InputError, TypeError, KeyError, ValueError) as exc:
+    except (TypeError, KeyError, ValueError) as exc:
         return Result(None, "INVALID_INPUT", str(exc))
 
 

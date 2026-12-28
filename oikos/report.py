@@ -4,7 +4,7 @@ import json
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from typing import Any, Mapping
 
-from .domain import Group, Side
+from .domain import Fill, Group, Portfolio, Side
 from .ledger import Ledger
 
 
@@ -28,66 +28,68 @@ def _decimal(value: str | None, default: Decimal = Decimal(0)) -> Decimal:
     return default if value is None else Decimal(value)
 
 
-def _group_report(
+def _not_run_report(
+    portfolio: Portfolio,
+    rules: dict[str, Any],
+    policy: dict[str, Any],
+    reasons: tuple[str, ...],
+) -> dict[str, Any]:
+    return {
+        "initial_virtual_cash_jpy": Decimal("10000"),
+        "cash_jpy": portfolio.cash,
+        "inventory_qty": Decimal("0"),
+        "nav_jpy": None,
+        "trading_pnl_jpy": None,
+        "realized_pnl_jpy": None,
+        "unrealized_pnl_jpy": None,
+        "economic_pnl_jpy": None,
+        "economic_pnl_unavailable": {"reason": "AI_SELECT has no recorded proposal; group was not run"},
+        "max_drawdown_pct": None,
+        "turnover_jpy": None,
+        "fill_count": 0,
+        "fees_jpy": None,
+        "reserved_cash_jpy": portfolio.reserved_cash,
+        "reserved_inventory_qty": portfolio.reserved_qty,
+        "execution_status": "NOT_RUN",
+        "feasibility": "NOT_EVALUATED",
+        "no_trade_reasons": ("NO_PROPOSAL",),
+        "decision_reasons": reasons,
+        "subscription_funding_jpy": Decimal("0"),
+        "cost_assumptions": {
+            "fee_rate": Decimal(rules["taker_rate"]),
+            "slippage_bps": Decimal(policy["max_slippage_bps"]),
+            "liquidity": "per-group synthetic quote/candle capacity",
+        },
+    }
+
+
+def _exit_mark(
     ledger: Ledger,
     run_id: str,
     group: Group,
-    config: dict[str, Any],
-    costs: Mapping[str, Decimal | None],
-) -> dict[str, Any]:
-    portfolio = ledger.portfolio(run_id, group)
-    rules = config["rules"]
-    policy = config["policy"]
-    fills = ledger.fills(run_id, group)
-    decisions = ledger.decisions(run_id, group)
-    equity = ledger.equity_points(run_id, group)
-    status = ledger.state(run_id).value
-    reasons = tuple(sorted({item["reason"] for item in decisions if item["reason"]}))
-    ai_unrun = group is Group.AI_SELECT and not fills
-    if ai_unrun:
-        return {
-            "initial_virtual_cash_jpy": Decimal("10000"),
-            "cash_jpy": portfolio.cash,
-            "inventory_qty": Decimal("0"),
-            "nav_jpy": None,
-            "trading_pnl_jpy": None,
-            "realized_pnl_jpy": None,
-            "unrealized_pnl_jpy": None,
-            "economic_pnl_jpy": None,
-            "economic_pnl_unavailable": {"reason": "AI_SELECT has no recorded proposal; group was not run"},
-            "max_drawdown_pct": None,
-            "turnover_jpy": None,
-            "fill_count": 0,
-            "fees_jpy": None,
-            "reserved_cash_jpy": portfolio.reserved_cash,
-            "reserved_inventory_qty": portfolio.reserved_qty,
-            "execution_status": "NOT_RUN",
-            "feasibility": "NOT_EVALUATED",
-            "no_trade_reasons": ("NO_PROPOSAL",),
-            "decision_reasons": reasons,
-            "subscription_funding_jpy": Decimal("0"),
-            "cost_assumptions": {
-                "fee_rate": Decimal(rules["taker_rate"]),
-                "slippage_bps": Decimal(policy["max_slippage_bps"]),
-                "liquidity": "per-group synthetic quote/candle capacity",
-            },
-        }
+    rules: dict[str, Any],
+    policy: dict[str, Any],
+    portfolio: Portfolio,
+) -> tuple[Decimal | None, Decimal | None]:
     snapshot = ledger.latest_snapshot(run_id, group)
-    mark = None
-    exit_value = None
-    if snapshot is not None:
-        if snapshot.bid is not None:
-            mark = snapshot.bid * (Decimal(1) - Decimal(policy["max_slippage_bps"]) / Decimal("10000"))
-        elif snapshot.close is not None:
-            discount = (Decimal(policy["candle_spread_bps"]) / Decimal("20000")
-                        + Decimal(policy["max_slippage_bps"]) / Decimal("10000"))
-            mark = snapshot.close * (Decimal(1) - discount)
-        if mark is not None:
-            step = Decimal(rules["price_step"])
-            mark = (mark / step).to_integral_value(rounding=ROUND_FLOOR) * step
-            exit_value = _exit_value(portfolio.inventory, mark, Decimal(rules["taker_rate"]))
-    nav = None if exit_value is None else portfolio.cash + exit_value
-    trading_pnl = None if nav is None else nav - Decimal("10000")
+    if snapshot is None:
+        return None, None
+    if snapshot.bid is not None:
+        mark = snapshot.bid * (Decimal(1) - Decimal(policy["max_slippage_bps"]) / Decimal("10000"))
+    elif snapshot.close is not None:
+        discount = (
+            Decimal(policy["candle_spread_bps"]) / Decimal("20000")
+            + Decimal(policy["max_slippage_bps"]) / Decimal("10000")
+        )
+        mark = snapshot.close * (Decimal(1) - discount)
+    else:
+        return None, None
+    step = Decimal(rules["price_step"])
+    mark = (mark / step).to_integral_value(rounding=ROUND_FLOOR) * step
+    return mark, _exit_value(portfolio.inventory, mark, Decimal(rules["taker_rate"]))
+
+
+def _fill_accounting(ledger: Ledger, fills: tuple[Fill, ...]) -> tuple[Decimal, Decimal, Decimal]:
     average_basis = Decimal(0)
     basis_qty = Decimal(0)
     realized = Decimal(0)
@@ -110,19 +112,25 @@ def _group_report(
             if basis_qty < 0:
                 basis_qty = Decimal(0)
                 average_basis = Decimal(0)
-    # Derive the residual from NAV so displayed realized + unrealized exactly reconciles.
-    # Weighted-average allocation can repeat in Decimal when fills have differing quantities.
-    unrealized = None if trading_pnl is None else trading_pnl - realized
+    return realized, turnover, fees
+
+
+def _economic_pnl(
+    group: Group, trading_pnl: Decimal | None, costs: Mapping[str, Decimal | None]
+) -> tuple[Decimal | None, dict[str, str] | None]:
     incremental_cost = costs.get(f"{group.value}.incremental_cost_jpy", costs.get("incremental_cost_jpy"))
     if incremental_cost is None:
-        economic = None
-        economic_unavailable = {"reason": "incremental operating cost was not supplied"}
-    elif trading_pnl is None:
-        economic = None
-        economic_unavailable = {"reason": "NAV cannot be computed without a conservative exit price"}
-    else:
-        economic = trading_pnl - incremental_cost
-        economic_unavailable = None
+        return None, {"reason": "incremental operating cost was not supplied"}
+    if trading_pnl is None:
+        return None, {"reason": "NAV cannot be computed without a conservative exit price"}
+    return trading_pnl - incremental_cost, None
+
+
+def _drawdown(
+    equity: tuple[dict[str, str], ...],
+    nav: Decimal | None,
+    rules: dict[str, Any],
+) -> Decimal:
     nav_points: list[Decimal] = []
     for point in equity:
         point_cash = Decimal(point["cash"])
@@ -137,13 +145,44 @@ def _group_report(
         peak = value if peak is None else max(peak, value)
         if peak and peak > 0:
             max_drawdown = max(max_drawdown, (peak - value) / peak * Decimal("100"))
+    return max_drawdown
+
+
+def _execution_status(status: str, fills: tuple[Fill, ...]) -> str:
+    if status in {"HALTED_DATA", "HALTED_RECONCILIATION"}:
+        return "HALTED"
+    return "NO_TRADE" if not fills else "EXECUTED"
+
+
+def _group_report(
+    ledger: Ledger,
+    run_id: str,
+    group: Group,
+    config: dict[str, Any],
+    costs: Mapping[str, Decimal | None],
+) -> dict[str, Any]:
+    portfolio = ledger.portfolio(run_id, group)
+    rules = config["rules"]
+    policy = config["policy"]
+    fills = ledger.fills(run_id, group)
+    decisions = ledger.decisions(run_id, group)
+    equity = ledger.equity_points(run_id, group)
+    status = ledger.state(run_id).value
+    reasons = tuple(sorted({item["reason"] for item in decisions if item["reason"]}))
+    ai_unrun = group is Group.AI_SELECT and not fills
+    if ai_unrun:
+        return _not_run_report(portfolio, rules, policy, reasons)
+    _, exit_value = _exit_mark(ledger, run_id, group, rules, policy, portfolio)
+    nav = None if exit_value is None else portfolio.cash + exit_value
+    trading_pnl = None if nav is None else nav - Decimal("10000")
+    realized, turnover, fees = _fill_accounting(ledger, fills)
+    # Derive the residual from NAV so displayed realized + unrealized exactly reconciles.
+    # Weighted-average allocation can repeat in Decimal when fills have differing quantities.
+    unrealized = None if trading_pnl is None else trading_pnl - realized
+    economic, economic_unavailable = _economic_pnl(group, trading_pnl, costs)
+    max_drawdown = _drawdown(equity, nav, rules)
     infeasible = any(reason.startswith("INFEASIBLE") for reason in reasons)
-    if ledger.state(run_id).value in {"HALTED_DATA", "HALTED_RECONCILIATION"}:
-        execution_status = "HALTED"
-    elif not fills:
-        execution_status = "NO_TRADE"
-    else:
-        execution_status = "EXECUTED"
+    execution_status = _execution_status(status, fills)
     return {
         "initial_virtual_cash_jpy": Decimal("10000"),
         "cash_jpy": portfolio.cash,

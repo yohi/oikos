@@ -102,6 +102,17 @@ class BrokerTests(unittest.TestCase):
         reservation = self.ledger.reservation(intent.id)
         self.assertGreaterEqual(reservation[0], Decimal("1502"))
 
+    def test_market_buy_reserves_free_cash_without_double_allocation(self):
+        first = self._intent()
+        second = self._intent(qty="0.0002")
+
+        self.assertTrue(self.broker.submit(first, EVENTS[0]).ok)
+        self.assertEqual(self.ledger.reservation(first.id), (Decimal("10000"), Decimal("0")))
+        rejected = self.broker.submit(second, EVENTS[0])
+
+        self.assertFalse(rejected.ok, rejected)
+        self.assertEqual(rejected.code, "INSUFFICIENT_BALANCE")
+
     def test_partial_capacity_then_cancel_releases_remaining_reservation(self):
         low_capacity = replace(EVENTS[1], ask_qty=Decimal("0.00015"))
         intent = self._intent(qty="0.0002")

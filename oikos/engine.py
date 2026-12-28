@@ -39,6 +39,24 @@ class Engine:
         return Result(None)
 
     def step(self, event: Snapshot) -> Result[None]:
+        rejected = self._validate_event(event)
+        if rejected is not None:
+            return rejected
+        self._by_id[event.id] = event
+        self._history.append(event)
+        state = self.ledger.state(self.config.run_id)
+        if state in {RuntimeState.HALTED_DATA, RuntimeState.HALTED_RECONCILIATION}:
+            return Result(None, "HALTED", "run is durably halted")
+        if state is RuntimeState.PAPER_PAUSED:
+            return Result(None)
+        history = tuple(self._history)
+        for group in Group:
+            result = self._process_group(group, event, history)
+            if not result.ok:
+                return result
+        return Result(None)
+
+    def _validate_event(self, event: Snapshot) -> Result[None] | None:
         prior = self._by_id.get(event.id)
         if prior is not None:
             if prior == event:
@@ -64,53 +82,54 @@ class Engine:
                 clocked.reason or "simulation clock rejected observation",
             )
             return Result(None, clocked.code, clocked.reason)
-        self._by_id[event.id] = event
-        self._history.append(event)
-        state = self.ledger.state(self.config.run_id)
-        if state in {RuntimeState.HALTED_DATA, RuntimeState.HALTED_RECONCILIATION}:
-            return Result(None, "HALTED", "run is durably halted")
-        if state is RuntimeState.PAPER_PAUSED:
+        return None
+
+    def _process_group(
+        self, group: Group, event: Snapshot, history: tuple[Snapshot, ...]
+    ) -> Result[None]:
+        checkpoint_at = self.ledger.checkpoint_at(self.config.run_id, group)
+        if checkpoint_at is not None and event.available_at <= checkpoint_at:
             return Result(None)
-        history = tuple(self._history)
-        for group in Group:
-            checkpoint_at = self.ledger.checkpoint_at(self.config.run_id, group)
-            if checkpoint_at is not None and event.available_at <= checkpoint_at:
-                continue
-            processed = self.broker.process(group, event)
-            if not processed.ok:
-                if processed.code == "DATA_STALE":
-                    self.ledger.set_state(self.config.run_id, RuntimeState.HALTED_DATA, processed.reason or "invalid data")
-                return Result(None, processed.code, processed.reason)
-            decision = decide(group, history, self.ledger.portfolio(self.config.run_id, group))
-            if self.ledger.open_intents(self.config.run_id, group):
-                decision = Decision(group, event.id, "HOLD", "PENDING_ORDER", decision.target_fraction)
-            elif decision.action == "TARGET" and decision.target_fraction is not None:
-                portfolio = self.ledger.portfolio(self.config.run_id, group)
-                if decision.target_fraction == 0 and portfolio.inventory == 0:
-                    decision = Decision(group, event.id, "HOLD", "TARGET_ALREADY_SATISFIED", decision.target_fraction)
-                else:
-                    intent = self._intent_for(group, event, decision.target_fraction)
-                    if intent is None:
-                        reason = (
-                            "TARGET_WITHIN_PRECISION"
-                            if portfolio.inventory > 0
-                            else "INFEASIBLE_MINIMUM_OR_PRECISION"
-                        )
-                        decision = Decision(group, event.id, "HOLD", reason, decision.target_fraction)
-                    else:
-                        submitted = self.broker.submit(intent, event)
-                        if not submitted.ok:
-                            decision = Decision(group, event.id, "HOLD", f"INFEASIBLE_{submitted.code}", decision.target_fraction)
-            recorded = self.ledger.record_decision(self.config.run_id, decision)
-            if not recorded.ok:
-                return recorded
-            mark = self.broker._price(event, Side.SELL, apply_slippage=True)
-            if mark is None:
-                return Result(None, "NO_TRADE", "no valuation price")
-            equity = self.ledger.record_equity(self.config.run_id, group, event, mark)
-            if not equity.ok:
-                return equity
-        return Result(None)
+        processed = self.broker.process(group, event)
+        if not processed.ok:
+            if processed.code == "DATA_STALE":
+                self.ledger.set_state(
+                    self.config.run_id, RuntimeState.HALTED_DATA, processed.reason or "invalid data"
+                )
+            return Result(None, processed.code, processed.reason)
+        decision = self._decision_for(group, event, history)
+        recorded = self.ledger.record_decision(self.config.run_id, decision)
+        if not recorded.ok:
+            return recorded
+        mark = self.broker._price(event, Side.SELL, apply_slippage=True)
+        if mark is None:
+            return Result(None, "NO_TRADE", "no valuation price")
+        return self.ledger.record_equity(self.config.run_id, group, event, mark)
+
+    def _decision_for(
+        self, group: Group, event: Snapshot, history: tuple[Snapshot, ...]
+    ) -> Decision:
+        decision = decide(group, history, self.ledger.portfolio(self.config.run_id, group))
+        if self.ledger.open_intents(self.config.run_id, group):
+            return Decision(group, event.id, "HOLD", "PENDING_ORDER", decision.target_fraction)
+        if decision.action != "TARGET" or decision.target_fraction is None:
+            return decision
+        return self._target_decision(group, event, decision)
+
+    def _target_decision(self, group: Group, event: Snapshot, decision: Decision) -> Decision:
+        target = decision.target_fraction
+        assert target is not None
+        portfolio = self.ledger.portfolio(self.config.run_id, group)
+        if target == 0 and portfolio.inventory == 0:
+            return Decision(group, event.id, "HOLD", "TARGET_ALREADY_SATISFIED", target)
+        intent = self._intent_for(group, event, target)
+        if intent is None:
+            reason = "TARGET_WITHIN_PRECISION" if portfolio.inventory > 0 else "INFEASIBLE_MINIMUM_OR_PRECISION"
+            return Decision(group, event.id, "HOLD", reason, target)
+        submitted = self.broker.submit(intent, event)
+        if not submitted.ok:
+            return Decision(group, event.id, "HOLD", f"INFEASIBLE_{submitted.code}", target)
+        return decision
 
     def _intent_for(self, group: Group, event: Snapshot, target: Decimal) -> OrderIntent | None:
         portfolio = self.ledger.portfolio(self.config.run_id, group)

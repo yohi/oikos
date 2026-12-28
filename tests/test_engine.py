@@ -1,3 +1,4 @@
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,7 +19,7 @@ POLICY = ROOT / "fixtures" / "policy.json"
 
 class EngineTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory()
+        self.temp = tempfile.TemporaryDirectory(dir=ROOT)
         self.directory = Path(self.temp.name)
 
     def tearDown(self):
@@ -192,6 +193,50 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(result.stdout.startswith("{"))
         self.assertEqual(result.stderr, "")
+
+    def test_cli_does_not_echo_malformed_dataset_contents(self):
+        marker = "sensitive-file-content-marker"
+        data = self.directory / "malformed.json"
+        data.write_text(marker, encoding="utf-8")
+        result = subprocess.run(
+            [sys.executable, "-m", "oikos", "backtest", "--data", str(data),
+             "--policy", str(POLICY), "--db", str(self.directory / "malformed.sqlite3"),
+             "--run-id", "malformed"],
+            capture_output=True, text=True,
+        )
+
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("INVALID_INPUT", result.stderr)
+        self.assertNotIn(marker, result.stderr)
+
+    def test_cli_rejects_paths_outside_working_directory(self):
+        with tempfile.TemporaryDirectory() as external_directory:
+            external = Path(external_directory)
+            external_data = external / "market.json"
+            external_policy = external / "policy.json"
+            shutil.copyfile(ROOT / "fixtures" / "market.json", external_data)
+            shutil.copyfile(POLICY, external_policy)
+            external_db = external / "outside.sqlite3"
+            symlink_data = self.directory / "external-market.json"
+            symlink_data.symlink_to(external_data)
+
+            cases = (
+                (external_data, POLICY, self.directory / "data-outside.sqlite3"),
+                (ROOT / "fixtures" / "market.json", external_policy, self.directory / "policy-outside.sqlite3"),
+                (ROOT / "fixtures" / "market.json", POLICY, external_db),
+                (symlink_data, POLICY, self.directory / "symlink-outside.sqlite3"),
+            )
+            for index, (data, policy, db) in enumerate(cases):
+                result = subprocess.run(
+                    [sys.executable, "-m", "oikos", "backtest", "--data", str(data),
+                     "--policy", str(policy), "--db", str(db), "--run-id", f"outside-{index}"],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("INVALID_INPUT", result.stderr)
+            self.assertFalse(external_db.exists())
 
     def test_cli_pause_resume_report_and_unavailable_exit(self):
         db = self.directory / "cli-control.sqlite3"

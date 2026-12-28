@@ -9,7 +9,6 @@ def decide(
     group: Group,
     history: tuple[Snapshot, ...],
     portfolio: Portfolio,
-    candidate_id: str | None = None,
 ) -> Decision:
     snapshot = history[-1]
     if group is Group.CASH:
