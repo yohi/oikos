@@ -479,11 +479,19 @@ class Ledger:
                     canonical_json(fill)))
         db.execute("UPDATE portfolio SET cash=?, inventory=? WHERE run_id=? AND group_id=?",
                    (format(new_cash, "f"), format(new_inventory, "f"), run_id, group.value))
-        left = remaining - fill.qty
-        fraction = left / remaining if remaining else Decimal(0)
+        next_cash = Decimal(reservation["cash"])
+        next_qty = Decimal(reservation["qty"])
+        if intent.side is Side.BUY:
+            consumed_cash = self._ceil_jpy(fill.qty * fill.price) + max(
+                Decimal(0), fill.fee_jpy
+            )
+            next_cash -= consumed_cash
+        else:
+            next_qty -= fill.qty
+        if next_cash < 0 or next_qty < 0:
+            raise _Abort("INSUFFICIENT_BALANCE", "fill exceeds active reservation")
         db.execute("UPDATE reservation SET cash=?,qty=? WHERE intent_id=?",
-                   (format(Decimal(reservation["cash"]) * fraction, "f"),
-                    format(Decimal(reservation["qty"]) * fraction, "f"), intent.id))
+                   (format(next_cash, "f"), format(next_qty, "f"), intent.id))
 
     def _validate_fill_reservation(
         self, intent: OrderIntent, fill: Fill, reservation: dict[str, object]
@@ -573,7 +581,10 @@ class Ledger:
                     None if decision.target_fraction is None else format(decision.target_fraction, "f"),
                 )
                 if prior:
-                    if tuple(prior) != payload:
+                    prior_payload = (
+                        prior["action"], prior["reason"], prior["target_fraction"]
+                    )
+                    if prior_payload != payload:
                         self._halt(db, run_id, "conflicting decision for snapshot")
                         return Result(None, "CONFLICT", "decision identity has conflicting payload")
                     return Result(None)
@@ -608,7 +619,14 @@ class Ledger:
                     (run_id, group.value, event.id),
                 ).fetchone()
                 if prior:
-                    if tuple(prior) != values:
+                    prior_values = (
+                        prior["event_at"],
+                        prior["cash"],
+                        prior["inventory"],
+                        prior["mark_price"],
+                        prior["nav"],
+                    )
+                    if prior_values != values:
                         self._halt(db, run_id, "conflicting equity snapshot")
                         return Result(None, "CONFLICT", "equity snapshot identity conflict")
                     return Result(None)
@@ -690,6 +708,27 @@ class Ledger:
                     return result
                 return Result(None)
         except (sqlite3.Error, ValueError) as exc:
+            return Result(None, "HALTED", str(exc))
+
+    def verify_event_completion(self, run_id: str) -> Result[None]:
+        try:
+            with self.transaction() as db:
+                incomplete = db.execute(
+                    "SELECT c.group_id,c.event_id FROM event_checkpoint c "
+                    "LEFT JOIN decision d ON d.run_id=c.run_id AND d.group_id=c.group_id "
+                    "AND d.event_id=c.event_id "
+                    "LEFT JOIN equity_snapshot e ON e.run_id=c.run_id AND e.group_id=c.group_id "
+                    "AND e.event_id=c.event_id "
+                    "WHERE c.run_id=? AND (d.event_id IS NULL OR e.event_id IS NULL) "
+                    "ORDER BY c.group_id LIMIT 1",
+                    (run_id,),
+                ).fetchone()
+                if incomplete is None:
+                    return Result(None)
+                reason = f"incomplete checkpoint for {incomplete['group_id']}:{incomplete['event_id']}"
+                self._halt(db, run_id, reason)
+                return Result(None, "HALTED", reason)
+        except sqlite3.Error as exc:
             return Result(None, "HALTED", str(exc))
 
     def _reconcile_group(

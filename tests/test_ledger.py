@@ -6,7 +6,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from oikos.data import load_config, load_frozen
-from oikos.domain import Group, Mode, OrderIntent, OrderStatus, RuntimeState, Side
+from oikos.domain import Decision, Group, Mode, OrderIntent, OrderStatus, RuntimeState, Side
 from oikos.ledger import Ledger
 
 
@@ -184,6 +184,35 @@ class LedgerTests(unittest.TestCase):
         self.assertTrue(self.ledger.set_state(CONFIG.run_id, RuntimeState.PAPER_ACTIVE, "already active").ok)
         self.assertTrue(self.ledger.set_state(CONFIG.run_id, RuntimeState.PAPER_PAUSED, "pause").ok)
         self.assertTrue(self.ledger.set_state(CONFIG.run_id, RuntimeState.PAPER_PAUSED, "already paused").ok)
+
+    def test_duplicate_decision_is_idempotent_and_conflicting_decision_is_rejected(self):
+        decision = Decision(Group.HOLD, EVENTS[0].id, "HOLD", "SAME", None)
+
+        self.assertTrue(self.ledger.record_decision(CONFIG.run_id, decision).ok)
+        self.assertTrue(self.ledger.record_decision(CONFIG.run_id, decision).ok)
+
+        conflict = replace(decision, reason="DIFFERENT")
+        result = self.ledger.record_decision(CONFIG.run_id, conflict)
+
+        self.assertFalse(result.ok)
+        self.assertEqual(result.code, "CONFLICT")
+        self.assertEqual(self.ledger.state(CONFIG.run_id), RuntimeState.HALTED_RECONCILIATION)
+
+    def test_duplicate_equity_is_idempotent_and_conflicting_equity_is_rejected(self):
+        event = EVENTS[0]
+
+        self.assertTrue(
+            self.ledger.record_equity(CONFIG.run_id, Group.HOLD, event, Decimal("9999000")).ok
+        )
+        self.assertTrue(
+            self.ledger.record_equity(CONFIG.run_id, Group.HOLD, event, Decimal("9999000")).ok
+        )
+
+        conflict = self.ledger.record_equity(CONFIG.run_id, Group.HOLD, event, Decimal("9999001"))
+
+        self.assertFalse(conflict.ok)
+        self.assertEqual(conflict.code, "CONFLICT")
+        self.assertEqual(self.ledger.state(CONFIG.run_id), RuntimeState.HALTED_RECONCILIATION)
 
     def test_pause_cancels_open_order_and_releases_its_reservation(self):
         intent = self._intent()

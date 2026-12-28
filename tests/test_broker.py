@@ -34,6 +34,40 @@ class BrokerTests(unittest.TestCase):
             limit_price, snapshot.available_at,
         )
 
+    def _unit_broker(
+        self, run_id, max_order="10000", max_exposure="10000", taker_rate="0"
+    ):
+        rules = replace(
+            CONFIG.rules,
+            min_qty=Decimal("1"),
+            qty_step=Decimal("1"),
+            max_qty=Decimal("10"),
+            min_notional=Decimal("1"),
+            maker_rate=Decimal("0"),
+            taker_rate=Decimal(taker_rate),
+        )
+        policy = replace(
+            CONFIG.policy,
+            max_order_jpy=Decimal(max_order),
+            max_exposure_jpy=Decimal(max_exposure),
+            max_slippage_bps=Decimal("0"),
+            candle_spread_bps=Decimal("0"),
+        )
+        config = replace(CONFIG, run_id=run_id, rules=rules, policy=policy)
+        ledger = Ledger(Path(self.temp.name) / f"{run_id}.sqlite3")
+        self.assertTrue(ledger.initialize(config, tuple(Group)).ok)
+        return config, ledger, Broker(ledger, config)
+
+    def _unit_event(self, event, price, capacity):
+        return replace(
+            event,
+            bid=Decimal(price),
+            ask=Decimal(price),
+            bid_qty=Decimal(capacity),
+            ask_qty=Decimal(capacity),
+            close=Decimal(price),
+        )
+
     def test_no_trigger_fill_and_following_event_execution(self):
         intent = self._intent()
         submitted = self.broker.submit(intent, EVENTS[0])
@@ -112,6 +146,257 @@ class BrokerTests(unittest.TestCase):
 
         self.assertFalse(rejected.ok, rejected)
         self.assertEqual(rejected.code, "INSUFFICIENT_BALANCE")
+
+    def test_gap_partial_fill_reduces_reservation_by_actual_cost(self):
+        config, ledger, broker = self._unit_broker("gap-partial")
+        first = self._unit_event(EVENTS[0], "4000", "10")
+        gap = self._unit_event(EVENTS[1], "6000", "1")
+        later = self._unit_event(EVENTS[2], "6000", "1")
+        intent = OrderIntent(
+            broker.intent_id(Group.HOLD, first, Side.BUY, Decimal("2")),
+            config.run_id,
+            Group.HOLD,
+            first.id,
+            Side.BUY,
+            Decimal("2"),
+            None,
+            first.available_at,
+            OrderStatus.INTENT_RECORDED,
+        )
+
+        submitted = broker.submit(intent, first)
+        self.assertTrue(submitted.ok, submitted)
+        self.assertEqual(ledger.reservation(intent.id), (Decimal("10000"), Decimal("0")))
+
+        partial = broker.process(Group.HOLD, gap)
+
+        self.assertTrue(partial.ok, partial)
+        self.assertEqual(tuple(fill.qty for fill in partial.value), (Decimal("1"),))
+        portfolio = ledger.portfolio(config.run_id, Group.HOLD)
+        self.assertEqual(portfolio.cash, Decimal("4000"))
+        self.assertEqual(portfolio.reserved_cash, Decimal("4000"))
+        self.assertLessEqual(portfolio.reserved_cash, portfolio.cash)
+        self.assertEqual(ledger.portfolio(config.run_id, Group.CASH).cash, Decimal("10000"))
+        self.assertEqual(ledger.portfolio(config.run_id, Group.CASH).reserved_cash, Decimal("0"))
+
+        ledger.close()
+        ledger = Ledger(Path(self.temp.name) / "gap-partial.sqlite3")
+        broker = Broker(ledger, config)
+        reopened = ledger.portfolio(config.run_id, Group.HOLD)
+        self.assertEqual(reopened.cash, Decimal("4000"))
+        self.assertEqual(reopened.reserved_cash, Decimal("4000"))
+        self.assertTrue(ledger.reconcile(config.run_id).ok)
+
+        blocked = broker.process(Group.HOLD, later)
+        self.assertTrue(blocked.ok, blocked)
+        self.assertEqual(blocked.value, ())
+        canceled = broker.cancel(Group.HOLD, intent.id)
+        self.assertTrue(canceled.ok, canceled)
+        self.assertEqual(ledger.reservation(intent.id), (Decimal(0), Decimal(0)))
+        self.assertTrue(ledger.reconcile(config.run_id).ok)
+        ledger.close()
+
+    def test_gap_partial_fill_reservation_includes_rounded_fee(self):
+        config, ledger, broker = self._unit_broker("fee-partial", taker_rate="0.001")
+        first = self._unit_event(EVENTS[0], "4000", "10")
+        gap = self._unit_event(EVENTS[1], "6000", "1")
+        intent = OrderIntent(
+            broker.intent_id(Group.HOLD, first, Side.BUY, Decimal("2")),
+            config.run_id,
+            Group.HOLD,
+            first.id,
+            Side.BUY,
+            Decimal("2"),
+            None,
+            first.available_at,
+            OrderStatus.INTENT_RECORDED,
+        )
+        self.assertTrue(broker.submit(intent, first).ok)
+
+        partial = broker.process(Group.HOLD, gap)
+
+        self.assertTrue(partial.ok, partial)
+        self.assertEqual(partial.value[0].fee_jpy, Decimal("6"))
+        portfolio = ledger.portfolio(config.run_id, Group.HOLD)
+        self.assertEqual(portfolio.cash, Decimal("3994"))
+        self.assertEqual(portfolio.reserved_cash, Decimal("3994"))
+        self.assertLessEqual(portfolio.reserved_cash, portfolio.cash)
+        ledger.close()
+
+    def test_multiple_partial_fills_can_complete_with_exact_reservation_release(self):
+        config, ledger, broker = self._unit_broker("complete-partial")
+        first = self._unit_event(EVENTS[0], "4000", "10")
+        second = self._unit_event(EVENTS[1], "4000", "1")
+        third = self._unit_event(EVENTS[2], "4000", "1")
+        intent = OrderIntent(
+            broker.intent_id(Group.HOLD, first, Side.BUY, Decimal("2")),
+            config.run_id,
+            Group.HOLD,
+            first.id,
+            Side.BUY,
+            Decimal("2"),
+            None,
+            first.available_at,
+            OrderStatus.INTENT_RECORDED,
+        )
+
+        self.assertTrue(broker.submit(intent, first).ok)
+        first_partial = broker.process(Group.HOLD, second)
+        self.assertEqual(tuple(fill.qty for fill in first_partial.value), (Decimal("1"),))
+        self.assertEqual(ledger.reservation(intent.id), (Decimal("6000"), Decimal("0")))
+        completed = broker.process(Group.HOLD, third)
+
+        self.assertTrue(completed.ok, completed)
+        self.assertEqual(tuple(fill.qty for fill in completed.value), (Decimal("1"),))
+        self.assertEqual(ledger.get_intent(intent.id).status, OrderStatus.FILLED)
+        self.assertEqual(ledger.reservation(intent.id), (Decimal(0), Decimal(0)))
+        portfolio = ledger.portfolio(config.run_id, Group.HOLD)
+        self.assertEqual(portfolio.cash, Decimal("2000"))
+        self.assertEqual(portfolio.inventory, Decimal("2"))
+        self.assertTrue(ledger.reconcile(config.run_id).ok)
+        ledger.close()
+
+    def test_gap_price_rechecks_buy_order_and_exposure_caps(self):
+        cap_cases = (
+            ("order-cap", "5000", "10000"),
+            ("exposure-cap", "10000", "5000"),
+        )
+        for run_id, max_order, max_exposure in cap_cases:
+            with self.subTest(run_id=run_id):
+                config, ledger, broker = self._unit_broker(
+                    run_id, max_order=max_order, max_exposure=max_exposure
+                )
+                trigger = self._unit_event(EVENTS[0], "1000", "5")
+                gap = self._unit_event(EVENTS[1], "1500", "5")
+                intent = OrderIntent(
+                    broker.intent_id(Group.HOLD, trigger, Side.BUY, Decimal("5")),
+                    config.run_id,
+                    Group.HOLD,
+                    trigger.id,
+                    Side.BUY,
+                    Decimal("5"),
+                    None,
+                    trigger.available_at,
+                    OrderStatus.INTENT_RECORDED,
+                )
+
+                submitted = broker.submit(intent, trigger)
+                self.assertTrue(submitted.ok, submitted)
+                processed = broker.process(Group.HOLD, gap)
+
+                self.assertTrue(processed.ok, processed)
+                self.assertEqual(processed.value, ())
+                self.assertEqual(ledger.fills(config.run_id, Group.HOLD), ())
+                portfolio = ledger.portfolio(config.run_id, Group.HOLD)
+                self.assertEqual(portfolio.cash, Decimal("10000"))
+                self.assertEqual(portfolio.inventory, Decimal("0"))
+                self.assertEqual(ledger.get_intent(intent.id).status, OrderStatus.OPEN)
+                self.assertEqual(ledger.reservation(intent.id), (Decimal("10000"), Decimal("0")))
+                ledger.close()
+
+    def test_partial_fill_rechecks_cumulative_order_value(self):
+        config, ledger, broker = self._unit_broker(
+            "cumulative-order-cap", max_order="5000", max_exposure="10000"
+        )
+        trigger = self._unit_event(EVENTS[0], "1000", "5")
+        first_fill_event = self._unit_event(EVENTS[1], "1500", "3")
+        second_fill_event = self._unit_event(EVENTS[2], "1500", "1")
+        intent = OrderIntent(
+            broker.intent_id(Group.HOLD, trigger, Side.BUY, Decimal("5")),
+            config.run_id,
+            Group.HOLD,
+            trigger.id,
+            Side.BUY,
+            Decimal("5"),
+            None,
+            trigger.available_at,
+            OrderStatus.INTENT_RECORDED,
+        )
+        self.assertTrue(broker.submit(intent, trigger).ok)
+
+        first_partial = broker.process(Group.HOLD, first_fill_event)
+        second_partial = broker.process(Group.HOLD, second_fill_event)
+
+        self.assertTrue(first_partial.ok, first_partial)
+        self.assertEqual(tuple(fill.qty for fill in first_partial.value), (Decimal("3"),))
+        self.assertTrue(second_partial.ok, second_partial)
+        self.assertEqual(second_partial.value, ())
+        self.assertEqual(
+            sum((fill.qty * fill.price for fill in ledger.fills(config.run_id, Group.HOLD)), Decimal(0)),
+            Decimal("4500"),
+        )
+        ledger.close()
+
+    def test_partial_fill_rechecks_post_purchase_exposure(self):
+        config, ledger, broker = self._unit_broker(
+            "cumulative-exposure-cap", max_order="10000", max_exposure="5000"
+        )
+        trigger = self._unit_event(EVENTS[0], "1000", "5")
+        first_fill_event = self._unit_event(EVENTS[1], "1500", "3")
+        second_fill_event = self._unit_event(EVENTS[2], "1500", "1")
+        intent = OrderIntent(
+            broker.intent_id(Group.HOLD, trigger, Side.BUY, Decimal("5")),
+            config.run_id,
+            Group.HOLD,
+            trigger.id,
+            Side.BUY,
+            Decimal("5"),
+            None,
+            trigger.available_at,
+            OrderStatus.INTENT_RECORDED,
+        )
+        self.assertTrue(broker.submit(intent, trigger).ok)
+
+        first_partial = broker.process(Group.HOLD, first_fill_event)
+        second_partial = broker.process(Group.HOLD, second_fill_event)
+
+        self.assertTrue(first_partial.ok, first_partial)
+        self.assertEqual(tuple(fill.qty for fill in first_partial.value), (Decimal("3"),))
+        self.assertTrue(second_partial.ok, second_partial)
+        self.assertEqual(second_partial.value, ())
+        self.assertEqual(ledger.portfolio(config.run_id, Group.HOLD).inventory, Decimal("3"))
+        ledger.close()
+
+    def test_buy_risk_caps_do_not_block_inventory_exit(self):
+        config, ledger, broker = self._unit_broker(
+            "exit-risk", max_order="5000", max_exposure="5000"
+        )
+        first = self._unit_event(EVENTS[0], "1000", "5")
+        second = self._unit_event(EVENTS[1], "1000", "5")
+        third = self._unit_event(EVENTS[2], "1500", "5")
+        buy = OrderIntent(
+            broker.intent_id(Group.HOLD, first, Side.BUY, Decimal("1")),
+            config.run_id,
+            Group.HOLD,
+            first.id,
+            Side.BUY,
+            Decimal("1"),
+            None,
+            first.available_at,
+            OrderStatus.INTENT_RECORDED,
+        )
+        self.assertTrue(broker.submit(buy, first).ok)
+        self.assertTrue(broker.process(Group.HOLD, second).ok)
+        sell = OrderIntent(
+            broker.intent_id(Group.HOLD, third, Side.SELL, Decimal("1")),
+            config.run_id,
+            Group.HOLD,
+            third.id,
+            Side.SELL,
+            Decimal("1"),
+            None,
+            third.available_at,
+            OrderStatus.INTENT_RECORDED,
+        )
+        self.assertTrue(broker.submit(sell, third).ok)
+
+        exit_event = self._unit_event(EVENTS[3], "1500", "5")
+        result = broker.process(Group.HOLD, exit_event)
+
+        self.assertTrue(result.ok, result)
+        self.assertEqual(tuple(fill.qty for fill in result.value), (Decimal("1"),))
+        self.assertEqual(ledger.portfolio(config.run_id, Group.HOLD).inventory, Decimal("0"))
+        ledger.close()
 
     def test_partial_capacity_then_cancel_releases_remaining_reservation(self):
         low_capacity = replace(EVENTS[1], ask_qty=Decimal("0.00015"))

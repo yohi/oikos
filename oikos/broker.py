@@ -176,6 +176,17 @@ class Broker:
         )
         return intent.qty - filled
 
+    def _filled_notional(self, intent: OrderIntent) -> Decimal:
+        return sum(
+            (
+                Decimal(row["qty"]) * Decimal(row["price"])
+                for row in self.ledger.connection.execute(
+                    "SELECT qty,price FROM fill WHERE intent_id=?", (intent.id,)
+                )
+            ),
+            Decimal(0),
+        )
+
     def _execution_price(self, intent: OrderIntent, observed: Snapshot) -> Decimal | None:
         if intent.limit_price is None:
             return self._price(observed, intent.side, apply_slippage=True)
@@ -210,7 +221,17 @@ class Broker:
         if _jpy(qty * price, ROUND_CEILING) < self.config.rules.min_notional:
             return None
         if intent.side is Side.BUY:
-            available = self.ledger.portfolio(intent.run_id, group).cash
+            portfolio = self.ledger.portfolio(intent.run_id, group)
+            notional = _jpy(qty * price, ROUND_CEILING)
+            cumulative_order_value = _jpy(
+                self._filled_notional(intent) + qty * price, ROUND_CEILING
+            )
+            if cumulative_order_value > self.config.policy.max_order_jpy:
+                return None
+            exposure = portfolio.inventory * price + notional
+            if exposure > self.config.policy.max_exposure_jpy:
+                return None
+            available = portfolio.cash
             cost = _jpy(qty * price, ROUND_CEILING) + max(Decimal(0), self._fee(qty, price))
             reserved_cash, _ = self.ledger.reservation(intent.id)
             if cost > available or cost > reserved_cash:

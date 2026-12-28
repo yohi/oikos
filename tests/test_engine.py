@@ -141,6 +141,89 @@ class EngineTests(unittest.TestCase):
             self.assertEqual(ledger.checkpoint("restart", group), EVENTS[-1].id)
         ledger.close()
 
+    def _assert_interrupted_event_halts_on_restart(self, run_id, inject_failure):
+        db = self.directory / f"{run_id}.sqlite3"
+        config = load_config(POLICY, Mode.BACKTEST, run_id, "synthetic-btc-jpy-v1").value
+        ledger = Ledger(db)
+        self.assertTrue(ledger.initialize(config, tuple(Group)).ok)
+        engine = Engine(config, ledger)
+
+        inject_failure(engine, ledger)
+        with self.assertRaisesRegex(RuntimeError, "injected interruption"):
+            engine.step(EVENTS[0])
+        ledger.close()
+
+        reopened = Ledger(db)
+        restarted = Engine(config, reopened)
+        result = restarted.run(EVENTS[:1])
+
+        self.assertFalse(result.ok)
+        self.assertEqual(reopened.state(run_id), RuntimeState.HALTED_RECONCILIATION)
+        self.assertEqual(reopened.checkpoint(run_id, Group.CASH), EVENTS[0].id)
+        reopened.close()
+
+    def test_restart_halts_if_interrupted_immediately_after_event_commit(self):
+        def interrupt(engine, _ledger):
+            def fail_decision(*_args):
+                raise RuntimeError("injected interruption")
+
+            engine._decision_for = fail_decision
+
+        self._assert_interrupted_event_halts_on_restart("crash-after-event", interrupt)
+
+    def test_restart_halts_if_interrupted_after_intent_before_decision(self):
+        def interrupt(_engine, ledger):
+            record_decision = ledger.record_decision
+
+            def fail_on_hold(run_id, decision):
+                if decision.group is Group.HOLD:
+                    raise RuntimeError("injected interruption")
+                return record_decision(run_id, decision)
+
+            ledger.record_decision = fail_on_hold
+
+        self._assert_interrupted_event_halts_on_restart("crash-after-intent", interrupt)
+
+    def test_restart_halts_if_interrupted_after_decision_before_equity(self):
+        def interrupt(_engine, ledger):
+            def fail_equity(*_args):
+                raise RuntimeError("injected interruption")
+
+            ledger.record_equity = fail_equity
+
+        self._assert_interrupted_event_halts_on_restart("crash-after-decision", interrupt)
+
+    def test_restart_after_committed_fill_halts_without_reapplying_fill(self):
+        db = self.directory / "crash-after-fill.sqlite3"
+        config = load_config(POLICY, Mode.BACKTEST, "crash-after-fill", "synthetic-btc-jpy-v1").value
+        ledger = Ledger(db)
+        self.assertTrue(ledger.initialize(config, tuple(Group)).ok)
+        engine = Engine(config, ledger)
+        self.assertTrue(engine.step(EVENTS[0]).ok)
+        original_decision = engine._decision_for
+
+        def interrupt_after_hold_fill(group, event, history):
+            if group is Group.HOLD:
+                raise RuntimeError("injected interruption")
+            return original_decision(group, event, history)
+
+        engine._decision_for = interrupt_after_hold_fill
+        with self.assertRaisesRegex(RuntimeError, "injected interruption"):
+            engine.step(EVENTS[1])
+        committed_fills = ledger.fills(config.run_id, Group.HOLD)
+        committed_portfolio = ledger.portfolio(config.run_id, Group.HOLD)
+        self.assertEqual(len(committed_fills), 1)
+        ledger.close()
+
+        reopened = Ledger(db)
+        result = Engine(config, reopened).run(EVENTS[:2])
+
+        self.assertFalse(result.ok)
+        self.assertEqual(reopened.state(config.run_id), RuntimeState.HALTED_RECONCILIATION)
+        self.assertEqual(reopened.fills(config.run_id, Group.HOLD), committed_fills)
+        self.assertEqual(reopened.portfolio(config.run_id, Group.HOLD), committed_portfolio)
+        reopened.close()
+
     def test_restart_projection_mismatch_halts_before_processing(self):
         db = self.directory / "bad-restart.sqlite3"
         ledger, _ = self._run(Mode.BACKTEST, "bad-restart", db)

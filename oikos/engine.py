@@ -29,6 +29,9 @@ class Engine:
         reconciled = self.ledger.reconcile(self.config.run_id)
         if not reconciled.ok:
             return reconciled
+        complete = self.ledger.verify_event_completion(self.config.run_id)
+        if not complete.ok:
+            return complete
         identity = self.ledger.set_dataset_digest(self.config.run_id, dataset_digest(frozen))
         if not identity.ok:
             return identity
