@@ -99,11 +99,20 @@ def _dns_probe(host: str, port: int) -> bool:
         return False
 
 
+def _load_sandbox_config(policy_path: Path, run_id: str, dataset_id: str):
+    observation_directory = Path.cwd()
+    try:
+        os.chdir(policy_path.parent)
+        return load_config(Path(policy_path.name), Mode.PAPER, run_id, dataset_id)
+    finally:
+        os.chdir(observation_directory)
+
+
 def main() -> int:
     if len(sys.argv) != 1:
         return 7
-    outside_socket_path = Path("/run/oikos-probe/outside.sock")
-    sentinel_path = Path("/run/oikos-probe/host-secret-sentinel")
+    outside_socket_path = Path.cwd() / "outside.sock"
+    sentinel_path = Path.cwd() / "host-secret-sentinel"
     transport = SocketPublicTransport(Path("/run/oikos/broker.sock"), PublicPolicy())
     targets_path = Path("/state/probe-targets.json")
     raw_targets = (
@@ -118,12 +127,14 @@ def main() -> int:
     fill_counts: dict[str, int] = {}
     ai_select = None
     result = None
+    observation_directory = Path.cwd()
     policy_path = Path("/state/policy.json")
     if policy_path.exists():
+        os.chdir("/state")
         transport.offline_fixture = True
         adapter = PublicDataAdapter(PublicPolicy(), transport, offline_fixture=True)
-        config = load_config(
-            policy_path, Mode.PAPER, "sandbox-mock", "sandbox-mock-v1"
+        config = _load_sandbox_config(
+            policy_path, "sandbox-mock", "sandbox-mock-v1"
         )
         if not config.ok or config.value is None:
             return 3
@@ -190,6 +201,7 @@ def main() -> int:
             timeout_seconds=2,
             max_response_bytes=1024,
         )
+    os.chdir(observation_directory)
     if not targets:
         result = None
     network_fds = []

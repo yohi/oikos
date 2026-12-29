@@ -22,6 +22,22 @@ _OPERATIONS = frozenset({"ticker", "depth", "candlestick", "circuit_break_info"}
 _FIELDS = frozenset({"id", "operation", "pair", "date", "interval"})
 MAX_RESPONSE_BYTES = 1_000_000
 _HEADER = struct.Struct("!I")
+_PROBE_APP_FILES = (
+    "__init__.py",
+    "activation.py",
+    "broker.py",
+    "clock.py",
+    "data.py",
+    "domain.py",
+    "engine.py",
+    "ledger.py",
+    "paper.py",
+    "public_data.py",
+    "public_policy.py",
+    "report.py",
+    "sandbox_probe.py",
+    "strategy.py",
+)
 
 
 def _no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -122,14 +138,14 @@ class BubblewrapRunner:
         state_dir: Path,
         runtime_dir: Path,
         *,
-        runtime_roots: tuple[Path, ...],
+        runtime_files: tuple[Path, ...],
     ):
         self.bubblewrap = str(Path(bubblewrap).resolve())
         self.python = str(Path(python).resolve())
         self.app_root = Path(app_root).resolve()
         self.state_dir = Path(state_dir).resolve()
         self.runtime_dir = Path(runtime_dir).resolve()
-        self.runtime_roots = tuple(Path(path).absolute() for path in runtime_roots)
+        self.runtime_files = tuple(Path(path).absolute() for path in runtime_files)
         forbidden_roots = (
             Path("/run"),
             Path("/var"),
@@ -139,7 +155,7 @@ class BubblewrapRunner:
             Path("/sys"),
             Path("/dev"),
         )
-        for path in (self.app_root, self.state_dir, self.runtime_dir, *self.runtime_roots):
+        for path in (self.app_root, self.state_dir, self.runtime_dir, *self.runtime_files):
             if not path.exists():
                 raise FileNotFoundError(path)
         for private_dir in (self.state_dir, self.runtime_dir):
@@ -154,7 +170,7 @@ class BubblewrapRunner:
                 or fixture_info.st_uid != os.getuid()
                 or stat.S_IMODE(fixture_info.st_mode) & 0o077):
             raise PermissionError("sandbox fixture root must be owner-only")
-        protected_roots = (self.app_root, self.python, *self.runtime_roots)
+        protected_roots = (self.app_root, self.python, *self.runtime_files)
         if any(
             fixture_root == Path(root).resolve()
             or fixture_root.is_relative_to(Path(root).resolve())
@@ -180,19 +196,33 @@ class BubblewrapRunner:
             for right in roots[index + 1:]
         ):
             raise ValueError("sandbox code, state and runtime directories must be separate")
-        for root in self.runtime_roots:
-            resolved_root = root.resolve(strict=True)
-            if (resolved_root == Path("/")
-                    or resolved_root == Path.home()
-                    or resolved_root.is_relative_to(Path.home())
-                    or resolved_root == Path("/home")
-                    or any(resolved_root == blocked or resolved_root.is_relative_to(blocked)
+        if len(set(self.runtime_files)) != len(self.runtime_files):
+            raise ValueError("runtime dependency file list contains duplicates")
+        for path in self.runtime_files:
+            if not path.is_file():
+                raise ValueError("runtime dependencies must be individual files")
+            resolved_path = path.resolve(strict=True)
+            if (resolved_path == Path("/")
+                    or resolved_path == Path.home()
+                    or resolved_path.is_relative_to(Path.home())
+                    or resolved_path == Path("/home")
+                    or any(resolved_path == blocked or resolved_path.is_relative_to(blocked)
                            for blocked in forbidden_roots)):
-                raise ValueError("runtime mount is broader than an approved runtime path")
+                raise ValueError("runtime dependency file is outside approved runtime paths")
+        self.app_files = tuple(
+            self.app_root / "oikos" / module for module in _PROBE_APP_FILES
+        )
+        for app_file in self.app_files:
+            try:
+                info = app_file.lstat()
+            except OSError as exc:
+                raise FileNotFoundError(app_file) from exc
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("probe application files must be regular files")
         if not Path(self.bubblewrap).is_file() or not Path(self.python).is_file():
             raise FileNotFoundError("Bubblewrap or Python executable is unavailable")
-        if self.app_root in self.runtime_roots:
-            raise ValueError("application code cannot be a runtime root")
+        if any(path.is_relative_to(self.app_root) for path in self.runtime_files):
+            raise ValueError("runtime dependency files cannot come from the application root")
 
     @staticmethod
     def _ensure_parent_directories(path: str) -> list[str]:
@@ -225,20 +255,35 @@ class BubblewrapRunner:
         ]
         for path in ("/app", "/state", "/run", "/run/oikos"):
             command.extend(("--dir", path))
-        for root in dict.fromkeys(self.runtime_roots):
-            target = str(root)
-            for parent in self._ensure_parent_directories(target):
-                command.extend(("--dir", parent))
-            command.extend(("--ro-bind", str(root), target))
-        if not any(Path(self.python).is_relative_to(root) for root in self.runtime_roots):
-            for parent in self._ensure_parent_directories(self.python):
-                command.extend(("--dir", parent))
-            command.extend(("--ro-bind", self.python, self.python))
-        command.extend(("--ro-bind", str(self.app_root), "/app"))
+        fixture_root = str(self.state_dir.parent)
+        for parent in self._ensure_parent_directories(fixture_root):
+            command.extend(("--dir", parent))
+        command.extend(("--dir", fixture_root))
+        runtime_files = list(self.runtime_files)
+        if not any(path.resolve() == Path(self.python) for path in runtime_files):
+            runtime_files.append(Path(self.python))
+        runtime_files = tuple(dict.fromkeys(runtime_files))
+        runtime_parents = dict.fromkeys(
+            parent
+            for runtime_file in runtime_files
+            for parent in self._ensure_parent_directories(str(runtime_file))
+        )
+        for parent in runtime_parents:
+            command.extend(("--dir", parent))
+        for runtime_file in runtime_files:
+            target = str(runtime_file)
+            command.extend(("--ro-bind", str(runtime_file), target))
+        command.extend(("--dir", "/app/oikos"))
+        for app_file in self.app_files:
+            command.extend((
+                "--ro-bind",
+                str(app_file),
+                f"/app/oikos/{app_file.name}",
+            ))
         command.extend(("--bind", str(self.state_dir), "/state"))
         command.extend(("--bind", str(self.runtime_dir), "/run/oikos"))
         command.extend((
-            "--chdir", "/state",
+            "--chdir", fixture_root,
             "--setenv", "HOME", "/state",
             "--setenv", "PYTHONPATH", "/app",
             "--setenv", "PYTHONDONTWRITEBYTECODE", "1",

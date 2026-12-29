@@ -2,6 +2,7 @@ import unittest
 import os
 import json
 import decimal
+import importlib.util
 import shutil
 import sqlite3
 import ssl
@@ -32,27 +33,28 @@ from oikos.data import load_frozen_dataset
 from oikos.public_policy import PublicPolicy, PublicRequest
 
 
-def _runtime_roots_from_paths(stdlib_paths, mapped_libraries):
-    roots = {
-        Path(path).resolve()
-        for path in stdlib_paths
-        if Path(path).is_dir()
-    }
-    for candidate in mapped_libraries:
-        path = Path(candidate)
-        if path.is_file():
-            roots.add(path.absolute().parent)
-    minimal_roots = []
-    for root in sorted(roots, key=lambda path: len(path.parts)):
-        if not any(root.is_relative_to(parent) for parent in minimal_roots):
-            minimal_roots.append(root)
-    return tuple(minimal_roots)
+_PROBE_APP_MODULES = (
+    "__init__.py",
+    "activation.py",
+    "broker.py",
+    "clock.py",
+    "data.py",
+    "domain.py",
+    "engine.py",
+    "ledger.py",
+    "paper.py",
+    "public_data.py",
+    "public_policy.py",
+    "report.py",
+    "sandbox_probe.py",
+    "strategy.py",
+)
 
 
-def _ldd_library_paths(executable):
+def _native_dependency_files(executable):
     ldd = shutil.which("ldd")
     if ldd is None:
-        return ()
+        raise FileNotFoundError("ldd is required to resolve the native runtime closure")
     completed = subprocess.run(
         [ldd, str(executable)],
         check=True,
@@ -60,85 +62,336 @@ def _ldd_library_paths(executable):
         capture_output=True,
         text=True,
     )
-    paths = []
+    paths = set()
     for line in completed.stdout.splitlines():
         fields = line.split()
         if "=>" in fields:
+            requested = fields[0]
             target_index = fields.index("=>") + 1
             if target_index >= len(fields):
                 continue
             candidate = fields[target_index]
+            if requested.startswith("/") and Path(requested).is_file():
+                paths.add(Path(requested).absolute())
         elif fields:
             candidate = fields[0]
         else:
             continue
         if candidate.startswith("/") and Path(candidate).is_file():
-            paths.append(Path(candidate))
-    return tuple(paths)
+            paths.add(Path(candidate).absolute())
+        elif candidate == "not":
+            raise RuntimeError(f"unresolved native dependency: {line}")
+    return tuple(sorted(paths, key=str))
 
 
-def _bubblewrap_runtime_roots():
+def _bubblewrap_runtime_files(app_root, python=sys.executable):
     stdlib_paths = tuple(
-        path for key in ("stdlib", "platstdlib")
+        Path(path).resolve()
+        for key in ("stdlib", "platstdlib")
         if (path := sysconfig.get_path(key)) is not None
+        and Path(path).is_dir()
     )
-    maps = Path("/proc/self/maps").read_text(encoding="ascii")
-    mapped_libraries = list(_ldd_library_paths(sys.executable))
-    for line in maps.splitlines():
-        fields = line.split(maxsplit=5)
-        if len(fields) < 6 or not fields[5].startswith("/"):
+    application_root = Path(app_root).resolve()
+    inventory = subprocess.run(
+        [
+            str(Path(python).resolve()),
+            "-I",
+            "-S",
+            "-c",
+            (
+                "import json, sys\n"
+                "import codecs, copy, math\n"
+                "codecs.lookup('idna')\n"
+                "sys.path.insert(0, sys.argv[1])\n"
+                "import oikos.sandbox_probe\n"
+                "print(json.dumps(sorted({"
+                "module.__file__ for module in sys.modules.values() "
+                "if getattr(module, '__file__', None)})))\n"
+            ),
+            str(application_root),
+        ],
+        check=True,
+        close_fds=True,
+        capture_output=True,
+        text=True,
+        env={"PYTHONDONTWRITEBYTECODE": "1"},
+    )
+    runtime_files = {
+        Path(source).absolute()
+        for source in json.loads(inventory.stdout)
+        if Path(source).is_file()
+        and not Path(source).resolve().is_relative_to(application_root)
+        and any(Path(source).resolve().is_relative_to(root) for root in stdlib_paths)
+    }
+    for encoding_module in (
+        "__init__.py",
+        "aliases.py",
+        "ascii.py",
+        "idna.py",
+        "utf_8.py",
+    ):
+        runtime_files.add(stdlib_paths[0] / "encodings" / encoding_module)
+    runtime_files.add(stdlib_paths[0] / "stringprep.py")
+    runtime_files.add(Path(python).resolve())
+    native_files = {
+        path for path in runtime_files
+        if path == Path(python).resolve() or ".so" in path.name
+    }
+    pending = list(native_files)
+    resolved_native = set()
+    while pending:
+        executable = pending.pop()
+        if executable in resolved_native:
             continue
-        mapped_libraries.append(fields[5].removesuffix(" (deleted)"))
-    return _runtime_roots_from_paths(stdlib_paths, mapped_libraries)
+        resolved_native.add(executable)
+        dependencies = _native_dependency_files(executable)
+        for dependency in dependencies:
+            if dependency not in runtime_files:
+                runtime_files.add(dependency)
+            if ".so" in dependency.name and dependency not in resolved_native:
+                pending.append(dependency)
+    return tuple(sorted({path.absolute() for path in runtime_files}, key=str))
+
+
+def _bubblewrap_preflight_command(bubblewrap, executable):
+    executable = Path(executable).resolve(strict=True)
+    dependencies = _native_dependency_files(executable)
+    files = tuple(dict.fromkeys((executable, *dependencies)))
+    command = [
+        str(bubblewrap),
+        "--die-with-parent",
+        "--new-session",
+        "--unshare-user",
+        "--unshare-net",
+        "--unshare-pid",
+        "--clearenv",
+    ]
+    parents = dict.fromkeys(
+        parent
+        for path in files
+        for parent in BubblewrapRunner._ensure_parent_directories(str(path))
+    )
+    for parent in parents:
+        command.extend(("--dir", parent))
+    for path in files:
+        command.extend(("--ro-bind", str(path), str(path)))
+    command.extend(("--", str(executable)))
+    return command
+
+
+def _bubblewrap_namespace_unavailable(stderr):
+    normalized = stderr.casefold()
+    namespace_failure = any(
+        marker in normalized
+        for marker in (
+            "setting up uid map: operation not permitted",
+            "creating new namespace: operation not permitted",
+            "unshare: operation not permitted",
+            "setting up uid map: permission denied",
+            "creating new namespace: permission denied",
+        )
+    )
+    if namespace_failure:
+        return stderr.strip()
+    return None
+
+
+def _create_positive_outside_fixture(root):
+    import socket
+
+    socket_path = root / "outside.sock"
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        listener.bind(str(socket_path))
+        listener.listen(1)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.connect(str(socket_path))
+            accepted, _ = listener.accept()
+            accepted.close()
+        marker_path = root / "host-secret-sentinel"
+        marker_path.write_text("synthetic marker", encoding="ascii")
+        if marker_path.read_text(encoding="ascii") != "synthetic marker":
+            raise AssertionError("host marker positive control failed")
+    except BaseException:
+        listener.close()
+        raise
+    return listener
 
 
 class ActivationProtocolTests(unittest.TestCase):
+    def _write_synthetic_probe_app(self, app_root):
+        package = app_root / "oikos"
+        package.mkdir(parents=True)
+        for module in _PROBE_APP_MODULES:
+            (package / module).write_text("# synthetic app module\n", encoding="ascii")
+        return package
+
     def _require_bubblewrap(self):
-        if shutil.which("bwrap") is None:
+        bubblewrap = shutil.which("bwrap")
+        if bubblewrap is None:
             self.skipTest("NOT_RUN: Bubblewrap executable is unavailable")
-        if not Path("/proc/self/maps").is_file():
-            self.skipTest("NOT_RUN: loaded-library map is unavailable")
         if shutil.which("ldd") is None:
-            self.skipTest("NOT_RUN: executable dependency resolver is unavailable")
+            self.fail("ldd is required to validate the Bubblewrap executable")
+        binary = Path("/bin/true").resolve()
+        command = _bubblewrap_preflight_command(bubblewrap, binary)
         try:
             capability = subprocess.run(
-                [
-                    shutil.which("bwrap"),
-                    "--unshare-user",
-                    "--unshare-net",
-                    "--unshare-pid",
-                    "--ro-bind",
-                    "/bin/true",
-                    "/bin/true",
-                    "--",
-                    "/bin/true",
-                ],
+                command,
                 check=False,
                 close_fds=True,
                 capture_output=True,
                 text=True,
                 timeout=5,
             )
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            self.skipTest(f"NOT_RUN: Bubblewrap cannot launch a probe: {type(exc).__name__}")
+        except OSError as exc:
+            self.fail(f"Bubblewrap preflight could not execute: {type(exc).__name__}: {exc}")
+        except subprocess.TimeoutExpired:
+            self.fail("Bubblewrap preflight timed out")
         if capability.returncode != 0:
-            reason = capability.stderr.strip().splitlines()
-            detail = reason[-1] if reason else f"exit {capability.returncode}"
-            self.skipTest(f"NOT_RUN: Bubblewrap cannot launch a probe: {detail}")
+            unavailable = _bubblewrap_namespace_unavailable(capability.stderr)
+            if unavailable is not None:
+                self.skipTest(f"NOT_RUN: namespace creation denied: {unavailable}")
+            self.fail(
+                "Bubblewrap preflight failed outside namespace creation: "
+                f"exit {capability.returncode}: {capability.stderr.strip()}"
+            )
 
-    def test_runtime_root_discovery_uses_declared_and_loaded_paths(self):
+    def test_runtime_file_manifest_excludes_unrelated_socket_and_marker(self):
+        import socket
+
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            stdlib = root / "an" / "arbitrary" / "stdlib"
-            library_dir = root / "different" / "native-libraries"
-            stdlib.mkdir(parents=True)
-            library_dir.mkdir(parents=True)
-            library = library_dir / "extension.so"
-            library.write_bytes(b"synthetic")
+            package = root / "oikos"
+            package.mkdir()
+            (package / "sandbox_probe.py").write_text("import json\n", encoding="ascii")
+            marker = package / "unapproved-marker"
+            marker.write_text("synthetic marker", encoding="ascii")
+            extra_socket_path = package / "unapproved.sock"
+            extra_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            extra_socket.bind(str(extra_socket_path))
+            try:
+                runtime_files = _bubblewrap_runtime_files(root)
+            finally:
+                extra_socket.close()
 
-            roots = _runtime_roots_from_paths((stdlib,), (library,))
+            self.assertIn(Path(sys.executable).resolve(), runtime_files)
+            self.assertTrue(all(path.is_file() for path in runtime_files))
+            self.assertIn(
+                Path(sysconfig.get_path("stdlib")).resolve() / "copy.py",
+                runtime_files,
+            )
+            self.assertEqual(len(runtime_files), len(set(runtime_files)))
+            self.assertNotIn(marker.absolute(), runtime_files)
+            self.assertNotIn(extra_socket_path.absolute(), runtime_files)
+            self.assertIn(
+                Path(sysconfig.get_path("stdlib")).resolve() / "encodings" / "ascii.py",
+                runtime_files,
+            )
+            self.assertIn(
+                Path(sysconfig.get_path("stdlib")).resolve() / "encodings" / "idna.py",
+                runtime_files,
+            )
+            self.assertIn(
+                Path(sysconfig.get_path("stdlib")).resolve() / "stringprep.py",
+                runtime_files,
+            )
+            if sys.version_info >= (3, 15):
+                math_integer = importlib.util.find_spec("_math_integer")
+                self.assertIsNotNone(math_integer)
+                self.assertIn(Path(math_integer.origin).absolute(), runtime_files)
 
-            self.assertEqual(set(roots), {stdlib.resolve(), library_dir.resolve()})
+    def test_bubblewrap_preflight_mounts_dynamic_executable_dependencies(self):
+        binary = Path("/bin/true").resolve()
+        dependencies = set(_native_dependency_files(binary))
+
+        command = _bubblewrap_preflight_command("/synthetic/bwrap", binary)
+
+        mounted_sources = {
+            command[index + 1]
+            for index, argument in enumerate(command[:-1])
+            if argument == "--ro-bind"
+        }
+        self.assertEqual(mounted_sources, {str(binary), *(str(path) for path in dependencies)})
+        self.assertEqual(command[-2:], ["--", str(binary)])
+
+    def test_bubblewrap_runner_creates_all_mount_parents_before_file_mounts(self):
+        with (tempfile.TemporaryDirectory() as directory,
+              tempfile.TemporaryDirectory() as app_directory,
+              tempfile.TemporaryDirectory() as runtime_directory):
+            root = Path(directory)
+            app_root = Path(app_directory)
+            self._write_synthetic_probe_app(app_root)
+            state = root / "state"
+            runtime = root / "runtime"
+            state.mkdir(mode=0o700)
+            runtime.mkdir(mode=0o700)
+            dependencies = tuple(
+                Path(runtime_directory) / name for name in ("a.py", "b.py")
+            )
+            for dependency in dependencies:
+                dependency.write_text("synthetic", encoding="ascii")
+            command = BubblewrapRunner(
+                "/usr/bin/bwrap",
+                "/usr/bin/python3",
+                app_root,
+                state,
+                runtime,
+                runtime_files=dependencies,
+            ).command()
+            first_bind = next(
+                index for index, argument in enumerate(command) if argument == "--ro-bind"
+            )
+            last_runtime_bind = max(
+                index
+                for index in range(len(command) - 2)
+                if command[index] == "--ro-bind"
+                and command[index + 1] in {str(path) for path in dependencies}
+            )
+
+            self.assertFalse("--dir" in command[first_bind:last_runtime_bind])
+
+    def test_bubblewrap_preflight_only_classifies_namespace_denial_as_not_run(self):
+        self.assertIsNotNone(
+            _bubblewrap_namespace_unavailable("bwrap: setting up uid map: Operation not permitted")
+        )
+        self.assertIsNone(
+            _bubblewrap_namespace_unavailable("bwrap: execvp /not-mounted: No such file")
+        )
+        self.assertIsNone(
+            _bubblewrap_namespace_unavailable("bwrap: execvp /bin/true: Permission denied")
+        )
+
+    def test_outside_fixture_positive_control_reaches_real_synthetic_targets(self):
+        with tempfile.TemporaryDirectory(prefix="oikos-bwrap-positive-") as directory:
+            root = Path(directory)
+
+            listener = _create_positive_outside_fixture(root)
+
+            self.assertTrue((root / "outside.sock").exists())
+            self.assertEqual(
+                (root / "host-secret-sentinel").read_text(encoding="ascii"),
+                "synthetic marker",
+            )
+            listener.close()
+
+    def test_probe_loads_state_policy_while_preserving_observation_working_directory(self):
+        policy = json.loads(
+            Path("tests/fixtures/policy.json").read_text(encoding="utf-8")
+        )
+        policy["max_age_seconds"] = 900
+        with tempfile.TemporaryDirectory(prefix="oikos-probe-policy-") as directory:
+            state = Path(directory) / "state"
+            state.mkdir()
+            policy_path = state / "policy.json"
+            policy_path.write_text(json.dumps(policy), encoding="utf-8")
+            original_cwd = Path.cwd()
+
+            result = sandbox_probe._load_sandbox_config(
+                policy_path, "sandbox-mock", "sandbox-mock-v1"
+            )
+
+            self.assertTrue(result.ok, result)
+            self.assertEqual(Path.cwd(), original_cwd)
 
     def test_operation_round_trips_only_typed_public_parameters(self):
         request = PublicRequest("candlestick", "btc_jpy", "20261229", "5min")
@@ -462,15 +715,18 @@ class ActivationProtocolTests(unittest.TestCase):
             state = root / "state"
             runtime = root / "runtime"
             app.mkdir()
+            self._write_synthetic_probe_app(app)
             state.mkdir(mode=0o700)
             runtime.mkdir(mode=0o700)
+            dependency = Path(python_directory) / "python-runtime"
+            dependency.write_bytes(b"synthetic runtime file")
             runner = BubblewrapRunner(
                 "/usr/bin/bwrap",
                 "/usr/bin/python3",
                 app,
                 state,
                 runtime,
-                runtime_roots=(Path(python_directory),),
+                runtime_files=(dependency,),
             )
 
             command = runner.command()
@@ -489,6 +745,8 @@ class ActivationProtocolTests(unittest.TestCase):
             self.assertEqual(
                 command[-3:], ["-I", "-S", "/app/oikos/sandbox_probe.py"]
             )
+            self.assertIn(str(root), command)
+            self.assertEqual(command[command.index("--chdir") + 1], str(root))
 
     def test_bubblewrap_probe_does_not_receive_host_fixture_path_as_argument(self):
         with (tempfile.TemporaryDirectory() as directory,
@@ -499,15 +757,18 @@ class ActivationProtocolTests(unittest.TestCase):
             state = root / "state"
             runtime = root / "runtime"
             app.mkdir()
+            self._write_synthetic_probe_app(app)
             state.mkdir(mode=0o700)
             runtime.mkdir(mode=0o700)
+            dependency = Path(python_directory) / "python-runtime"
+            dependency.write_bytes(b"synthetic runtime file")
             runner = BubblewrapRunner(
                 "/usr/bin/bwrap",
                 "/usr/bin/python3",
                 app,
                 state,
                 runtime,
-                runtime_roots=(Path(python_directory),),
+                runtime_files=(dependency,),
             )
 
             command = runner.command()
@@ -526,7 +787,7 @@ class ActivationProtocolTests(unittest.TestCase):
                     root / "app",
                     root / "state",
                     root / "runtime",
-                    runtime_roots=(Path("/"),),
+                    runtime_files=(Path("/"),),
                 )
 
     def test_bubblewrap_rejects_symlinked_broad_runtime_mount(self):
@@ -544,7 +805,7 @@ class ActivationProtocolTests(unittest.TestCase):
                     root / "app",
                     root / "state",
                     root / "runtime",
-                    runtime_roots=(broad_alias,),
+                    runtime_files=(broad_alias,),
                 )
 
     def test_bubblewrap_requires_private_state_and_socket_directories(self):
@@ -561,7 +822,7 @@ class ActivationProtocolTests(unittest.TestCase):
                     root / "app",
                     root / "state",
                     root / "runtime",
-                    runtime_roots=(),
+                    runtime_files=(),
                 )
 
     def test_bubblewrap_rejects_unapproved_state_marker(self):
@@ -581,7 +842,7 @@ class ActivationProtocolTests(unittest.TestCase):
                     app,
                     state,
                     runtime,
-                    runtime_roots=(),
+                    runtime_files=(),
                 )
 
     def test_bubblewrap_rejects_fixture_root_inside_a_mounted_runtime_root(self):
@@ -595,6 +856,8 @@ class ActivationProtocolTests(unittest.TestCase):
             state.mkdir(mode=0o700)
             runtime.mkdir(mode=0o700)
             runtime_root.mkdir()
+            dependency = runtime_root / "python-runtime"
+            dependency.write_bytes(b"synthetic runtime file")
 
             with self.assertRaises(ValueError):
                 BubblewrapRunner(
@@ -603,7 +866,7 @@ class ActivationProtocolTests(unittest.TestCase):
                     app,
                     state,
                     runtime,
-                    runtime_roots=(runtime_root,),
+                    runtime_files=(dependency,),
                 )
 
     def test_bubblewrap_rejects_unapproved_runtime_socket(self):
@@ -626,8 +889,119 @@ class ActivationProtocolTests(unittest.TestCase):
                         app,
                         state,
                         runtime,
-                        runtime_roots=(),
+                        runtime_files=(),
                     )
+            finally:
+                extra_socket.close()
+
+    def test_bubblewrap_app_mount_excludes_synthetic_marker_and_socket(self):
+        import socket
+
+        with (tempfile.TemporaryDirectory() as directory,
+              tempfile.TemporaryDirectory() as app_directory,
+              tempfile.TemporaryDirectory() as runtime_directory):
+            root = Path(directory)
+            app_root = Path(app_directory)
+            package = self._write_synthetic_probe_app(app_root)
+            state = root / "state"
+            runtime = root / "runtime"
+            state.mkdir(mode=0o700)
+            runtime.mkdir(mode=0o700)
+            marker = package / "unapproved-marker"
+            marker.write_text("synthetic marker", encoding="ascii")
+            extra_socket_path = package / "unapproved.sock"
+            extra_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            extra_socket.bind(str(extra_socket_path))
+            dependency = Path(runtime_directory) / "libpython.so"
+            dependency.write_bytes(b"synthetic runtime file")
+            try:
+                runner = BubblewrapRunner(
+                    "/usr/bin/bwrap",
+                    "/usr/bin/python3",
+                    app_root,
+                    state,
+                    runtime,
+                    runtime_files=(dependency,),
+                )
+                command = runner.command()
+                mounted_sources = {
+                    command[index + 1]
+                    for index, argument in enumerate(command[:-1])
+                    if argument == "--ro-bind"
+                }
+
+                self.assertNotIn(str(app_root), mounted_sources)
+                self.assertNotIn(str(marker), mounted_sources)
+                self.assertNotIn(str(extra_socket_path), mounted_sources)
+                self.assertIn(str(package / "sandbox_probe.py"), mounted_sources)
+            finally:
+                extra_socket.close()
+
+    def test_bubblewrap_rejects_duplicate_runtime_files(self):
+        with (tempfile.TemporaryDirectory() as directory,
+              tempfile.TemporaryDirectory() as app_directory,
+              tempfile.TemporaryDirectory() as runtime_directory):
+            root = Path(directory)
+            app_root = Path(app_directory)
+            self._write_synthetic_probe_app(app_root)
+            state = root / "state"
+            runtime = root / "runtime"
+            state.mkdir(mode=0o700)
+            runtime.mkdir(mode=0o700)
+            dependency = Path(runtime_directory) / "python-runtime"
+            dependency.write_bytes(b"synthetic runtime file")
+
+            with self.assertRaisesRegex(ValueError, "duplicates"):
+                BubblewrapRunner(
+                    "/usr/bin/bwrap",
+                    "/usr/bin/python3",
+                    app_root,
+                    state,
+                    runtime,
+                    runtime_files=(dependency, dependency),
+                )
+
+    def test_bubblewrap_runtime_mount_excludes_synthetic_marker_and_socket(self):
+        import socket
+
+        with (tempfile.TemporaryDirectory() as directory,
+              tempfile.TemporaryDirectory() as app_directory,
+              tempfile.TemporaryDirectory() as runtime_directory):
+            root = Path(directory)
+            app_root = Path(app_directory)
+            self._write_synthetic_probe_app(app_root)
+            state = root / "state"
+            runtime = root / "runtime"
+            state.mkdir(mode=0o700)
+            runtime.mkdir(mode=0o700)
+            runtime_root = Path(runtime_directory)
+            dependency = runtime_root / "libpython.so"
+            dependency.write_bytes(b"synthetic runtime file")
+            marker = runtime_root / "unapproved-marker"
+            marker.write_text("synthetic marker", encoding="ascii")
+            extra_socket_path = runtime_root / "unapproved.sock"
+            extra_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            extra_socket.bind(str(extra_socket_path))
+            try:
+                runner = BubblewrapRunner(
+                    "/usr/bin/bwrap",
+                    "/usr/bin/python3",
+                    app_root,
+                    state,
+                    runtime,
+                    runtime_files=(dependency,),
+                )
+                command = runner.command()
+                mounted_sources = {
+                    command[index + 1]
+                    for index, argument in enumerate(command[:-1])
+                    if argument == "--ro-bind"
+                }
+
+                self.assertIn(str(dependency), mounted_sources)
+                self.assertNotIn(str(runtime_root), mounted_sources)
+                self.assertNotIn(str(marker), mounted_sources)
+                self.assertNotIn(str(extra_socket_path), mounted_sources)
             finally:
                 extra_socket.close()
 
@@ -641,6 +1015,14 @@ class ActivationProtocolTests(unittest.TestCase):
             runtime = root / "runtime"
             state.mkdir(mode=0o700)
             runtime.mkdir(mode=0o700)
+            runner = BubblewrapRunner(
+                shutil.which("bwrap"),
+                sys.executable,
+                Path.cwd(),
+                state,
+                runtime,
+                runtime_files=_bubblewrap_runtime_files(Path.cwd()),
+            )
             host_listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             host_listener.bind(("127.0.0.1", 0))
             host_listener.listen(1)
@@ -673,6 +1055,29 @@ class ActivationProtocolTests(unittest.TestCase):
 
             dns_thread = threading.Thread(target=answer_dns_probe)
             dns_thread.start()
+            outside_socket = None
+            broker = None
+            thread = None
+            broker_closing = threading.Event()
+            broker_errors = []
+
+            def cleanup_probe_resources():
+                dns_stop.set()
+                dns_listener.close()
+                dns_thread.join(timeout=2)
+                if outside_socket is not None:
+                    outside_socket.close()
+                host_listener.close()
+                ipv6_listener.close()
+                if broker is not None:
+                    broker_closing.set()
+                    broker.close()
+                if thread is not None:
+                    thread.join(timeout=6)
+
+            self.addCleanup(cleanup_probe_resources)
+            outside_socket = _create_positive_outside_fixture(root)
+
             def assert_dns_listener_responds():
                 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as host_dns_client:
                     host_dns_client.settimeout(1)
@@ -705,30 +1110,25 @@ class ActivationProtocolTests(unittest.TestCase):
                 max_requests=1,
             )
             broker.open()
-            thread = threading.Thread(target=broker.serve_one)
-            thread.start()
-            runner = BubblewrapRunner(
-                shutil.which("bwrap"),
-                sys.executable,
-                Path.cwd(),
-                state,
-                runtime,
-                runtime_roots=_bubblewrap_runtime_roots(),
-            )
 
-            try:
-                assert_dns_listener_responds()
-                result = runner.run_probe(timeout_seconds=10)
-                assert_dns_listener_responds()
-            finally:
-                dns_stop.set()
-                dns_listener.close()
-                dns_thread.join(timeout=2)
-                host_listener.close()
-                ipv6_listener.close()
-                broker.close()
-                thread.join(timeout=6)
+            def serve_one():
+                try:
+                    broker.serve_one()
+                except (OSError, RuntimeError, TimeoutError) as exc:
+                    if not broker_closing.is_set():
+                        broker_errors.append(exc)
+
+            thread = threading.Thread(target=serve_one)
+            thread.start()
+
+            assert_dns_listener_responds()
+            result = runner.run_probe(timeout_seconds=10)
+            assert_dns_listener_responds()
+            broker_closing.set()
+            broker.close()
+            thread.join(timeout=6)
             self.assertFalse(thread.is_alive())
+            self.assertEqual(broker_errors, [])
             self.assertEqual(result.returncode, 0, result.stderr)
             probe = json.loads(result.stdout)
             host_namespace = os.readlink("/proc/self/ns/net")
@@ -795,7 +1195,27 @@ class ActivationProtocolTests(unittest.TestCase):
                 max_requests=len(events),
             )
             broker.open()
-            thread = threading.Thread(target=broker.serve_requests, args=(len(events),))
+
+            thread = None
+            broker_closing = threading.Event()
+            broker_errors = []
+
+            def cleanup_broker():
+                broker_closing.set()
+                broker.close()
+                if thread is not None:
+                    thread.join(timeout=6)
+
+            self.addCleanup(cleanup_broker)
+
+            def serve_requests():
+                try:
+                    broker.serve_requests(len(events))
+                except (OSError, RuntimeError, TimeoutError) as exc:
+                    if not broker_closing.is_set():
+                        broker_errors.append(exc)
+
+            thread = threading.Thread(target=serve_requests)
             thread.start()
             runner = BubblewrapRunner(
                 shutil.which("bwrap"),
@@ -803,14 +1223,14 @@ class ActivationProtocolTests(unittest.TestCase):
                 Path.cwd(),
                 state,
                 runtime,
-                runtime_roots=_bubblewrap_runtime_roots(),
+                runtime_files=_bubblewrap_runtime_files(Path.cwd()),
             )
-
             result = runner.run_probe(timeout_seconds=10)
-
-            thread.join(timeout=6)
+            broker_closing.set()
             broker.close()
+            thread.join(timeout=6)
             self.assertFalse(thread.is_alive())
+            self.assertEqual(broker_errors, [])
             self.assertEqual(result.returncode, 0, result.stderr)
             output = json.loads(result.stdout)
             self.assertTrue(output["forward_ok"], output)
