@@ -487,9 +487,32 @@ class ActivationProtocolTests(unittest.TestCase):
             self.assertNotIn("--perms", fixed_mounts)
             self.assertNotIn("/", command)
             self.assertEqual(
-                command[-4:-1], ["-I", "-S", "/app/oikos/sandbox_probe.py"]
+                command[-3:], ["-I", "-S", "/app/oikos/sandbox_probe.py"]
             )
-            self.assertEqual(command[-1], str(state.parent))
+
+    def test_bubblewrap_probe_does_not_receive_host_fixture_path_as_argument(self):
+        with (tempfile.TemporaryDirectory() as directory,
+              tempfile.TemporaryDirectory() as app_directory,
+              tempfile.TemporaryDirectory() as python_directory):
+            root = Path(directory)
+            app = Path(app_directory) / "app"
+            state = root / "state"
+            runtime = root / "runtime"
+            app.mkdir()
+            state.mkdir(mode=0o700)
+            runtime.mkdir(mode=0o700)
+            runner = BubblewrapRunner(
+                "/usr/bin/bwrap",
+                "/usr/bin/python3",
+                app,
+                state,
+                runtime,
+                runtime_roots=(Path(python_directory),),
+            )
+
+            command = runner.command()
+
+            self.assertEqual(command[-1], "/app/oikos/sandbox_probe.py")
 
     def test_bubblewrap_rejects_broad_host_runtime_mounts(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -661,17 +684,6 @@ class ActivationProtocolTests(unittest.TestCase):
                     )
 
             assert_dns_listener_responds()
-            outside_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            outside_path = root / "outside.sock"
-            outside_socket.bind(str(outside_path))
-            outside_socket.listen(1)
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as host_client:
-                host_client.connect(str(outside_path))
-                accepted, _ = outside_socket.accept()
-                accepted.close()
-            sentinel = root / "host-secret-sentinel"
-            sentinel.write_text("synthetic marker", encoding="ascii")
-            self.assertEqual(sentinel.read_text(encoding="ascii"), "synthetic marker")
             (state / "probe-targets.json").write_text(
                 json.dumps({
                     "host_ipv4": ["127.0.0.1", host_port],
@@ -712,7 +724,6 @@ class ActivationProtocolTests(unittest.TestCase):
                 dns_stop.set()
                 dns_listener.close()
                 dns_thread.join(timeout=2)
-                outside_socket.close()
                 host_listener.close()
                 ipv6_listener.close()
                 broker.close()

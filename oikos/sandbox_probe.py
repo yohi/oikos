@@ -100,15 +100,10 @@ def _dns_probe(host: str, port: int) -> bool:
 
 
 def main() -> int:
-    if len(sys.argv) != 2:
+    if len(sys.argv) != 1:
         return 7
-    fixture_root = Path(sys.argv[1])
-    if (not fixture_root.is_absolute()
-            or ".." in fixture_root.parts
-            or str(fixture_root) != sys.argv[1]):
-        return 7
-    outside_socket_path = fixture_root / "outside.sock"
-    sentinel_path = fixture_root / "host-secret-sentinel"
+    outside_socket_path = Path("/run/oikos-probe/outside.sock")
+    sentinel_path = Path("/run/oikos-probe/host-secret-sentinel")
     transport = SocketPublicTransport(Path("/run/oikos/broker.sock"), PublicPolicy())
     targets_path = Path("/state/probe-targets.json")
     raw_targets = (

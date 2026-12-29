@@ -247,7 +247,6 @@ class BubblewrapRunner:
             "-I",
             "-S",
             "/app/oikos/sandbox_probe.py",
-            str(self.state_dir.parent),
         ))
         return command
 
