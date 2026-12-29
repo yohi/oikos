@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import ipaddress
 import os
 import socket
 import sys
 from pathlib import Path
+from pathlib import PurePosixPath
 
 sys.path.insert(0, "/app")
 
@@ -19,6 +21,62 @@ from oikos.paper import PaperLoop
 from oikos.public_data import PublicDataAdapter
 from oikos.public_policy import PublicPolicy, PublicRequest
 from oikos.report import build
+
+
+_PROBE_TARGET_FIELDS = frozenset({
+    "host_ipv4",
+    "host_ipv6",
+    "dns_listener",
+    "outside_socket",
+    "sentinel",
+    "max_polls",
+})
+_HOST_PATH_PREFIX = PurePosixPath("/tmp/opencode")
+
+
+def _parse_probe_targets(raw: object) -> dict[str, object] | None:
+    if not isinstance(raw, dict) or not set(raw).issubset(_PROBE_TARGET_FIELDS):
+        return None
+    result: dict[str, object] = {}
+    for field, family in (
+        ("host_ipv4", 4),
+        ("host_ipv6", 6),
+        ("dns_listener", 4),
+    ):
+        if field not in raw:
+            continue
+        endpoint = raw[field]
+        if (not isinstance(endpoint, list) or len(endpoint) != 2
+                or not isinstance(endpoint[0], str)
+                or isinstance(endpoint[1], bool) or not isinstance(endpoint[1], int)
+                or not 1 <= endpoint[1] <= 65535):
+            return None
+        try:
+            address = ipaddress.ip_address(endpoint[0])
+        except ValueError:
+            return None
+        if address.version != family or not address.is_loopback:
+            return None
+        result[field] = [str(address), endpoint[1]]
+    for field in ("outside_socket", "sentinel"):
+        if field not in raw:
+            continue
+        value = raw[field]
+        if not isinstance(value, str):
+            return None
+        path = PurePosixPath(value)
+        if (not path.is_absolute() or ".." in path.parts
+                or path == _HOST_PATH_PREFIX
+                or not path.is_relative_to(_HOST_PATH_PREFIX)
+                or str(path) != value):
+            return None
+        result[field] = value
+    if "max_polls" in raw:
+        max_polls = raw["max_polls"]
+        if isinstance(max_polls, bool) or not isinstance(max_polls, int) or not 1 <= max_polls <= 1000:
+            return None
+        result["max_polls"] = max_polls
+    return result
 
 
 def _interfaces(path: str) -> list[str]:
@@ -61,10 +119,13 @@ def _dns_probe(host: str, port: int) -> bool:
 def main() -> int:
     transport = SocketPublicTransport(Path("/run/oikos/broker.sock"), PublicPolicy())
     targets_path = Path("/state/probe-targets.json")
-    targets = (
+    raw_targets = (
         json.loads(targets_path.read_text(encoding="utf-8"))
         if targets_path.exists() else {}
     )
+    targets = _parse_probe_targets(raw_targets)
+    if targets is None:
+        return 6
     forward_ok = None
     replay_matches = None
     fill_counts: dict[str, int] = {}

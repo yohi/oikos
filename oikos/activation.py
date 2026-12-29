@@ -197,6 +197,8 @@ class BubblewrapRunner:
             "/proc",
             "--dev",
             "/dev",
+            "--perms",
+            "0700",
             "--tmpfs",
             "/tmp",
         ]

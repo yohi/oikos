@@ -25,6 +25,7 @@ from oikos.activation import (
     decode_operation,
     encode_operation,
 )
+from oikos import sandbox_probe
 from oikos.domain import Result
 from oikos.data import load_frozen_dataset
 from oikos.public_policy import PublicPolicy, PublicRequest
@@ -67,6 +68,42 @@ class ActivationProtocolTests(unittest.TestCase):
 
         self.assertEqual(decode_operation(encode_operation("req-1", request)),
                          ("req-1", request))
+
+    def test_probe_targets_reject_non_loopback_and_unapproved_paths(self):
+        self.assertTrue(hasattr(sandbox_probe, "_parse_probe_targets"))
+        parse_probe_targets = sandbox_probe._parse_probe_targets
+        invalid_targets = (
+            {
+                "host_ipv4": ["192.0.2.1", 443],
+            },
+            {
+                "outside_socket": "/state/broker.sock",
+            },
+            {
+                "sentinel": "/etc/passwd",
+            },
+            {
+                "host_ipv4": ["127.0.0.1", True],
+            },
+        )
+
+        for targets in invalid_targets:
+            with self.subTest(targets=targets):
+                self.assertIsNone(parse_probe_targets(targets))
+
+    def test_probe_targets_accept_only_sandbox_inaccessible_host_paths(self):
+        self.assertTrue(hasattr(sandbox_probe, "_parse_probe_targets"))
+        parse_probe_targets = sandbox_probe._parse_probe_targets
+        targets = {
+            "host_ipv4": ["127.0.0.1", 12345],
+            "host_ipv6": ["::1", 23456],
+            "dns_listener": ["127.0.0.1", 34567],
+            "outside_socket": "/tmp/opencode/probe/outside.sock",
+            "sentinel": "/tmp/opencode/probe/sentinel",
+            "max_polls": 3,
+        }
+
+        self.assertEqual(parse_probe_targets(targets), targets)
 
     def test_operation_rejects_unknown_fields_and_invalid_types(self):
         invalid = (
@@ -366,6 +403,8 @@ class ActivationProtocolTests(unittest.TestCase):
             self.assertIn("ALL", command)
             self.assertIn("--ro-bind", command)
             self.assertIn("--bind", command)
+            tmpfs_index = command.index("--tmpfs")
+            self.assertEqual(command[tmpfs_index - 2:tmpfs_index], ["--perms", "0700"])
             self.assertNotIn("/", command)
             self.assertEqual(command[-3:], ["-I", "-S", "/app/oikos/sandbox_probe.py"])
 
