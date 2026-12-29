@@ -8,6 +8,7 @@ from pathlib import Path
 
 from oikos.data import load_config, load_frozen_dataset, save_frozen_dataset
 from oikos.domain import Group, Mode, Result, RuntimeState
+from oikos.activation import StorageGuard, StorageLimits
 from oikos.engine import Engine
 from oikos.ledger import Ledger
 from oikos.paper import PaperLoop
@@ -145,6 +146,30 @@ class PaperLoopTests(unittest.TestCase):
             ledger.checkpoint("variable-updates", Group.CASH),
             self._retime_events(FIXTURE.events, 30)[-1].id,
         )
+        ledger.close()
+
+    def test_storage_guard_blocks_poll_before_transport(self):
+        engine, ledger = self._engine(
+            "storage-block", self.directory / "storage-block.sqlite3"
+        )
+        adapter = PublicDataAdapter(
+            PublicPolicy(), FixtureTransport(FIXTURE.events), offline_fixture=True
+        )
+        loop = PaperLoop(
+            engine,
+            adapter,
+            max_polls=1,
+            storage_guard=StorageGuard(
+                StorageLimits(minimum_available_bytes=10**100,
+                              maximum_run_storage_bytes=1024**3)
+            ),
+        )
+
+        result = loop.poll_once()
+
+        self.assertEqual(result.code, "STORAGE_GUARD")
+        self.assertEqual(adapter.transport.calls, 0)
+        self.assertEqual(ledger.state("storage-block"), RuntimeState.HALTED_DATA)
         ledger.close()
 
     def test_forward_halts_when_update_gap_exceeds_max_gap(self):
