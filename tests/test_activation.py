@@ -226,6 +226,16 @@ class ActivationProtocolTests(unittest.TestCase):
             (package / module).write_text("# synthetic app module\n", encoding="ascii")
         return package
 
+    def _write_synthetic_runner_executables(self):
+        directory = tempfile.TemporaryDirectory(prefix="oikos-runner-executables-")
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        executables = (root / "bwrap", root / "python")
+        for executable in executables:
+            executable.write_text("# synthetic executable\n", encoding="ascii")
+            executable.chmod(0o700)
+        return tuple(str(executable) for executable in executables)
+
     def _require_bubblewrap(self):
         bubblewrap = shutil.which("bwrap")
         if bubblewrap is None:
@@ -330,9 +340,10 @@ class ActivationProtocolTests(unittest.TestCase):
             )
             for dependency in dependencies:
                 dependency.write_text("synthetic", encoding="ascii")
+            bwrap, python = self._write_synthetic_runner_executables()
             command = BubblewrapRunner(
-                "/usr/bin/bwrap",
-                "/usr/bin/python3",
+                bwrap,
+                python,
                 app_root,
                 state,
                 runtime,
@@ -720,9 +731,10 @@ class ActivationProtocolTests(unittest.TestCase):
             runtime.mkdir(mode=0o700)
             dependency = Path(python_directory) / "python-runtime"
             dependency.write_bytes(b"synthetic runtime file")
+            bwrap, python = self._write_synthetic_runner_executables()
             runner = BubblewrapRunner(
-                "/usr/bin/bwrap",
-                "/usr/bin/python3",
+                bwrap,
+                python,
                 app,
                 state,
                 runtime,
@@ -762,9 +774,10 @@ class ActivationProtocolTests(unittest.TestCase):
             runtime.mkdir(mode=0o700)
             dependency = Path(python_directory) / "python-runtime"
             dependency.write_bytes(b"synthetic runtime file")
+            bwrap, python = self._write_synthetic_runner_executables()
             runner = BubblewrapRunner(
-                "/usr/bin/bwrap",
-                "/usr/bin/python3",
+                bwrap,
+                python,
                 app,
                 state,
                 runtime,
@@ -780,10 +793,11 @@ class ActivationProtocolTests(unittest.TestCase):
             root = Path(directory)
             for name in ("app", "state", "runtime"):
                 (root / name).mkdir(mode=0o700)
+            bwrap, python = self._write_synthetic_runner_executables()
             with self.assertRaises(ValueError):
                 BubblewrapRunner(
-                    "/usr/bin/bwrap",
-                    "/usr/bin/python3",
+                    bwrap,
+                    python,
                     root / "app",
                     root / "state",
                     root / "runtime",
@@ -797,11 +811,12 @@ class ActivationProtocolTests(unittest.TestCase):
                 (root / name).mkdir(mode=0o700)
             broad_alias = root / "broad-runtime"
             broad_alias.symlink_to("/")
+            bwrap, python = self._write_synthetic_runner_executables()
 
             with self.assertRaises(ValueError):
                 BubblewrapRunner(
-                    "/usr/bin/bwrap",
-                    "/usr/bin/python3",
+                    bwrap,
+                    python,
                     root / "app",
                     root / "state",
                     root / "runtime",
@@ -814,11 +829,12 @@ class ActivationProtocolTests(unittest.TestCase):
             for name in ("app", "state", "runtime"):
                 (root / name).mkdir(mode=0o700)
             (root / "runtime").chmod(0o755)
+            bwrap, python = self._write_synthetic_runner_executables()
 
             with self.assertRaises(PermissionError):
                 BubblewrapRunner(
-                    "/usr/bin/bwrap",
-                    "/usr/bin/python3",
+                    bwrap,
+                    python,
                     root / "app",
                     root / "state",
                     root / "runtime",
@@ -826,19 +842,33 @@ class ActivationProtocolTests(unittest.TestCase):
                 )
 
     def test_bubblewrap_rejects_unapproved_state_marker(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with (tempfile.TemporaryDirectory() as directory,
+              tempfile.TemporaryDirectory() as app_directory):
             root = Path(directory)
-            app = root / "app"
+            app = Path(app_directory)
+            self._write_synthetic_probe_app(app)
             state = root / "state"
             runtime = root / "runtime"
-            for path in (app, state, runtime):
+            for path in (state, runtime):
                 path.mkdir(mode=0o700)
+            bwrap, python = self._write_synthetic_runner_executables()
+            positive_control = BubblewrapRunner(
+                bwrap,
+                python,
+                app,
+                state,
+                runtime,
+                runtime_files=(),
+            )
+            self.assertIn("--unshare-net", positive_control.command())
             (state / "unexpected-marker").write_text("synthetic", encoding="ascii")
 
-            with self.assertRaises(ValueError):
+            with self.assertRaisesRegex(
+                ValueError, "sandbox state contains an unapproved fixture entry"
+            ):
                 BubblewrapRunner(
-                    "/usr/bin/bwrap",
-                    "/usr/bin/python3",
+                    bwrap,
+                    python,
                     app,
                     state,
                     runtime,
@@ -858,11 +888,12 @@ class ActivationProtocolTests(unittest.TestCase):
             runtime_root.mkdir()
             dependency = runtime_root / "python-runtime"
             dependency.write_bytes(b"synthetic runtime file")
+            bwrap, python = self._write_synthetic_runner_executables()
 
             with self.assertRaises(ValueError):
                 BubblewrapRunner(
-                    "/usr/bin/bwrap",
-                    "/usr/bin/python3",
+                    bwrap,
+                    python,
                     app,
                     state,
                     runtime,
@@ -872,20 +903,35 @@ class ActivationProtocolTests(unittest.TestCase):
     def test_bubblewrap_rejects_unapproved_runtime_socket(self):
         import socket
 
-        with tempfile.TemporaryDirectory() as directory:
+        with (tempfile.TemporaryDirectory() as directory,
+              tempfile.TemporaryDirectory() as app_directory):
             root = Path(directory)
-            app = root / "app"
+            app = Path(app_directory)
+            self._write_synthetic_probe_app(app)
             state = root / "state"
             runtime = root / "runtime"
-            for path in (app, state, runtime):
+            for path in (state, runtime):
                 path.mkdir(mode=0o700)
+            bwrap, python = self._write_synthetic_runner_executables()
+            positive_control = BubblewrapRunner(
+                bwrap,
+                python,
+                app,
+                state,
+                runtime,
+                runtime_files=(),
+            )
+            self.assertIn("--unshare-net", positive_control.command())
             extra_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             extra_socket.bind(str(runtime / "unexpected.sock"))
+            Path(runtime / "unexpected.sock").chmod(0o600)
             try:
-                with self.assertRaises(ValueError):
+                with self.assertRaisesRegex(
+                    ValueError, "sandbox runtime contains an unapproved fixture entry"
+                ):
                     BubblewrapRunner(
-                        "/usr/bin/bwrap",
-                        "/usr/bin/python3",
+                        bwrap,
+                        python,
                         app,
                         state,
                         runtime,
@@ -914,10 +960,11 @@ class ActivationProtocolTests(unittest.TestCase):
             extra_socket.bind(str(extra_socket_path))
             dependency = Path(runtime_directory) / "libpython.so"
             dependency.write_bytes(b"synthetic runtime file")
+            bwrap, python = self._write_synthetic_runner_executables()
             try:
                 runner = BubblewrapRunner(
-                    "/usr/bin/bwrap",
-                    "/usr/bin/python3",
+                    bwrap,
+                    python,
                     app_root,
                     state,
                     runtime,
@@ -950,11 +997,12 @@ class ActivationProtocolTests(unittest.TestCase):
             runtime.mkdir(mode=0o700)
             dependency = Path(runtime_directory) / "python-runtime"
             dependency.write_bytes(b"synthetic runtime file")
+            bwrap, python = self._write_synthetic_runner_executables()
 
             with self.assertRaisesRegex(ValueError, "duplicates"):
                 BubblewrapRunner(
-                    "/usr/bin/bwrap",
-                    "/usr/bin/python3",
+                    bwrap,
+                    python,
                     app_root,
                     state,
                     runtime,
@@ -982,10 +1030,11 @@ class ActivationProtocolTests(unittest.TestCase):
             extra_socket_path = runtime_root / "unapproved.sock"
             extra_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             extra_socket.bind(str(extra_socket_path))
+            bwrap, python = self._write_synthetic_runner_executables()
             try:
                 runner = BubblewrapRunner(
-                    "/usr/bin/bwrap",
-                    "/usr/bin/python3",
+                    bwrap,
+                    python,
                     app_root,
                     state,
                     runtime,
@@ -1015,14 +1064,6 @@ class ActivationProtocolTests(unittest.TestCase):
             runtime = root / "runtime"
             state.mkdir(mode=0o700)
             runtime.mkdir(mode=0o700)
-            runner = BubblewrapRunner(
-                shutil.which("bwrap"),
-                sys.executable,
-                Path.cwd(),
-                state,
-                runtime,
-                runtime_files=_bubblewrap_runtime_files(Path.cwd()),
-            )
             host_listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             host_listener.bind(("127.0.0.1", 0))
             host_listener.listen(1)
@@ -1110,6 +1151,14 @@ class ActivationProtocolTests(unittest.TestCase):
                 max_requests=1,
             )
             broker.open()
+            runner = BubblewrapRunner(
+                shutil.which("bwrap"),
+                sys.executable,
+                Path.cwd(),
+                state,
+                runtime,
+                runtime_files=_bubblewrap_runtime_files(Path.cwd()),
+            )
 
             def serve_one():
                 try:
