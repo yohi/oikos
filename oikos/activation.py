@@ -197,10 +197,6 @@ class BubblewrapRunner:
             "/proc",
             "--dev",
             "/dev",
-            "--perms",
-            "0700",
-            "--dir",
-            "/tmp",
         ]
         for path in ("/app", "/state", "/run", "/run/oikos"):
             command.extend(("--dir", path))

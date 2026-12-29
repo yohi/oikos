@@ -406,12 +406,10 @@ class ActivationProtocolTests(unittest.TestCase):
             self.assertIn("ALL", command)
             self.assertIn("--ro-bind", command)
             self.assertIn("--bind", command)
-            perms_index = command.index("--perms")
-            self.assertEqual(
-                command[perms_index + 1:perms_index + 4],
-                ["0700", "--dir", "/tmp"],
-            )
             self.assertNotIn("--tmpfs", command)
+            fixed_mounts = command[command.index("--clearenv"):command.index("--dir")]
+            self.assertNotIn("/tmp", fixed_mounts)
+            self.assertNotIn("--perms", fixed_mounts)
             self.assertNotIn("/", command)
             self.assertEqual(command[-3:], ["-I", "-S", "/app/oikos/sandbox_probe.py"])
 
