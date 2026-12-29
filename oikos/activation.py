@@ -260,8 +260,7 @@ class BubblewrapRunner:
             command.extend(("--dir", parent))
         command.extend(("--dir", fixture_root))
         runtime_files = list(self.runtime_files)
-        if not any(path.resolve() == Path(self.python) for path in runtime_files):
-            runtime_files.append(Path(self.python))
+        runtime_files.append(Path(self.python))
         runtime_files = tuple(dict.fromkeys(runtime_files))
         runtime_parents = dict.fromkeys(
             parent

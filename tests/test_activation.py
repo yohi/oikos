@@ -395,6 +395,38 @@ class ActivationProtocolTests(unittest.TestCase):
 
             self.assertFalse("--dir" in command[first_bind:last_runtime_bind])
 
+    def test_bubblewrap_runner_mounts_resolved_python_when_runtime_file_is_symlink(self):
+        with (tempfile.TemporaryDirectory() as directory,
+              tempfile.TemporaryDirectory() as app_directory):
+            root = Path(directory)
+            app_root = Path(app_directory)
+            self._write_synthetic_probe_app(app_root)
+            state = root / "state"
+            runtime = root / "runtime"
+            state.mkdir(mode=0o700)
+            runtime.mkdir(mode=0o700)
+            bwrap, python = self._write_synthetic_runner_executables()
+            python_path = Path(python)
+            python_alias = root / "python-alias"
+            python_alias.symlink_to(python_path)
+
+            command = BubblewrapRunner(
+                bwrap,
+                str(python_alias),
+                app_root,
+                state,
+                runtime,
+                runtime_files=(python_alias,),
+            ).command()
+
+            mounted_pairs = {
+                (command[index + 1], command[index + 2])
+                for index, argument in enumerate(command[:-2])
+                if argument == "--ro-bind"
+            }
+            self.assertIn((str(python_path), str(python_path)), mounted_pairs)
+            self.assertEqual(command[-4], str(python_path))
+
     def test_bubblewrap_preflight_only_classifies_namespace_denial_as_not_run(self):
         self.assertIsNotNone(
             _bubblewrap_namespace_unavailable("bwrap: setting up uid map: Operation not permitted")
