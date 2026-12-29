@@ -80,6 +80,9 @@ class ActivationProtocolTests(unittest.TestCase):
                 "outside_socket": "/state/broker.sock",
             },
             {
+                "outside_socket": "/tmp/opencode/probe/outside.sock",
+            },
+            {
                 "sentinel": "/etc/passwd",
             },
             {
@@ -98,8 +101,8 @@ class ActivationProtocolTests(unittest.TestCase):
             "host_ipv4": ["127.0.0.1", 12345],
             "host_ipv6": ["::1", 23456],
             "dns_listener": ["127.0.0.1", 34567],
-            "outside_socket": "/tmp/opencode/probe/outside.sock",
-            "sentinel": "/tmp/opencode/probe/sentinel",
+            "outside_socket": "/run/oikos-probe/outside.sock",
+            "sentinel": "/run/oikos-probe/sentinel",
             "max_polls": 3,
         }
 
@@ -403,8 +406,12 @@ class ActivationProtocolTests(unittest.TestCase):
             self.assertIn("ALL", command)
             self.assertIn("--ro-bind", command)
             self.assertIn("--bind", command)
-            tmpfs_index = command.index("--tmpfs")
-            self.assertEqual(command[tmpfs_index - 2:tmpfs_index], ["--perms", "0700"])
+            perms_index = command.index("--perms")
+            self.assertEqual(
+                command[perms_index + 1:perms_index + 4],
+                ["0700", "--dir", "/tmp"],
+            )
+            self.assertNotIn("--tmpfs", command)
             self.assertNotIn("/", command)
             self.assertEqual(command[-3:], ["-I", "-S", "/app/oikos/sandbox_probe.py"])
 
@@ -501,18 +508,13 @@ class ActivationProtocolTests(unittest.TestCase):
                 host_dns_client.sendto(b"oikos-local-dns-probe", dns_listener.getsockname())
                 self.assertEqual(host_dns_client.recvfrom(512)[0], b"local-dns-listener-ready")
             dns_thread.join(timeout=1)
-            outside_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            outside_path = root / "outside.sock"
-            outside_socket.bind(str(outside_path))
-            sentinel = root / "host-secret-sentinel"
-            sentinel.write_text("must-not-be-visible", encoding="ascii")
             (state / "probe-targets.json").write_text(
                 json.dumps({
                     "host_ipv4": ["127.0.0.1", host_port],
                     "host_ipv6": ["::1", ipv6_port],
                     "dns_listener": ["127.0.0.1", dns_port],
-                    "outside_socket": str(outside_path),
-                    "sentinel": str(sentinel),
+                    "outside_socket": "/run/oikos-probe/outside.sock",
+                    "sentinel": "/run/oikos-probe/sentinel",
                 }),
                 encoding="utf-8",
             )
@@ -543,7 +545,6 @@ class ActivationProtocolTests(unittest.TestCase):
             result = runner.run_probe(timeout_seconds=10)
 
             broker.close()
-            outside_socket.close()
             host_listener.close()
             ipv6_listener.close()
             dns_listener.close()

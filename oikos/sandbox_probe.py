@@ -31,7 +31,7 @@ _PROBE_TARGET_FIELDS = frozenset({
     "sentinel",
     "max_polls",
 })
-_HOST_PATH_PREFIX = PurePosixPath("/tmp/opencode")
+_HOST_PATH_PREFIX = PurePosixPath("/run/oikos-probe")
 
 
 def _parse_probe_targets(raw: object) -> dict[str, object] | None:

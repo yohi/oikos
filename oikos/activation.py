@@ -199,7 +199,7 @@ class BubblewrapRunner:
             "/dev",
             "--perms",
             "0700",
-            "--tmpfs",
+            "--dir",
             "/tmp",
         ]
         for path in ("/app", "/state", "/run", "/run/oikos"):
