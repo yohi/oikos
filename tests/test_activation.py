@@ -236,6 +236,40 @@ class ActivationProtocolTests(unittest.TestCase):
             executable.chmod(0o700)
         return tuple(str(executable) for executable in executables)
 
+    def _new_synthetic_runner_fixture(self):
+        fixture_directory = tempfile.TemporaryDirectory(prefix="oikos-runner-state-")
+        app_directory = tempfile.TemporaryDirectory(prefix="oikos-runner-app-")
+        dependency_directory = tempfile.TemporaryDirectory(
+            prefix="oikos-runner-dependencies-"
+        )
+        for directory in (fixture_directory, app_directory, dependency_directory):
+            self.addCleanup(directory.cleanup)
+
+        root = Path(fixture_directory.name)
+        app = Path(app_directory.name) / "app"
+        app.mkdir()
+        self._write_synthetic_probe_app(app)
+        state = root / "state"
+        runtime = root / "runtime"
+        state.mkdir(mode=0o700)
+        runtime.mkdir(mode=0o700)
+        dependency = Path(dependency_directory.name) / "python-runtime"
+        dependency.write_bytes(b"synthetic runtime file")
+        executables = self._write_synthetic_runner_executables()
+
+        def make_runner(runtime_files=()):
+            bwrap, python = executables
+            return BubblewrapRunner(
+                bwrap,
+                python,
+                app,
+                state,
+                runtime,
+                runtime_files=runtime_files,
+            )
+
+        return root, app, state, runtime, dependency, make_runner
+
     def _require_bubblewrap(self):
         bubblewrap = shutil.which("bwrap")
         if bubblewrap is None:
@@ -718,75 +752,39 @@ class ActivationProtocolTests(unittest.TestCase):
                 guard.check(directory, True)
 
     def test_bubblewrap_command_is_fixed_and_does_not_bind_host_root(self):
-        with (tempfile.TemporaryDirectory() as directory,
-              tempfile.TemporaryDirectory() as app_directory,
-              tempfile.TemporaryDirectory() as python_directory):
-            root = Path(directory)
-            app = Path(app_directory) / "app"
-            state = root / "state"
-            runtime = root / "runtime"
-            app.mkdir()
-            self._write_synthetic_probe_app(app)
-            state.mkdir(mode=0o700)
-            runtime.mkdir(mode=0o700)
-            dependency = Path(python_directory) / "python-runtime"
-            dependency.write_bytes(b"synthetic runtime file")
-            bwrap, python = self._write_synthetic_runner_executables()
-            runner = BubblewrapRunner(
-                bwrap,
-                python,
-                app,
-                state,
-                runtime,
-                runtime_files=(dependency,),
-            )
+        root, _, _, _, dependency, make_runner = (
+            self._new_synthetic_runner_fixture()
+        )
+        runner = make_runner(runtime_files=(dependency,))
 
-            command = runner.command()
+        command = runner.command()
 
-            self.assertIn("--unshare-net", command)
-            self.assertIn("--disable-userns", command)
-            self.assertIn("--cap-drop", command)
-            self.assertIn("ALL", command)
-            self.assertIn("--ro-bind", command)
-            self.assertIn("--bind", command)
-            self.assertNotIn("--tmpfs", command)
-            fixed_mounts = command[command.index("--clearenv"):command.index("--dir")]
-            self.assertNotIn("/tmp", fixed_mounts)
-            self.assertNotIn("--perms", fixed_mounts)
-            self.assertNotIn("/", command)
-            self.assertEqual(
-                command[-3:], ["-I", "-S", "/app/oikos/sandbox_probe.py"]
-            )
-            self.assertIn(str(root), command)
-            self.assertEqual(command[command.index("--chdir") + 1], str(root))
+        self.assertIn("--unshare-net", command)
+        self.assertIn("--disable-userns", command)
+        self.assertIn("--cap-drop", command)
+        self.assertIn("ALL", command)
+        self.assertIn("--ro-bind", command)
+        self.assertIn("--bind", command)
+        self.assertNotIn("--tmpfs", command)
+        fixed_mounts = command[command.index("--clearenv"):command.index("--dir")]
+        self.assertNotIn("/tmp", fixed_mounts)
+        self.assertNotIn("--perms", fixed_mounts)
+        self.assertNotIn("/", command)
+        self.assertEqual(
+            command[-3:], ["-I", "-S", "/app/oikos/sandbox_probe.py"]
+        )
+        self.assertIn(str(root), command)
+        self.assertEqual(command[command.index("--chdir") + 1], str(root))
 
     def test_bubblewrap_probe_does_not_receive_host_fixture_path_as_argument(self):
-        with (tempfile.TemporaryDirectory() as directory,
-              tempfile.TemporaryDirectory() as app_directory,
-              tempfile.TemporaryDirectory() as python_directory):
-            root = Path(directory)
-            app = Path(app_directory) / "app"
-            state = root / "state"
-            runtime = root / "runtime"
-            app.mkdir()
-            self._write_synthetic_probe_app(app)
-            state.mkdir(mode=0o700)
-            runtime.mkdir(mode=0o700)
-            dependency = Path(python_directory) / "python-runtime"
-            dependency.write_bytes(b"synthetic runtime file")
-            bwrap, python = self._write_synthetic_runner_executables()
-            runner = BubblewrapRunner(
-                bwrap,
-                python,
-                app,
-                state,
-                runtime,
-                runtime_files=(dependency,),
-            )
+        _, _, _, _, dependency, make_runner = (
+            self._new_synthetic_runner_fixture()
+        )
+        runner = make_runner(runtime_files=(dependency,))
 
-            command = runner.command()
+        command = runner.command()
 
-            self.assertEqual(command[-1], "/app/oikos/sandbox_probe.py")
+        self.assertEqual(command[-1], "/app/oikos/sandbox_probe.py")
 
     def test_bubblewrap_rejects_broad_host_runtime_mounts(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -842,38 +840,17 @@ class ActivationProtocolTests(unittest.TestCase):
                 )
 
     def test_bubblewrap_rejects_unapproved_state_marker(self):
-        with (tempfile.TemporaryDirectory() as directory,
-              tempfile.TemporaryDirectory() as app_directory):
-            root = Path(directory)
-            app = Path(app_directory)
-            self._write_synthetic_probe_app(app)
-            state = root / "state"
-            runtime = root / "runtime"
-            for path in (state, runtime):
-                path.mkdir(mode=0o700)
-            bwrap, python = self._write_synthetic_runner_executables()
-            positive_control = BubblewrapRunner(
-                bwrap,
-                python,
-                app,
-                state,
-                runtime,
-                runtime_files=(),
-            )
-            self.assertIn("--unshare-net", positive_control.command())
-            (state / "unexpected-marker").write_text("synthetic", encoding="ascii")
+        _, _, state, _, _, make_runner = (
+            self._new_synthetic_runner_fixture()
+        )
+        positive_control = make_runner()
+        self.assertIn("--unshare-net", positive_control.command())
+        (state / "unexpected-marker").write_text("synthetic", encoding="ascii")
 
-            with self.assertRaisesRegex(
-                ValueError, "sandbox state contains an unapproved fixture entry"
-            ):
-                BubblewrapRunner(
-                    bwrap,
-                    python,
-                    app,
-                    state,
-                    runtime,
-                    runtime_files=(),
-                )
+        with self.assertRaisesRegex(
+            ValueError, "sandbox state contains an unapproved fixture entry"
+        ):
+            make_runner()
 
     def test_bubblewrap_rejects_fixture_root_inside_a_mounted_runtime_root(self):
         with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as app_directory:
@@ -903,42 +880,21 @@ class ActivationProtocolTests(unittest.TestCase):
     def test_bubblewrap_rejects_unapproved_runtime_socket(self):
         import socket
 
-        with (tempfile.TemporaryDirectory() as directory,
-              tempfile.TemporaryDirectory() as app_directory):
-            root = Path(directory)
-            app = Path(app_directory)
-            self._write_synthetic_probe_app(app)
-            state = root / "state"
-            runtime = root / "runtime"
-            for path in (state, runtime):
-                path.mkdir(mode=0o700)
-            bwrap, python = self._write_synthetic_runner_executables()
-            positive_control = BubblewrapRunner(
-                bwrap,
-                python,
-                app,
-                state,
-                runtime,
-                runtime_files=(),
-            )
-            self.assertIn("--unshare-net", positive_control.command())
-            extra_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            extra_socket.bind(str(runtime / "unexpected.sock"))
-            Path(runtime / "unexpected.sock").chmod(0o600)
-            try:
-                with self.assertRaisesRegex(
-                    ValueError, "sandbox runtime contains an unapproved fixture entry"
-                ):
-                    BubblewrapRunner(
-                        bwrap,
-                        python,
-                        app,
-                        state,
-                        runtime,
-                        runtime_files=(),
-                    )
-            finally:
-                extra_socket.close()
+        _, _, _, runtime, _, make_runner = (
+            self._new_synthetic_runner_fixture()
+        )
+        positive_control = make_runner()
+        self.assertIn("--unshare-net", positive_control.command())
+        extra_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        extra_socket.bind(str(runtime / "unexpected.sock"))
+        Path(runtime / "unexpected.sock").chmod(0o600)
+        try:
+            with self.assertRaisesRegex(
+                ValueError, "sandbox runtime contains an unapproved fixture entry"
+            ):
+                make_runner()
+        finally:
+            extra_socket.close()
 
     def test_bubblewrap_app_mount_excludes_synthetic_marker_and_socket(self):
         import socket
