@@ -11,6 +11,7 @@ import threading
 from pathlib import Path
 import struct
 import subprocess
+import sysconfig
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -31,38 +32,114 @@ from oikos.data import load_frozen_dataset
 from oikos.public_policy import PublicPolicy, PublicRequest
 
 
-def _bubblewrap_runtime_roots():
-    prefix = Path(sys.prefix).resolve()
-    roots = {prefix}
-    shared_prefix = prefix.parents[2]
-    shared_lib = shared_prefix / "lib"
-    if shared_lib.is_dir():
-        roots.add(shared_lib)
-    if Path("/lib64").exists():
-        roots.add(Path("/lib64"))
-    maps = Path("/proc/self/maps").read_text(encoding="ascii")
-    for line in maps.splitlines():
-        fields = line.split(maxsplit=5)
-        if len(fields) < 6 or not fields[5].startswith("/"):
-            continue
-        mapped = Path(fields[5].removesuffix(" (deleted)"))
-        if mapped.is_file() and ".so" in mapped.name:
-            roots.add(mapped.parent)
-            try:
-                relative = mapped.parent.relative_to("/usr/lib")
-            except ValueError:
-                continue
-            library_alias = Path("/lib") / relative
-            if library_alias.is_dir():
-                roots.add(library_alias)
-    minimal_roots = [prefix]
-    for root in sorted(roots, key=lambda path: len(str(path))):
-        if root != prefix and not any(root.is_relative_to(parent) for parent in minimal_roots):
+def _runtime_roots_from_paths(stdlib_paths, mapped_libraries):
+    roots = {
+        Path(path).resolve()
+        for path in stdlib_paths
+        if Path(path).is_dir()
+    }
+    for candidate in mapped_libraries:
+        path = Path(candidate)
+        if path.is_file():
+            roots.add(path.absolute().parent)
+    minimal_roots = []
+    for root in sorted(roots, key=lambda path: len(path.parts)):
+        if not any(root.is_relative_to(parent) for parent in minimal_roots):
             minimal_roots.append(root)
     return tuple(minimal_roots)
 
 
+def _ldd_library_paths(executable):
+    ldd = shutil.which("ldd")
+    if ldd is None:
+        return ()
+    completed = subprocess.run(
+        [ldd, str(executable)],
+        check=True,
+        close_fds=True,
+        capture_output=True,
+        text=True,
+    )
+    paths = []
+    for line in completed.stdout.splitlines():
+        fields = line.split()
+        if "=>" in fields:
+            target_index = fields.index("=>") + 1
+            if target_index >= len(fields):
+                continue
+            candidate = fields[target_index]
+        elif fields:
+            candidate = fields[0]
+        else:
+            continue
+        if candidate.startswith("/") and Path(candidate).is_file():
+            paths.append(Path(candidate))
+    return tuple(paths)
+
+
+def _bubblewrap_runtime_roots():
+    stdlib_paths = tuple(
+        path for key in ("stdlib", "platstdlib")
+        if (path := sysconfig.get_path(key)) is not None
+    )
+    maps = Path("/proc/self/maps").read_text(encoding="ascii")
+    mapped_libraries = list(_ldd_library_paths(sys.executable))
+    for line in maps.splitlines():
+        fields = line.split(maxsplit=5)
+        if len(fields) < 6 or not fields[5].startswith("/"):
+            continue
+        mapped_libraries.append(fields[5].removesuffix(" (deleted)"))
+    return _runtime_roots_from_paths(stdlib_paths, mapped_libraries)
+
+
 class ActivationProtocolTests(unittest.TestCase):
+    def _require_bubblewrap(self):
+        if shutil.which("bwrap") is None:
+            self.skipTest("NOT_RUN: Bubblewrap executable is unavailable")
+        if not Path("/proc/self/maps").is_file():
+            self.skipTest("NOT_RUN: loaded-library map is unavailable")
+        if shutil.which("ldd") is None:
+            self.skipTest("NOT_RUN: executable dependency resolver is unavailable")
+        try:
+            capability = subprocess.run(
+                [
+                    shutil.which("bwrap"),
+                    "--unshare-user",
+                    "--unshare-net",
+                    "--unshare-pid",
+                    "--ro-bind",
+                    "/bin/true",
+                    "/bin/true",
+                    "--",
+                    "/bin/true",
+                ],
+                check=False,
+                close_fds=True,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            self.skipTest(f"NOT_RUN: Bubblewrap cannot launch a probe: {type(exc).__name__}")
+        if capability.returncode != 0:
+            reason = capability.stderr.strip().splitlines()
+            detail = reason[-1] if reason else f"exit {capability.returncode}"
+            self.skipTest(f"NOT_RUN: Bubblewrap cannot launch a probe: {detail}")
+
+    def test_runtime_root_discovery_uses_declared_and_loaded_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stdlib = root / "an" / "arbitrary" / "stdlib"
+            library_dir = root / "different" / "native-libraries"
+            stdlib.mkdir(parents=True)
+            library_dir.mkdir(parents=True)
+            library = library_dir / "extension.so"
+            library.write_bytes(b"synthetic")
+
+            roots = _runtime_roots_from_paths((stdlib,), (library,))
+
+            self.assertEqual(set(roots), {stdlib.resolve(), library_dir.resolve()})
+
     def test_operation_round_trips_only_typed_public_parameters(self):
         request = PublicRequest("candlestick", "btc_jpy", "20261229", "5min")
 
@@ -101,8 +178,6 @@ class ActivationProtocolTests(unittest.TestCase):
             "host_ipv4": ["127.0.0.1", 12345],
             "host_ipv6": ["::1", 23456],
             "dns_listener": ["127.0.0.1", 34567],
-            "outside_socket": "/run/oikos-probe/outside.sock",
-            "sentinel": "/run/oikos-probe/sentinel",
             "max_polls": 3,
         }
 
@@ -379,23 +454,23 @@ class ActivationProtocolTests(unittest.TestCase):
                 guard.check(directory, True)
 
     def test_bubblewrap_command_is_fixed_and_does_not_bind_host_root(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with (tempfile.TemporaryDirectory() as directory,
+              tempfile.TemporaryDirectory() as app_directory,
+              tempfile.TemporaryDirectory() as python_directory):
             root = Path(directory)
-            app = root / "app"
+            app = Path(app_directory) / "app"
             state = root / "state"
             runtime = root / "runtime"
-            python_root = root / "python-runtime"
             app.mkdir()
             state.mkdir(mode=0o700)
             runtime.mkdir(mode=0o700)
-            python_root.mkdir()
             runner = BubblewrapRunner(
                 "/usr/bin/bwrap",
                 "/usr/bin/python3",
                 app,
                 state,
                 runtime,
-                runtime_roots=(python_root,),
+                runtime_roots=(Path(python_directory),),
             )
 
             command = runner.command()
@@ -411,7 +486,10 @@ class ActivationProtocolTests(unittest.TestCase):
             self.assertNotIn("/tmp", fixed_mounts)
             self.assertNotIn("--perms", fixed_mounts)
             self.assertNotIn("/", command)
-            self.assertEqual(command[-3:], ["-I", "-S", "/app/oikos/sandbox_probe.py"])
+            self.assertEqual(
+                command[-4:-1], ["-I", "-S", "/app/oikos/sandbox_probe.py"]
+            )
+            self.assertEqual(command[-1], str(state.parent))
 
     def test_bubblewrap_rejects_broad_host_runtime_mounts(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -463,11 +541,78 @@ class ActivationProtocolTests(unittest.TestCase):
                     runtime_roots=(),
                 )
 
-    @unittest.skipUnless(shutil.which("bwrap"), "Bubblewrap is unavailable")
+    def test_bubblewrap_rejects_unapproved_state_marker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            app = root / "app"
+            state = root / "state"
+            runtime = root / "runtime"
+            for path in (app, state, runtime):
+                path.mkdir(mode=0o700)
+            (state / "unexpected-marker").write_text("synthetic", encoding="ascii")
+
+            with self.assertRaises(ValueError):
+                BubblewrapRunner(
+                    "/usr/bin/bwrap",
+                    "/usr/bin/python3",
+                    app,
+                    state,
+                    runtime,
+                    runtime_roots=(),
+                )
+
+    def test_bubblewrap_rejects_fixture_root_inside_a_mounted_runtime_root(self):
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as app_directory:
+            root = Path(directory)
+            app = Path(app_directory) / "app"
+            state = root / "state"
+            runtime = root / "runtime"
+            runtime_root = root / "python-runtime"
+            app.mkdir()
+            state.mkdir(mode=0o700)
+            runtime.mkdir(mode=0o700)
+            runtime_root.mkdir()
+
+            with self.assertRaises(ValueError):
+                BubblewrapRunner(
+                    "/usr/bin/bwrap",
+                    "/usr/bin/python3",
+                    app,
+                    state,
+                    runtime,
+                    runtime_roots=(runtime_root,),
+                )
+
+    def test_bubblewrap_rejects_unapproved_runtime_socket(self):
+        import socket
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            app = root / "app"
+            state = root / "state"
+            runtime = root / "runtime"
+            for path in (app, state, runtime):
+                path.mkdir(mode=0o700)
+            extra_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            extra_socket.bind(str(runtime / "unexpected.sock"))
+            try:
+                with self.assertRaises(ValueError):
+                    BubblewrapRunner(
+                        "/usr/bin/bwrap",
+                        "/usr/bin/python3",
+                        app,
+                        state,
+                        runtime,
+                        runtime_roots=(),
+                    )
+            finally:
+                extra_socket.close()
+
     def test_real_bubblewrap_has_distinct_network_namespace_and_uses_only_uds(self):
         import socket
 
-        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as directory:
+        self._require_bubblewrap()
+        with tempfile.TemporaryDirectory(prefix="oikos-bwrap-") as directory:
             root = Path(directory)
             state = root / "state"
             runtime = root / "runtime"
@@ -490,29 +635,48 @@ class ActivationProtocolTests(unittest.TestCase):
             dns_listener.bind(("127.0.0.1", 0))
             dns_listener.settimeout(2)
             dns_port = dns_listener.getsockname()[1]
+            dns_stop = threading.Event()
 
             def answer_dns_probe():
-                try:
-                    data, address = dns_listener.recvfrom(512)
+                while not dns_stop.is_set():
+                    try:
+                        data, address = dns_listener.recvfrom(512)
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        return
                     if data == b"oikos-local-dns-probe":
                         dns_listener.sendto(b"local-dns-listener-ready", address)
-                except OSError:
-                    pass
 
             dns_thread = threading.Thread(target=answer_dns_probe)
             dns_thread.start()
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as host_dns_client:
-                host_dns_client.settimeout(1)
-                host_dns_client.sendto(b"oikos-local-dns-probe", dns_listener.getsockname())
-                self.assertEqual(host_dns_client.recvfrom(512)[0], b"local-dns-listener-ready")
-            dns_thread.join(timeout=1)
+            def assert_dns_listener_responds():
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as host_dns_client:
+                    host_dns_client.settimeout(1)
+                    host_dns_client.sendto(
+                        b"oikos-local-dns-probe", dns_listener.getsockname()
+                    )
+                    self.assertEqual(
+                        host_dns_client.recvfrom(512)[0], b"local-dns-listener-ready"
+                    )
+
+            assert_dns_listener_responds()
+            outside_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            outside_path = root / "outside.sock"
+            outside_socket.bind(str(outside_path))
+            outside_socket.listen(1)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as host_client:
+                host_client.connect(str(outside_path))
+                accepted, _ = outside_socket.accept()
+                accepted.close()
+            sentinel = root / "host-secret-sentinel"
+            sentinel.write_text("synthetic marker", encoding="ascii")
+            self.assertEqual(sentinel.read_text(encoding="ascii"), "synthetic marker")
             (state / "probe-targets.json").write_text(
                 json.dumps({
                     "host_ipv4": ["127.0.0.1", host_port],
                     "host_ipv6": ["::1", ipv6_port],
                     "dns_listener": ["127.0.0.1", dns_port],
-                    "outside_socket": "/run/oikos-probe/outside.sock",
-                    "sentinel": "/run/oikos-probe/sentinel",
                 }),
                 encoding="utf-8",
             )
@@ -540,17 +704,23 @@ class ActivationProtocolTests(unittest.TestCase):
                 runtime_roots=_bubblewrap_runtime_roots(),
             )
 
-            result = runner.run_probe(timeout_seconds=10)
-
-            broker.close()
-            host_listener.close()
-            ipv6_listener.close()
-            dns_listener.close()
-            thread.join(timeout=6)
+            try:
+                assert_dns_listener_responds()
+                result = runner.run_probe(timeout_seconds=10)
+                assert_dns_listener_responds()
+            finally:
+                dns_stop.set()
+                dns_listener.close()
+                dns_thread.join(timeout=2)
+                outside_socket.close()
+                host_listener.close()
+                ipv6_listener.close()
+                broker.close()
+                thread.join(timeout=6)
             self.assertFalse(thread.is_alive())
             self.assertEqual(result.returncode, 0, result.stderr)
             probe = json.loads(result.stdout)
-            host_namespace = Path("/proc/self/ns/net").resolve()
+            host_namespace = os.readlink("/proc/self/ns/net")
             self.assertNotEqual(probe["network_namespace"], str(host_namespace))
             self.assertTrue(probe["socket_ok"], probe)
             self.assertEqual(probe["ipv4_routes"], [])
@@ -562,9 +732,9 @@ class ActivationProtocolTests(unittest.TestCase):
             self.assertFalse(probe["sentinel_visible"], probe)
             self.assertEqual(probe["network_fds"], [])
 
-    @unittest.skipUnless(shutil.which("bwrap"), "Bubblewrap is unavailable")
     def test_mock_forward_engine_ledger_export_and_replay_run_inside_bubblewrap(self):
-        with tempfile.TemporaryDirectory(dir="/tmp/opencode") as directory:
+        self._require_bubblewrap()
+        with tempfile.TemporaryDirectory(prefix="oikos-bwrap-") as directory:
             root = Path(directory)
             state = root / "state"
             runtime = root / "runtime"

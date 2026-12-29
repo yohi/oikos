@@ -15,10 +15,13 @@ class PaperLoop:
         self.max_polls = max_polls
         self.poll_count = 0
         self.storage_guard = storage_guard or StorageGuard()
+        self._storage_guard_failure: str | None = None
 
     def poll_once(self) -> Result:
         if self.poll_count >= self.max_polls:
             return Result(None, "HALTED", "poll limit reached")
+        if self._storage_guard_failure is not None:
+            return Result(None, "HALTED", self._storage_guard_failure)
         if not self.adapter.enabled:
             return Result(None, "PAPER_BLOCKED", "public execution boundary is unverified")
         try:
@@ -33,9 +36,15 @@ class PaperLoop:
             self.storage_guard.check_ledger(self.engine.ledger.path)
         except (OSError, ValueError) as exc:
             reason = f"storage guard: {type(exc).__name__}"
+            self._storage_guard_failure = f"{reason}; recovery required"
             halted = self.engine.halt_data(reason)
             if not halted.ok:
-                return Result(None, "HALTED", f"{reason}; durable halt failed")
+                self._storage_guard_failure = (
+                    f"{reason}; durable halt failed: "
+                    f"{halted.reason or halted.code}; recovery required"
+                )
+                return Result(None, "HALTED", self._storage_guard_failure)
+            self._storage_guard_failure = f"{reason}; durable halt recorded; recovery required"
             return Result(None, "STORAGE_GUARD", reason)
         self.poll_count += 1
         received = self.adapter.read(PublicRequest("depth", self.engine.config.rules.pair))

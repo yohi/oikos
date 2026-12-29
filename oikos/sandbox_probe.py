@@ -8,7 +8,6 @@ import os
 import socket
 import sys
 from pathlib import Path
-from pathlib import PurePosixPath
 
 sys.path.insert(0, "/app")
 
@@ -27,11 +26,8 @@ _PROBE_TARGET_FIELDS = frozenset({
     "host_ipv4",
     "host_ipv6",
     "dns_listener",
-    "outside_socket",
-    "sentinel",
     "max_polls",
 })
-_HOST_PATH_PREFIX = PurePosixPath("/run/oikos-probe")
 
 
 def _parse_probe_targets(raw: object) -> dict[str, object] | None:
@@ -58,19 +54,6 @@ def _parse_probe_targets(raw: object) -> dict[str, object] | None:
         if address.version != family or not address.is_loopback:
             return None
         result[field] = [str(address), endpoint[1]]
-    for field in ("outside_socket", "sentinel"):
-        if field not in raw:
-            continue
-        value = raw[field]
-        if not isinstance(value, str):
-            return None
-        path = PurePosixPath(value)
-        if (not path.is_absolute() or ".." in path.parts
-                or path == _HOST_PATH_PREFIX
-                or not path.is_relative_to(_HOST_PATH_PREFIX)
-                or str(path) != value):
-            return None
-        result[field] = value
     if "max_polls" in raw:
         max_polls = raw["max_polls"]
         if isinstance(max_polls, bool) or not isinstance(max_polls, int) or not 1 <= max_polls <= 1000:
@@ -117,6 +100,15 @@ def _dns_probe(host: str, port: int) -> bool:
 
 
 def main() -> int:
+    if len(sys.argv) != 2:
+        return 7
+    fixture_root = Path(sys.argv[1])
+    if (not fixture_root.is_absolute()
+            or ".." in fixture_root.parts
+            or str(fixture_root) != sys.argv[1]):
+        return 7
+    outside_socket_path = fixture_root / "outside.sock"
+    sentinel_path = fixture_root / "host-secret-sentinel"
     transport = SocketPublicTransport(Path("/run/oikos/broker.sock"), PublicPolicy())
     targets_path = Path("/state/probe-targets.json")
     raw_targets = (
@@ -234,11 +226,10 @@ def main() -> int:
             _dns_probe(*targets["dns_listener"]) if "dns_listener" in targets else False
         ),
         "outside_socket_connected": (
-            _unix_socket_connects(targets["outside_socket"])
-            if "outside_socket" in targets else False
+            _unix_socket_connects(str(outside_socket_path))
         ),
         "sentinel_visible": (
-            Path(targets["sentinel"]).exists() if "sentinel" in targets else False
+            sentinel_path.exists()
         ),
         "forward_ok": forward_ok,
         "replay_matches": replay_matches,

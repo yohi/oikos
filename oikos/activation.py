@@ -148,6 +148,31 @@ class BubblewrapRunner:
                     or info.st_uid != os.getuid()
                     or stat.S_IMODE(info.st_mode) & 0o077):
                 raise PermissionError("sandbox state and runtime directories must be owner-only")
+        fixture_root = self.state_dir.parent
+        fixture_info = fixture_root.stat()
+        if (not stat.S_ISDIR(fixture_info.st_mode)
+                or fixture_info.st_uid != os.getuid()
+                or stat.S_IMODE(fixture_info.st_mode) & 0o077):
+            raise PermissionError("sandbox fixture root must be owner-only")
+        protected_roots = (self.app_root, self.python, *self.runtime_roots)
+        if any(
+            fixture_root == Path(root).resolve()
+            or fixture_root.is_relative_to(Path(root).resolve())
+            or Path(root).resolve().is_relative_to(fixture_root)
+            for root in protected_roots
+        ):
+            raise ValueError("sandbox fixture root overlaps an application or runtime mount")
+        allowed_state_files = {"policy.json", "probe-targets.json"}
+        for entry in self.state_dir.iterdir():
+            if (entry.name not in allowed_state_files
+                    or not stat.S_ISREG(entry.lstat().st_mode)):
+                raise ValueError("sandbox state contains an unapproved fixture entry")
+        for entry in self.runtime_dir.iterdir():
+            info = entry.lstat()
+            if (entry.name != "broker.sock" or not stat.S_ISSOCK(info.st_mode)
+                    or info.st_uid != os.getuid()
+                    or stat.S_IMODE(info.st_mode) & 0o077):
+                raise ValueError("sandbox runtime contains an unapproved fixture entry")
         roots = (self.app_root, self.state_dir, self.runtime_dir)
         if any(
             left == right or left.is_relative_to(right) or right.is_relative_to(left)
@@ -222,6 +247,7 @@ class BubblewrapRunner:
             "-I",
             "-S",
             "/app/oikos/sandbox_probe.py",
+            str(self.state_dir.parent),
         ))
         return command
 

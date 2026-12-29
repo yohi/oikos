@@ -8,7 +8,7 @@ from pathlib import Path
 
 from oikos.data import load_config, load_frozen_dataset, save_frozen_dataset
 from oikos.domain import Group, Mode, Result, RuntimeState
-from oikos.activation import StorageGuard, StorageLimits
+from oikos.activation import MAX_RESPONSE_BYTES, StorageGuard, StorageLimits
 from oikos.engine import Engine
 from oikos.ledger import Ledger
 from oikos.paper import PaperLoop
@@ -170,6 +170,74 @@ class PaperLoopTests(unittest.TestCase):
         self.assertEqual(result.code, "STORAGE_GUARD")
         self.assertEqual(adapter.transport.calls, 0)
         self.assertEqual(ledger.state("storage-block"), RuntimeState.HALTED_DATA)
+        ledger.close()
+
+    def test_storage_guard_failure_stops_same_loop_after_durable_halt(self):
+        engine, ledger = self._engine(
+            "storage-fail-once", self.directory / "storage-fail-once.sqlite3"
+        )
+        adapter = PublicDataAdapter(
+            PublicPolicy(), FixtureTransport(FIXTURE.events), offline_fixture=True
+        )
+
+        class FailOnceGuard(StorageGuard):
+            calls = 0
+
+            def check_ledger(self, ledger_path, *, reserve_bytes=MAX_RESPONSE_BYTES):
+                self.calls += 1
+                if self.calls == 1:
+                    raise OSError("synthetic storage guard failure")
+
+        guard = FailOnceGuard()
+        loop = PaperLoop(engine, adapter, max_polls=3, storage_guard=guard)
+
+        first = loop.poll_once()
+        recovered = loop.poll_once()
+
+        self.assertEqual(first.code, "STORAGE_GUARD")
+        self.assertEqual(recovered.code, "HALTED")
+        self.assertEqual(guard.calls, 1)
+        self.assertEqual(adapter.transport.calls, 0)
+        self.assertEqual(ledger.state("storage-fail-once"), RuntimeState.HALTED_DATA)
+        self.assertEqual(ledger.snapshots("storage-fail-once", Group.CASH), ())
+        self.assertEqual(ledger.fills("storage-fail-once"), ())
+        ledger.close()
+
+    def test_storage_guard_failure_stops_same_loop_when_durable_halt_fails(self):
+        engine, ledger = self._engine(
+            "storage-halt-fail", self.directory / "storage-halt-fail.sqlite3"
+        )
+        adapter = PublicDataAdapter(
+            PublicPolicy(), FixtureTransport(FIXTURE.events), offline_fixture=True
+        )
+
+        class FailOnceGuard(StorageGuard):
+            calls = 0
+
+            def check_ledger(self, ledger_path, *, reserve_bytes=MAX_RESPONSE_BYTES):
+                self.calls += 1
+                if self.calls == 1:
+                    raise OSError("synthetic storage guard failure")
+
+        guard = FailOnceGuard()
+        loop = PaperLoop(engine, adapter, max_polls=3, storage_guard=guard)
+        engine.halt_data = lambda reason: Result(
+            None, "HALTED", "synthetic durable halt failure"
+        )
+
+        first = loop.poll_once()
+        recovered = loop.poll_once()
+
+        self.assertEqual(first.code, "HALTED")
+        self.assertIn("durable halt failed", first.reason)
+        self.assertIn("recovery required", first.reason)
+        self.assertEqual(recovered.code, "HALTED")
+        self.assertIn("recovery required", recovered.reason)
+        self.assertEqual(guard.calls, 1)
+        self.assertEqual(adapter.transport.calls, 0)
+        self.assertEqual(ledger.state("storage-halt-fail"), RuntimeState.PAPER_ACTIVE)
+        self.assertEqual(ledger.snapshots("storage-halt-fail", Group.CASH), ())
+        self.assertEqual(ledger.fills("storage-halt-fail"), ())
         ledger.close()
 
     def test_forward_halts_when_update_gap_exceeds_max_gap(self):
