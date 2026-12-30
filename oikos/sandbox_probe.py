@@ -64,10 +64,12 @@ def _parse_probe_targets(raw: object) -> dict[str, object] | None:
 
 def _interfaces(path: str) -> list[str]:
     try:
-        lines = Path(path).read_text(encoding="ascii").splitlines()[1:]
+        lines = Path(path).read_text(encoding="ascii").splitlines()
     except OSError:
         return []
-    return [line.split()[0] for line in lines if line.split()]
+    if Path(path).name == "ipv6_route":
+        return [fields[-1] for line in lines if (fields := line.split())]
+    return [fields[0] for line in lines[1:] if (fields := line.split())]
 
 
 def _can_connect(host: str, port: int) -> bool:

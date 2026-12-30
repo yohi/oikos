@@ -220,6 +220,28 @@ def _create_positive_outside_fixture(root):
 
 
 class ActivationProtocolTests(unittest.TestCase):
+    def test_ipv6_route_interfaces_include_single_headerless_route(self):
+        route = (
+            "20010db8000000000000000000000000 40 "
+            "00000000000000000000000000000000 00 "
+            "00000000000000000000000000000000 "
+            "00000001 00000002 00000000 00000001 eth-test\n"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "ipv6_route"
+            path.write_text(route, encoding="ascii")
+
+            self.assertEqual(sandbox_probe._interfaces(str(path)), ["eth-test"])
+            path.write_text(
+                route + route.replace("eth-test", "eth-next"),
+                encoding="ascii",
+            )
+
+            self.assertEqual(
+                sandbox_probe._interfaces(str(path)),
+                ["eth-test", "eth-next"],
+            )
+
     def _write_synthetic_probe_app(self, app_root):
         package = app_root / "oikos"
         package.mkdir(parents=True)
