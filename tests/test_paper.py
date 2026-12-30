@@ -90,7 +90,22 @@ class PaperLoopTests(unittest.TestCase):
         adapter = PublicDataAdapter(
             PublicPolicy(), FixtureTransport(events), offline_fixture=True
         )
-        return PaperLoop(engine=engine, adapter=adapter, max_polls=max_polls), adapter
+        return PaperLoop(
+            engine=engine,
+            adapter=adapter,
+            max_polls=max_polls,
+            storage_guard=StorageGuard(StorageLimits(minimum_available_bytes=0)),
+        ), adapter
+
+    def test_normal_test_loop_uses_storage_guard_without_free_space_floor(self):
+        engine, ledger = self._engine(
+            "test-storage-floor", self.directory / "test-storage-floor.sqlite3"
+        )
+
+        loop, _ = self._loop(FIXTURE.events, engine, max_polls=1)
+
+        self.assertEqual(loop.storage_guard.limits.minimum_available_bytes, 0)
+        ledger.close()
 
     def _interrupt_after_cash(self, engine, event):
         process = engine._process_group
@@ -520,6 +535,7 @@ class PaperLoopTests(unittest.TestCase):
             engine,
             PublicDataAdapter(PublicPolicy(), transport, offline_fixture=True),
             max_polls=1,
+            storage_guard=StorageGuard(StorageLimits(minimum_available_bytes=0)),
         )
 
         self.assertEqual(loop.poll_once().code, "NO_TRADE")
@@ -592,7 +608,12 @@ class PaperLoopTests(unittest.TestCase):
             def read(self, request):
                 return Result(None)
 
-        result = PaperLoop(engine, EmptyOkAdapter(), max_polls=1).poll_once()
+        result = PaperLoop(
+            engine,
+            EmptyOkAdapter(),
+            max_polls=1,
+            storage_guard=StorageGuard(StorageLimits(minimum_available_bytes=0)),
+        ).poll_once()
 
         self.assertFalse(result.ok)
         self.assertEqual(result.code, "INVALID_INPUT")
@@ -610,7 +631,12 @@ class PaperLoopTests(unittest.TestCase):
                 adapter = PublicDataAdapter(
                     PublicPolicy(), transport, offline_fixture=True
                 )
-                loop = PaperLoop(engine, adapter, max_polls=2)
+                loop = PaperLoop(
+                    engine,
+                    adapter,
+                    max_polls=2,
+                    storage_guard=StorageGuard(StorageLimits(minimum_available_bytes=0)),
+                )
 
                 first = loop.poll_once()
                 later = loop.poll_once()
@@ -631,6 +657,7 @@ class PaperLoopTests(unittest.TestCase):
             engine,
             PublicDataAdapter(PublicPolicy(), transport, offline_fixture=True),
             max_polls=1,
+            storage_guard=StorageGuard(StorageLimits(minimum_available_bytes=0)),
         )
         self.assertEqual(loop.poll_once().code, "INVALID_INPUT")
         self.assertEqual(ledger.state("adapter-restart"), RuntimeState.HALTED_DATA)
@@ -644,6 +671,7 @@ class PaperLoopTests(unittest.TestCase):
                 PublicPolicy(), valid_transport, offline_fixture=True
             ),
             max_polls=1,
+            storage_guard=StorageGuard(StorageLimits(minimum_available_bytes=0)),
         )
         result = retry.poll_once()
         self.assertEqual(result.code, "HALTED")
@@ -907,7 +935,12 @@ class PaperLoopTests(unittest.TestCase):
     def test_no_boundary_proof_disables_public_transport(self):
         engine, ledger = self._engine("blocked", self.directory / "blocked.sqlite3")
         adapter = PublicDataAdapter(PublicPolicy())
-        loop = PaperLoop(engine, adapter, max_polls=1)
+        loop = PaperLoop(
+            engine,
+            adapter,
+            max_polls=1,
+            storage_guard=StorageGuard(StorageLimits(minimum_available_bytes=0)),
+        )
         self.assertEqual(loop.poll_once().code, "PAPER_BLOCKED")
         self.assertIsNone(ledger.checkpoint("blocked", Group.CASH))
         ledger.close()

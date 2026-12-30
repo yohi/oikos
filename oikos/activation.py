@@ -115,6 +115,8 @@ def decode_response(payload: bytes, expected_id: str, max_response_bytes: int) -
     if not response["ok"]:
         if response["body"] is not None:
             return Result(None, "INVALID_RESPONSE", "failed broker response contains a body")
+        if response["code"] == "OK":
+            return Result(None, "INVALID_RESPONSE", "failed broker response has success code")
         return Result(None, response["code"], response["reason"])
     if response["code"] != "OK" or response["reason"] != "" or not isinstance(response["body"], str):
         return Result(None, "INVALID_RESPONSE", "successful broker response is invalid")
@@ -301,6 +303,7 @@ class BubblewrapRunner:
             self.command(),
             cwd=self.app_root,
             env={},
+            stdin=subprocess.DEVNULL,
             close_fds=True,
             check=False,
             capture_output=True,
@@ -490,7 +493,8 @@ class BrokerServer:
                     max_response_bytes=self.max_response_bytes,
                 )
                 if not result.ok or result.value is None:
-                    self._reply(connection, request_id, False, result.code, None,
+                    code = "INVALID_RESPONSE" if result.code == "OK" else result.code
+                    self._reply(connection, request_id, False, code, None,
                                 result.reason or "public request failed")
                     return
                 if not isinstance(result.value, bytes) or len(result.value) > self.max_response_bytes:

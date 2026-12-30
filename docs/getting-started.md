@@ -124,8 +124,9 @@ Current exchange fees, quantity/price increments, minimum and maximum order
 sizes, and effective dates remain UNKNOWN. The official candle timestamp
 boundary is not established by the pinned schema, so candlestick normalization
 returns `NO_TRADE`; it does not infer that a candle is confirmed. No Public
-Observation or Public Paper command is enabled. Those modes require runtime-
-matched boundary evidence, explicit owner authorization for the exact
-host/path/method and finite limits, and verified current rules before any
-market request. Public Paper additionally requires confirmed market state,
-fresh data, and a healthy reconciled ledger.
+Observation or Public Paper command is enabled. Both modes require runtime-
+matched boundary evidence and explicit owner authorization for the exact
+host/path/method and finite limits before any market request. Public
+Observation does not require trading rules. Public Paper additionally requires
+verified current rules, confirmed market state, fresh data, and a healthy
+reconciled ledger.

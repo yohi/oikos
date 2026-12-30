@@ -15,6 +15,7 @@ import subprocess
 import sysconfig
 import time
 from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 from oikos.activation import (
     MAX_RESPONSE_BYTES,
@@ -427,6 +428,18 @@ class ActivationProtocolTests(unittest.TestCase):
             self.assertIn((str(python_path), str(python_path)), mounted_pairs)
             self.assertEqual(command[-4], str(python_path))
 
+    def test_bubblewrap_probe_does_not_inherit_stdin(self):
+        runner = object.__new__(BubblewrapRunner)
+        runner.app_root = Path.cwd()
+        runner.command = lambda: ["/synthetic/bwrap"]
+        completed = subprocess.CompletedProcess([], 0, "", "")
+
+        with patch("oikos.activation.subprocess.run", return_value=completed) as run:
+            runner.run_probe(timeout_seconds=1)
+
+        self.assertIs(run.call_args.kwargs["stdin"], subprocess.DEVNULL)
+        self.assertTrue(run.call_args.kwargs["capture_output"])
+
     def test_bubblewrap_preflight_only_classifies_namespace_denial_as_not_run(self):
         self.assertIsNotNone(
             _bubblewrap_namespace_unavailable("bwrap: setting up uid map: Operation not permitted")
@@ -567,6 +580,46 @@ class ActivationProtocolTests(unittest.TestCase):
             self.assertTrue(response.ok, response)
             self.assertEqual(json.loads(response.value), {"success": 1, "data": {"test": "ok"}})
             self.assertFalse(path.exists())
+
+    def test_failed_broker_response_with_ok_code_is_invalid(self):
+        payload = json.dumps({
+            "id": "req-1",
+            "ok": False,
+            "code": "OK",
+            "body": None,
+            "reason": "synthetic failure",
+        }).encode()
+
+        result = decode_response(payload, "req-1", 10)
+
+        self.assertEqual(result.code, "INVALID_RESPONSE")
+
+    def test_broker_normalizes_failed_transport_result_with_ok_code(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "broker.sock"
+
+            class TestTransport:
+                def get(self, request, *, timeout_seconds, max_response_bytes):
+                    return Result(None, "OK", "synthetic invalid failure")
+
+            broker = BrokerServer(
+                path, PublicPolicy(), TestTransport(), allowed_uid=os.getuid(),
+                max_requests=1,
+            )
+            broker.open()
+            thread = threading.Thread(target=broker.serve_one)
+            thread.start()
+            client = SocketPublicTransport(path, PublicPolicy())
+            response = client.get(
+                PublicPolicy().resolve(PublicRequest("depth", "btc_jpy")).value,
+                timeout_seconds=2,
+                max_response_bytes=1024,
+            )
+            thread.join(timeout=2)
+            broker.close()
+
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(response.code, "INVALID_RESPONSE")
 
     def test_broker_refuses_preexisting_socket_without_unlinking(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1252,8 +1305,6 @@ class ActivationProtocolTests(unittest.TestCase):
                     if not broker_closing.is_set():
                         broker_errors.append(exc)
 
-            thread = threading.Thread(target=serve_requests)
-            thread.start()
             runner = BubblewrapRunner(
                 shutil.which("bwrap"),
                 sys.executable,
@@ -1262,6 +1313,8 @@ class ActivationProtocolTests(unittest.TestCase):
                 runtime,
                 runtime_files=_bubblewrap_runtime_files(Path.cwd()),
             )
+            thread = threading.Thread(target=serve_requests)
+            thread.start()
             result = runner.run_probe(timeout_seconds=10)
             broker_closing.set()
             broker.close()

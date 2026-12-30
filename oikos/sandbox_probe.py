@@ -11,7 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, "/app")
 
-from oikos.activation import SocketPublicTransport
+from oikos.activation import SocketPublicTransport, StorageGuard, StorageLimits
 from oikos.data import load_config, load_frozen_dataset, save_frozen_dataset
 from oikos.domain import Group, Mode
 from oikos.engine import Engine
@@ -147,7 +147,14 @@ def main() -> int:
             max_polls = targets.get("max_polls")
             if isinstance(max_polls, bool) or not isinstance(max_polls, int) or max_polls <= 0:
                 return 5
-            loop = PaperLoop(engine, adapter, max_polls=max_polls)
+            loop = PaperLoop(
+                engine,
+                adapter,
+                max_polls=max_polls,
+                storage_guard=StorageGuard(
+                    StorageLimits(minimum_available_bytes=0)
+                ),
+            )
             outcomes = [loop.poll_once() for _ in range(max_polls)]
             forward_ok = all(result.ok for result in outcomes)
             if forward_ok:
