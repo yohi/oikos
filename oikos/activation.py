@@ -424,7 +424,7 @@ class BrokerServer:
         self.max_response_bytes = max_response_bytes
         self.minimum_interval_seconds = minimum_interval_seconds
         self.requests = 0
-        self._last_request_at = 0.0
+        self._last_request_at: float | None = None
         self._listener: socket.socket | None = None
         self._socket_identity: tuple[int, int] | None = None
 
@@ -481,7 +481,8 @@ class BrokerServer:
                                 "broker request limit reached")
                     return
                 now = time.monotonic()
-                if now - self._last_request_at < self.minimum_interval_seconds:
+                if (self._last_request_at is not None
+                        and now - self._last_request_at < self.minimum_interval_seconds):
                     self._reply(connection, request_id, False, "RATE_LIMITED", None,
                                 "broker request interval limit reached")
                     return

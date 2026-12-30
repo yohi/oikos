@@ -581,6 +581,48 @@ class ActivationProtocolTests(unittest.TestCase):
             self.assertEqual(json.loads(response.value), {"success": 1, "data": {"test": "ok"}})
             self.assertFalse(path.exists())
 
+    def test_broker_allows_first_request_before_monotonic_interval(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "broker.sock"
+
+            class TestTransport:
+                calls = 0
+
+                def get(self, request, *, timeout_seconds, max_response_bytes):
+                    self.calls += 1
+                    return Result(b"{}")
+
+            transport = TestTransport()
+            broker = BrokerServer(
+                path,
+                PublicPolicy(),
+                transport,
+                allowed_uid=os.getuid(),
+                max_requests=2,
+                minimum_interval_seconds=1.0,
+            )
+            broker.open()
+            thread = threading.Thread(target=broker.serve_requests, args=(2,))
+            thread.start()
+            client = SocketPublicTransport(path, PublicPolicy())
+            request = PublicPolicy().resolve(PublicRequest("depth", "btc_jpy")).value
+
+            with patch("oikos.activation.time.monotonic", return_value=0.1):
+                first_response = client.get(
+                    request, timeout_seconds=2, max_response_bytes=1024
+                )
+                second_response = client.get(
+                    request, timeout_seconds=2, max_response_bytes=1024
+                )
+
+            thread.join(timeout=2)
+            broker.close()
+
+            self.assertFalse(thread.is_alive())
+            self.assertTrue(first_response.ok, first_response)
+            self.assertEqual(second_response.code, "RATE_LIMITED")
+            self.assertEqual(transport.calls, 1)
+
     def test_failed_broker_response_with_ok_code_is_invalid(self):
         payload = json.dumps({
             "id": "req-1",
