@@ -63,3 +63,19 @@ python3 -m oikos paper \
 これは想定された拒否です。Python標準ライブラリーのHTTPS Transportと公式Response Schema正規化処理はありますが、独立したEgress境界は未検証です。テスト内ではオフラインMock Transportを使って`PaperLoop`を実行できますが、実市場接続ではありません。このCLIを検証済みの公開Forward Paper実行として扱わないでください。現在の手数料、最小数量、精度も確定していません。
 
 Public Policyは固定版の公式API仕様にあるBTC/JPYのRead Pathだけを対応付けます。Mock Responseは実際の通信やNetwork Isolationの証明にはなりません。Historical BACKTESTとREPLAYは引き続きオフラインで利用できますが、合成Ruleはbitbankの現在または過去の取引Ruleではありません。
+
+## 起動境界とLocal E2E
+
+起動Runtimeは実市場Runnerではありません。`oikos.public_broker`は型付けされたOperationをBroker側でも検証し、専用Unix Socketを使います。現在のHTTPS TransportにはEgress Guardがないため、Network Socketを開く前に`PAPER_BLOCKED`を返します。`paper` Commandも引き続き拒否され、指定されたDBを作成・Openしません。
+
+Bubblewrapが利用できる場合、Test SuiteにはHost Integration Testが2件あります。1つはHost TCP、IPv6、UDP Listenerと専用Socketを使う境界Testです。もう1つはBubblewrap内で有限回のMock Forwardを行い、Frozen Dataset Export後にREPLAYするTestです。どちらもLocal Test Transportだけを使用します。
+
+```bash
+python3 -m unittest discover -s tests -p test_activation.py -v
+```
+
+Bubblewrap ChildにはRead-OnlyのApplication Tree、分離されたPrivate StateとRuntime Directory、独立Network Namespace、専用Broker Socketだけを公開します。Runtime Mountは明示指定が必要です。`/`、User Home、Linuxbrew全体、Credential、Host Service SocketをBindしてはいけません。Bubblewrap起動失敗時にSandbox外で実行するFallbackはありません。
+
+`PaperLoop`はPollごとにSQLite DBとWAL/SHM/Journalの空き容量を確認し、Response用の容量も予約します。初期値は空き10 GiB以上、計測Ledger容量1 GiB以下です。これはLogやExport Datasetに対する厳密な上限ではありません。Datasetの既存4 MiB制限は維持します。Guard発動時は永続Data Haltを試みます。SQLiteへのHalt書込みが失敗した場合は、その失敗を報告します。自動Restartや確認なしのResumeは禁止です。
+
+現行取引所Fee、数量・価格Increment、最小・最大注文数量、適用日はUNKNOWNです。固定版Schemaでは公式CandlestickのTimestamp境界が確認できないため、正規化は`NO_TRADE`を返します。確定足と推測しません。Public ObservationとPublic PaperのCommandは有効化していません。実市場Requestの前に、Runtimeに結び付いた通信境界Evidenceと、Host/Path/Methodおよび有限上限へのOwner明示承認が必要です。Public Observationには現行Ruleの確認は必要ありません。Public Paperにはさらに現行Ruleの確認、市場状態、Data鮮度、Ledger Reconciliationの確認が必要です。

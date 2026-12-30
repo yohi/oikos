@@ -88,3 +88,45 @@ The public policy maps only fixed BTC/JPY paths documented at the pinned
 official API-spec commit. A mock response is not evidence of live connectivity
 or network isolation. Historical BACKTEST and REPLAY remain available offline;
 their synthetic rules are not current or historical bitbank rules.
+
+## Activation boundary and local E2E
+
+The activation runtime is deliberately not a public-market runner. The bounded
+`oikos.public_broker` process independently validates typed operations and
+uses a private Unix socket. Its current HTTPS transport has no egress guard, so
+it returns `PAPER_BLOCKED` before opening a network socket. The `paper` command
+also remains blocked and does not create or open its requested database.
+
+The full test suite includes two host integration checks when Bubblewrap is
+available: a local TCP/IPv6/UDP listener check plus the dedicated Unix socket,
+and a finite Mock Forward run inside Bubblewrap followed by Frozen Dataset
+export and REPLAY. These use local test transports only:
+
+```bash
+python3 -m unittest discover -s tests -p test_activation.py -v
+```
+
+The Bubblewrap child receives a read-only application tree, separate private
+state and runtime directories, an isolated network namespace, and only the
+dedicated broker socket. Runtime mounts must be explicit; do not bind `/`, the
+user home, a full Linuxbrew tree, credentials, or host service sockets. If
+Bubblewrap setup fails, the test fails; it does not run outside the sandbox.
+
+`PaperLoop` checks the SQLite database and its WAL/SHM/Journal sidecars before
+each poll, reserving space for a response. Defaults are 10 GiB minimum free
+space and 1 GiB maximum measured ledger storage. This is a preflight guard, not
+a hard quota for logs or exported datasets; dataset input/output retains its
+existing 4 MiB limit. A guard failure attempts a durable data halt. If that
+SQLite write fails, the process reports the failure and must not be restarted
+automatically or resumed without reconciliation.
+
+Current exchange fees, quantity/price increments, minimum and maximum order
+sizes, and effective dates remain UNKNOWN. The official candle timestamp
+boundary is not established by the pinned schema, so candlestick normalization
+returns `NO_TRADE`; it does not infer that a candle is confirmed. No Public
+Observation or Public Paper command is enabled. Both modes require runtime-
+matched boundary evidence and explicit owner authorization for the exact
+host/path/method and finite limits before any market request. Public
+Observation does not require trading rules. Public Paper additionally requires
+verified current rules, confirmed market state, fresh data, and a healthy
+reconciled ledger.

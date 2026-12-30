@@ -7,10 +7,10 @@
 
 AI支援型の戦略選択と決定論的な基準戦略を比較する、省トークン・シミュレーション優先の研究フレームワークです。
 
-Historical MVPは固定された合成の過去データを、オフラインの仮想資産シミュレーターで実行します。Phase PではオフラインMock Forward Loopと、bitbank公式API Schemaに基づくFail-Closedの公開データAdapterを追加しました。独立した通信境界と現行取引Ruleが確認されるまで、実際の公開通信は無効です。
+Historical MVPは固定された合成の過去データを、オフラインの仮想資産シミュレーターで実行します。Phase PではオフラインMock Forward Loopと、bitbank公式API Schemaに基づくFail-Closedの公開データAdapterを追加しました。起動作業では制限付きUnix Socket Broker、Bubblewrap隔離下のLocal Mock E2E、Storage Guardを追加しました。完全なRuntime通信境界の証明、現行取引Rule、Ownerの明示承認がそろうまで、実際の公開通信は無効です。
 
 > [!IMPORTANT]
-> HistoricalシミュレーションとMock Forwardテストはオフラインで動きます。標準ライブラリーのHTTPS Transportは独立Egress証明なしではSocketを開かず、`paper`は引き続き拒否されます。実注文、実資金、LLM推論は使用しません。合成データの結果は実市場での収益性を示しません。本ソフトウェアは研究目的であり、投資助言ではありません。
+> HistoricalシミュレーションとMock Forwardテストはオフラインで動きます。標準ライブラリーのHTTPS Transportは独立Egress証明なしではSocketを開かず、`paper`は引き続き拒否されます。Bubblewrap IntegrationではLocal Mock Brokerだけを使います。実市場Request、実注文、実資金、LLM推論は使用しません。合成データの結果は実市場での収益性を示しません。本ソフトウェアは研究目的であり、投資助言ではありません。
 
 ## クイックスタート
 
@@ -36,6 +36,7 @@ python3 -m oikos backtest \
 - 同一Engine、Broker、SQLite Ledger、Checkpointを使うMock Forward処理。
 - Frozen Dataset出力と、経済結果が一致するREPLAY。
 - 固定された公開Request対応表と公式Response Schemaの正規化。独立Egress証明と完全な取引Ruleがない場合、公開Transportは無効です。
+- 制限付きLength-Framed Unix Socket Brokerと有限回数のBubblewrap Mock E2E。実市場を有効化するCLIはありません。
 
 ## 動作概要
 
@@ -53,7 +54,7 @@ python3 -m oikos backtest \
 
 ## 開発状況
 
-Phase H Historical MVPとPhase PのMock Forward E2Eを、合成データでオフライン実行できます。bitbank公式公開Schemaを固定していますが、独立Egress証明と完全な現行取引Ruleが未取得のため、実際の公開通信は無効です。AI Strategistと実市場評価は未実装です。
+Phase H Historical MVP、Phase PのMock Forward E2E、Bubblewrap隔離下のLocal Mock E2Eを、合成データでオフライン実行できます。bitbank公式公開Schemaを固定していますが、完全なRuntime通信境界の証明、現行取引Rule、Human Ownerの明示承認が未取得のため、実際の公開通信は無効です。AI Strategistと実市場評価は未実装です。
 
 ## ライセンス
 

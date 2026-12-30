@@ -4,10 +4,10 @@
 
 A token-efficient, simulation-first research framework for comparing AI-assisted strategy selection with deterministic baselines.
 
-Oikos runs fixed synthetic historical data through an offline virtual portfolio simulator. Phase P adds an offline Mock forward loop and a fail-closed public-data adapter based on the official bitbank API schema. Real public requests remain disabled until an independent network boundary and complete current instrument rules are verified.
+Oikos runs fixed synthetic historical data through an offline virtual portfolio simulator. Phase P adds an offline Mock forward loop and a fail-closed public-data adapter based on the official bitbank API schema. The activation work adds a restricted Unix-socket broker, a Bubblewrap-isolated local Mock E2E, and a storage guard. Real public requests remain disabled pending a complete runtime-boundary proof, current instrument rules, and explicit owner approval.
 
 > [!IMPORTANT]
-> Historical simulation and Mock forward tests are offline. The standard-library HTTPS transport refuses to open a socket without independent egress proof; `paper` remains blocked. No real orders, funds, or LLM are used. Synthetic results do not establish real-market profitability. This is research software, not investment advice.
+> Historical simulation and Mock forward tests are offline. The standard-library HTTPS transport refuses to open a socket without independent egress proof; `paper` remains blocked. The Bubblewrap integration uses only a local Mock broker. No real market requests, orders, funds, or LLM are used. Synthetic results do not establish real-market profitability. This is research software, not investment advice.
 
 ## Quick start
 
@@ -33,6 +33,7 @@ See [Getting started](docs/getting-started.md) for replay, reporting, pause and 
 - Mock forward processing through the same Engine, Broker, SQLite ledger and checkpoints.
 - Frozen Dataset export and REPLAY with matching economic results.
 - Fixed public-request mapping and official response-schema normalization; public transport remains fail-closed without independent egress proof and complete trading rules.
+- Restricted length-framed Unix-socket broker and finite Bubblewrap Mock E2E; no live activation command is provided.
 
 ## How it works
 
@@ -50,7 +51,7 @@ Frozen, labelled synthetic observations feed Oikos's causal clock and determinis
 
 ## Development status
 
-Phase H Historical MVP and Phase P's Mock Forward E2E are implemented for offline synthetic data. Official public response schemas are pinned, while public network activation remains blocked pending independent egress proof and complete current trading rules. AI Strategist and real-market evaluation are not implemented.
+Phase H Historical MVP, Phase P's Mock Forward E2E, and a Bubblewrap-isolated local Mock E2E are implemented for offline synthetic data. Official public response schemas are pinned, while public network activation remains blocked pending full boundary verification, complete current instrument rules, and explicit Human Owner approval. AI Strategist and real-market evaluation are not implemented.
 
 ## License
 

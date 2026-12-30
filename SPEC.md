@@ -1,8 +1,8 @@
 # Oikos technical specification
 
-Revision: R0.1.2 | Date: 2026-12-07 (JST)
+Revision: R0.1.3 | Date: 2026-12-29 (JST)
 
-Status: initial design accepted through PR #1; Hybrid architecture accepted by the Human Owner. This revision and its implementation plan are authorized as documentation only. Detailed evaluation parameters, dependency execution and implementation are not authorized. This document is the single normative technical source, not evidence of runtime success.
+Status: initial design accepted through PR #1; Hybrid architecture accepted by the Human Owner. The Public Paper Activation task is separately authorized for local implementation and offline verification only; public-market requests, real trading, additional installation and OS changes remain prohibited. This document is the single normative technical source, not evidence of runtime success.
 
 ## 1. Purpose and scope
 
@@ -32,6 +32,10 @@ flowchart TD
 ```
 
 Use the accepted Hybrid approach: Oikos owns a narrow Python standard-library public-data adapter; the bitbank CLI and its paper backend are not runtime dependencies. Its fixed request map is based on the official API documentation at `bitbankinc/bitbank-api-docs` commit `a57bd5e7e0460b73baefa22082b892bfb33b4afd`. The adapter supports only documented public GET paths and validates response schemas; undocumented fee, precision, and minimum-order rules remain unavailable and MUST NOT be invented. Public activation remains disabled until an independent egress boundary and complete current instrument rules are separately verified and authorized. Enforce the boundary before transmission for exact HTTPS host, path and GET method; host-only allowlisting is insufficient because `api.bitbank.cc` serves public and private endpoints. Deny redirects and unapproved requests. No exchange secrets or shared authenticated profiles. Offline modes disable network access. LLM runtime has no order tool, shell or write capability.
+
+The local activation boundary consists of a dedicated finite broker process configured for Public HTTPS transport and a Bubblewrap child with an independent network namespace. The child can reach market data only through a private, owner-only Unix socket using a length-framed strict request schema; the broker independently resolves each typed operation through the Public Policy and cannot accept arbitrary URLs, methods, headers or proxy settings. Broker/socket failure MUST fail closed with no direct-HTTPS fallback. Runtime and state mounts are explicit; host roots, home directories, credentials, service sockets and inherited descriptors MUST NOT be exposed. Local Mock E2E evidence is not public-network authorization or proof of current exchange rules. Public Paper remains blocked absent a runtime-matched boundary result, exact human approval and verified current rules. Public Observation may collect data without trading rules only after boundary and communication approval; Paper additionally requires rules, market-state and ledger checks.
+
+The initial Storage Guard checks free space and the existing SQLite database/WAL/SHM/Journal size before each poll, with a response reserve. Its thresholds are configuration, not an exact filesystem quota; logs and frozen exports retain their separate limits. Failure halts new polls and attempts to persist a data halt. A failed halt write is an unresolved recovery state and MUST NOT be reported as safely persisted.
 
 Oikos MUST own the simulation clock, deterministic order/fill identities, virtual execution and accounting in all three modes via a single Thin Simulator. Upstream paper commands, portfolio files, fills and reset are excluded. The selection rests on fixed-source incompatibilities, not completed CLI runtime testing; see the [design record](docs/superpowers/specs/2026-12-06-oikos-design.md). Reuse only the minimum public adapter; CCXT or an official SDK is conditional. Do not build a generic multi-exchange framework. Report actual adapter, simulator and model identities. All comparable groups use identical execution assumptions.
 

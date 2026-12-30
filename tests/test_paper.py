@@ -8,6 +8,7 @@ from pathlib import Path
 
 from oikos.data import load_config, load_frozen_dataset, save_frozen_dataset
 from oikos.domain import Group, Mode, Result, RuntimeState
+from oikos.activation import MAX_RESPONSE_BYTES, StorageGuard, StorageLimits
 from oikos.engine import Engine
 from oikos.ledger import Ledger
 from oikos.paper import PaperLoop
@@ -89,7 +90,22 @@ class PaperLoopTests(unittest.TestCase):
         adapter = PublicDataAdapter(
             PublicPolicy(), FixtureTransport(events), offline_fixture=True
         )
-        return PaperLoop(engine=engine, adapter=adapter, max_polls=max_polls), adapter
+        return PaperLoop(
+            engine=engine,
+            adapter=adapter,
+            max_polls=max_polls,
+            storage_guard=StorageGuard(StorageLimits(minimum_available_bytes=0)),
+        ), adapter
+
+    def test_normal_test_loop_uses_storage_guard_without_free_space_floor(self):
+        engine, ledger = self._engine(
+            "test-storage-floor", self.directory / "test-storage-floor.sqlite3"
+        )
+
+        loop, _ = self._loop(FIXTURE.events, engine, max_polls=1)
+
+        self.assertEqual(loop.storage_guard.limits.minimum_available_bytes, 0)
+        ledger.close()
 
     def _interrupt_after_cash(self, engine, event):
         process = engine._process_group
@@ -145,6 +161,98 @@ class PaperLoopTests(unittest.TestCase):
             ledger.checkpoint("variable-updates", Group.CASH),
             self._retime_events(FIXTURE.events, 30)[-1].id,
         )
+        ledger.close()
+
+    def test_storage_guard_blocks_poll_before_transport(self):
+        engine, ledger = self._engine(
+            "storage-block", self.directory / "storage-block.sqlite3"
+        )
+        adapter = PublicDataAdapter(
+            PublicPolicy(), FixtureTransport(FIXTURE.events), offline_fixture=True
+        )
+        loop = PaperLoop(
+            engine,
+            adapter,
+            max_polls=1,
+            storage_guard=StorageGuard(
+                StorageLimits(minimum_available_bytes=10**100,
+                              maximum_run_storage_bytes=1024**3)
+            ),
+        )
+
+        result = loop.poll_once()
+
+        self.assertEqual(result.code, "STORAGE_GUARD")
+        self.assertEqual(adapter.transport.calls, 0)
+        self.assertEqual(ledger.state("storage-block"), RuntimeState.HALTED_DATA)
+        ledger.close()
+
+    def test_storage_guard_failure_stops_same_loop_after_durable_halt(self):
+        engine, ledger = self._engine(
+            "storage-fail-once", self.directory / "storage-fail-once.sqlite3"
+        )
+        adapter = PublicDataAdapter(
+            PublicPolicy(), FixtureTransport(FIXTURE.events), offline_fixture=True
+        )
+
+        class FailOnceGuard(StorageGuard):
+            calls = 0
+
+            def check_ledger(self, ledger_path, *, reserve_bytes=MAX_RESPONSE_BYTES):
+                self.calls += 1
+                if self.calls == 1:
+                    raise OSError("synthetic storage guard failure")
+
+        guard = FailOnceGuard()
+        loop = PaperLoop(engine, adapter, max_polls=3, storage_guard=guard)
+
+        first = loop.poll_once()
+        recovered = loop.poll_once()
+
+        self.assertEqual(first.code, "STORAGE_GUARD")
+        self.assertEqual(recovered.code, "HALTED")
+        self.assertEqual(guard.calls, 1)
+        self.assertEqual(adapter.transport.calls, 0)
+        self.assertEqual(ledger.state("storage-fail-once"), RuntimeState.HALTED_DATA)
+        self.assertEqual(ledger.snapshots("storage-fail-once", Group.CASH), ())
+        self.assertEqual(ledger.fills("storage-fail-once"), ())
+        ledger.close()
+
+    def test_storage_guard_failure_stops_same_loop_when_durable_halt_fails(self):
+        engine, ledger = self._engine(
+            "storage-halt-fail", self.directory / "storage-halt-fail.sqlite3"
+        )
+        adapter = PublicDataAdapter(
+            PublicPolicy(), FixtureTransport(FIXTURE.events), offline_fixture=True
+        )
+
+        class FailOnceGuard(StorageGuard):
+            calls = 0
+
+            def check_ledger(self, ledger_path, *, reserve_bytes=MAX_RESPONSE_BYTES):
+                self.calls += 1
+                if self.calls == 1:
+                    raise OSError("synthetic storage guard failure")
+
+        guard = FailOnceGuard()
+        loop = PaperLoop(engine, adapter, max_polls=3, storage_guard=guard)
+        engine.halt_data = lambda reason: Result(
+            None, "HALTED", "synthetic durable halt failure"
+        )
+
+        first = loop.poll_once()
+        recovered = loop.poll_once()
+
+        self.assertEqual(first.code, "HALTED")
+        self.assertIn("durable halt failed", first.reason)
+        self.assertIn("recovery required", first.reason)
+        self.assertEqual(recovered.code, "HALTED")
+        self.assertIn("recovery required", recovered.reason)
+        self.assertEqual(guard.calls, 1)
+        self.assertEqual(adapter.transport.calls, 0)
+        self.assertEqual(ledger.state("storage-halt-fail"), RuntimeState.PAPER_ACTIVE)
+        self.assertEqual(ledger.snapshots("storage-halt-fail", Group.CASH), ())
+        self.assertEqual(ledger.fills("storage-halt-fail"), ())
         ledger.close()
 
     def test_forward_halts_when_update_gap_exceeds_max_gap(self):
@@ -427,6 +535,7 @@ class PaperLoopTests(unittest.TestCase):
             engine,
             PublicDataAdapter(PublicPolicy(), transport, offline_fixture=True),
             max_polls=1,
+            storage_guard=StorageGuard(StorageLimits(minimum_available_bytes=0)),
         )
 
         self.assertEqual(loop.poll_once().code, "NO_TRADE")
@@ -499,7 +608,12 @@ class PaperLoopTests(unittest.TestCase):
             def read(self, request):
                 return Result(None)
 
-        result = PaperLoop(engine, EmptyOkAdapter(), max_polls=1).poll_once()
+        result = PaperLoop(
+            engine,
+            EmptyOkAdapter(),
+            max_polls=1,
+            storage_guard=StorageGuard(StorageLimits(minimum_available_bytes=0)),
+        ).poll_once()
 
         self.assertFalse(result.ok)
         self.assertEqual(result.code, "INVALID_INPUT")
@@ -517,7 +631,12 @@ class PaperLoopTests(unittest.TestCase):
                 adapter = PublicDataAdapter(
                     PublicPolicy(), transport, offline_fixture=True
                 )
-                loop = PaperLoop(engine, adapter, max_polls=2)
+                loop = PaperLoop(
+                    engine,
+                    adapter,
+                    max_polls=2,
+                    storage_guard=StorageGuard(StorageLimits(minimum_available_bytes=0)),
+                )
 
                 first = loop.poll_once()
                 later = loop.poll_once()
@@ -538,6 +657,7 @@ class PaperLoopTests(unittest.TestCase):
             engine,
             PublicDataAdapter(PublicPolicy(), transport, offline_fixture=True),
             max_polls=1,
+            storage_guard=StorageGuard(StorageLimits(minimum_available_bytes=0)),
         )
         self.assertEqual(loop.poll_once().code, "INVALID_INPUT")
         self.assertEqual(ledger.state("adapter-restart"), RuntimeState.HALTED_DATA)
@@ -551,6 +671,7 @@ class PaperLoopTests(unittest.TestCase):
                 PublicPolicy(), valid_transport, offline_fixture=True
             ),
             max_polls=1,
+            storage_guard=StorageGuard(StorageLimits(minimum_available_bytes=0)),
         )
         result = retry.poll_once()
         self.assertEqual(result.code, "HALTED")
@@ -814,7 +935,12 @@ class PaperLoopTests(unittest.TestCase):
     def test_no_boundary_proof_disables_public_transport(self):
         engine, ledger = self._engine("blocked", self.directory / "blocked.sqlite3")
         adapter = PublicDataAdapter(PublicPolicy())
-        loop = PaperLoop(engine, adapter, max_polls=1)
+        loop = PaperLoop(
+            engine,
+            adapter,
+            max_polls=1,
+            storage_guard=StorageGuard(StorageLimits(minimum_available_bytes=0)),
+        )
         self.assertEqual(loop.poll_once().code, "PAPER_BLOCKED")
         self.assertIsNone(ledger.checkpoint("blocked", Group.CASH))
         ledger.close()
