@@ -66,8 +66,13 @@ def _valid_config(config: object) -> bool:
     if (not isinstance(config, dict)
             or set(config) != {"max_requests", "minimum_interval_milliseconds"}):
         return False
-    max_requests = config["max_requests"]
-    interval = config["minimum_interval_milliseconds"]
+    return _valid_worker_limits(
+        config["max_requests"],
+        config["minimum_interval_milliseconds"],
+    )
+
+
+def _valid_worker_limits(max_requests: object, interval: object) -> bool:
     return (
         isinstance(max_requests, int)
         and not isinstance(max_requests, bool)
@@ -79,6 +84,13 @@ def _valid_config(config: object) -> bool:
 
 
 def _run_worker(max_requests: int, minimum_interval_milliseconds: int) -> int:
+    if (isinstance(max_requests, bool)
+            or not isinstance(max_requests, int)
+            or not 1 <= max_requests <= 10
+            or isinstance(minimum_interval_milliseconds, bool)
+            or not isinstance(minimum_interval_milliseconds, int)
+            or minimum_interval_milliseconds != 1000):
+        return 2
     profile = ObservationProfile.initial_public_observation()
     policy = PublicPolicy()
     transport = SocketPublicTransport(

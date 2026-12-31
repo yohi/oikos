@@ -332,6 +332,38 @@ class RuntimeBoundEgressGuard:
         return True
 
 
+def _resolve_observation_output_path(output_dir: Path) -> Path:
+    output_root = Path.cwd().resolve()
+    requested_output = Path(output_dir)
+    if requested_output.is_symlink():
+        raise FileExistsError("observation output must not be a symlink")
+    if not requested_output.is_absolute():
+        requested_output = output_root / requested_output
+    try:
+        resolved_output = requested_output.resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError("observation output path cannot be resolved") from exc
+    if resolved_output == output_root or not resolved_output.is_relative_to(output_root):
+        raise ValueError("observation output must stay within the current working directory")
+    return resolved_output
+
+
+def _validate_store_identity(
+    run_id: str,
+    *,
+    source: str,
+    policy_digest: str,
+    runtime_identity: str,
+    run_id_pattern: re.Pattern,
+) -> None:
+    if not isinstance(run_id, str) or not run_id_pattern.fullmatch(run_id):
+        raise ValueError("observation run id is invalid")
+    if source not in {"MOCK", "PUBLIC"}:
+        raise ValueError("observation source is invalid")
+    if not policy_digest or not runtime_identity:
+        raise ValueError("observation runtime and policy identities are required")
+
+
 class ObservationStore:
     """Append-only JSONL observations with a digest-bound completion manifest."""
 
@@ -351,25 +383,14 @@ class ObservationStore:
         limits: ObservationLimits | None = None,
         storage_guard: StorageGuard | None = None,
     ):
-        if not isinstance(run_id, str) or not self._RUN_ID.fullmatch(run_id):
-            raise ValueError("observation run id is invalid")
-        if source not in {"MOCK", "PUBLIC"}:
-            raise ValueError("observation source is invalid")
-        if not policy_digest or not runtime_identity:
-            raise ValueError("observation runtime and policy identities are required")
-        output_root = Path.cwd().resolve()
-        requested_output = Path(output_dir)
-        if requested_output.is_symlink():
-            raise FileExistsError("observation output must not be a symlink")
-        if not requested_output.is_absolute():
-            requested_output = output_root / requested_output
-        try:
-            self.output_dir = requested_output.resolve()
-        except (OSError, RuntimeError) as exc:
-            raise ValueError("observation output path cannot be resolved") from exc
-        if (self.output_dir == output_root
-                or not self.output_dir.is_relative_to(output_root)):
-            raise ValueError("observation output must stay within the current working directory")
+        _validate_store_identity(
+            run_id,
+            source=source,
+            policy_digest=policy_digest,
+            runtime_identity=runtime_identity,
+            run_id_pattern=self._RUN_ID,
+        )
+        self.output_dir = _resolve_observation_output_path(output_dir)
         if self.output_dir.exists() or self.output_dir.is_symlink():
             raise FileExistsError("observation output already exists")
         parent = self.output_dir.parent
@@ -599,7 +620,6 @@ def run_mock_observation(
             transport=transport,
             max_requests=max_requests,
             limits=limits,
-            started_at=started_at,
         )
         try:
             context.identity = _wait_for_runtime_identity(
@@ -748,7 +768,6 @@ def _start_mock_runtime(
     transport,
     max_requests: int,
     limits: ObservationLimits,
-    started_at: float,
 ) -> _MockRuntimeContext:
     import subprocess
     import threading
