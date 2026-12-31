@@ -39,48 +39,16 @@ from oikos.public_policy import PublicPolicy, PublicRequest
 
 class ObservationBudgetTests(unittest.TestCase):
     def test_absolute_deadline_stops_and_reaps_active_https_process_before_worker(self):
-        import subprocess
-        from oikos.public_data import HTTPSPublicTransport
-
-        class EnabledPolicy(PublicPolicy):
-            boundary_verified = True
-
-        class Guard:
-            def allow_https(self, method, host, path):
-                return True
-
-        class HangingTransport(HTTPSPublicTransport):
-            def _start_network_process(self, request, *, timeout_seconds, max_response_bytes):
-                return subprocess.Popen(
-                    [sys.executable, "-c", "import time; time.sleep(30)"],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    close_fds=True,
-                )
-
-        transport = HangingTransport(EnabledPolicy(), Guard())
-        request = transport.policy.resolve(PublicRequest("ticker", "btc_jpy")).value
-        transport_thread = threading.Thread(
-            target=transport.get,
-            kwargs={
-                "request": request,
-                "timeout_seconds": 30,
-                "max_response_bytes": 1024,
-            },
+        from tests.observation_test_support import (
+            ControlledProcessTransport,
+            sleeping_process_command,
+            start_sleeping_worker,
+            start_transport_request,
         )
-        transport_thread.start()
-        deadline = time.monotonic() + 2
-        while transport.active_process is None and time.monotonic() < deadline:
-            time.sleep(0.01)
-        self.assertIsNotNone(transport.active_process)
-        network_process = transport.active_process
-        worker = subprocess.Popen(
-            [sys.executable, "-c", "import time; time.sleep(30)"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
+
+        transport = ControlledProcessTransport(sleeping_process_command())
+        _, transport_thread, network_process, _ = start_transport_request(transport)
+        worker = start_sleeping_worker()
         started_at = time.monotonic()
         stdout, stderr, reason = _collect_mock_worker_output(
             worker,
@@ -99,25 +67,12 @@ class ObservationBudgetTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started_at, 2.0)
 
     def test_keyboard_interrupt_cleanup_stops_network_process_worker_and_writes_manifest(self):
-        import subprocess
-        from oikos.public_data import HTTPSPublicTransport
-
-        class EnabledPolicy(PublicPolicy):
-            boundary_verified = True
-
-        class Guard:
-            def allow_https(self, method, host, path):
-                return True
-
-        class HangingTransport(HTTPSPublicTransport):
-            def _start_network_process(self, request, *, timeout_seconds, max_response_bytes):
-                return subprocess.Popen(
-                    [sys.executable, "-c", "import time; time.sleep(30)"],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    close_fds=True,
-                )
+        from tests.observation_test_support import (
+            ControlledProcessTransport,
+            sleeping_process_command,
+            start_sleeping_worker,
+            start_transport_request,
+        )
 
         class Server:
             requests = 0
@@ -125,28 +80,9 @@ class ObservationBudgetTests(unittest.TestCase):
             def close(self):
                 pass
 
-        transport = HangingTransport(EnabledPolicy(), Guard())
-        request = transport.policy.resolve(PublicRequest("ticker", "btc_jpy")).value
-        transport_thread = threading.Thread(
-            target=transport.get,
-            kwargs={
-                "request": request,
-                "timeout_seconds": 30,
-                "max_response_bytes": 1024,
-            },
-        )
-        transport_thread.start()
-        deadline = time.monotonic() + 2
-        while transport.active_process is None and time.monotonic() < deadline:
-            time.sleep(0.01)
-        self.assertIsNotNone(transport.active_process)
-        network_process = transport.active_process
-        worker = subprocess.Popen(
-            [sys.executable, "-c", "import time; time.sleep(30)"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
+        transport = ControlledProcessTransport(sleeping_process_command())
+        _, transport_thread, network_process, _ = start_transport_request(transport)
+        worker = start_sleeping_worker()
         server_thread = threading.Thread(target=lambda: None)
         server_thread.start()
         server_thread.join()
@@ -182,48 +118,16 @@ class ObservationBudgetTests(unittest.TestCase):
         self.assertEqual(manifest["status"], "INCOMPLETE")
 
     def test_runtime_invalidation_stops_active_https_process_before_deadline(self):
-        import subprocess
-        from oikos.public_data import HTTPSPublicTransport
-
-        class EnabledPolicy(PublicPolicy):
-            boundary_verified = True
-
-        class Guard:
-            def allow_https(self, method, host, path):
-                return True
-
-        class HangingTransport(HTTPSPublicTransport):
-            def _start_network_process(self, request, *, timeout_seconds, max_response_bytes):
-                return subprocess.Popen(
-                    [sys.executable, "-c", "import time; time.sleep(30)"],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    close_fds=True,
-                )
-
-        transport = HangingTransport(EnabledPolicy(), Guard())
-        request = transport.policy.resolve(PublicRequest("ticker", "btc_jpy")).value
-        transport_thread = threading.Thread(
-            target=transport.get,
-            kwargs={
-                "request": request,
-                "timeout_seconds": 30,
-                "max_response_bytes": 1024,
-            },
+        from tests.observation_test_support import (
+            ControlledProcessTransport,
+            sleeping_process_command,
+            start_sleeping_worker,
+            start_transport_request,
         )
-        transport_thread.start()
-        deadline = time.monotonic() + 2
-        while transport.active_process is None and time.monotonic() < deadline:
-            time.sleep(0.01)
-        network_process = transport.active_process
-        self.assertIsNotNone(network_process)
-        worker = subprocess.Popen(
-            [sys.executable, "-c", "import time; time.sleep(30)"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
+
+        transport = ControlledProcessTransport(sleeping_process_command())
+        _, transport_thread, network_process, _ = start_transport_request(transport)
+        worker = start_sleeping_worker()
         started_at = time.monotonic()
         stdout, stderr, reason = _collect_mock_worker_output(
             worker,
@@ -654,24 +558,11 @@ class ObservationBudgetTests(unittest.TestCase):
         )
 
     def test_worker_receipt_rejects_invalid_timestamp(self):
+        from tests.observation_test_support import ticker_payload_bytes
+
         profile = ObservationProfile.initial_public_observation()
         policy = PublicPolicy()
-        raw = json.dumps(
-            {
-                "success": 1,
-                "data": {
-                    "sell": "101",
-                    "buy": "100",
-                    "high": "110",
-                    "low": "90",
-                    "open": "95",
-                    "last": "100.5",
-                    "vol": "12.3",
-                    "timestamp": 1,
-                },
-            },
-            separators=(",", ":"),
-        ).encode()
+        raw = ticker_payload_bytes()
         row = {
             "operation": "ticker",
             "receipt_operation": "ticker",
@@ -710,25 +601,12 @@ class ObservationBudgetTests(unittest.TestCase):
             self.assertEqual(store.failed_count, 1)
 
     def test_worker_receipt_rejects_operation_or_digest_mismatch(self):
+        from tests.observation_test_support import ticker_payload_bytes
+
         profile = ObservationProfile.initial_public_observation()
         policy = PublicPolicy()
         received_at = datetime.now(timezone.utc)
-        raw = json.dumps(
-            {
-                "success": 1,
-                "data": {
-                    "sell": "101",
-                    "buy": "100",
-                    "high": "110",
-                    "low": "90",
-                    "open": "95",
-                    "last": "100.5",
-                    "vol": "12.3",
-                    "timestamp": 1,
-                },
-            },
-            separators=(",", ":"),
-        ).encode()
+        raw = ticker_payload_bytes()
         base_row = {
             "operation": "ticker",
             "receipt_operation": "ticker",

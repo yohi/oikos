@@ -74,37 +74,14 @@ class PublicPolicyTests(unittest.TestCase):
                 self.assertIsNotNone(process.returncode)
 
     def test_https_transport_active_network_process_is_terminated_and_reaped(self):
-        class EnabledPolicy(PublicPolicy):
-            boundary_verified = True
-
-        class Guard:
-            def allow_https(self, method, host, path):
-                return True
-
-        class HangingTransport(HTTPSPublicTransport):
-            def _start_network_process(self, request, *, timeout_seconds, max_response_bytes):
-                return subprocess.Popen(
-                    [sys.executable, "-c", "import time; time.sleep(30)"],
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    close_fds=True,
-                )
-
-        transport = HangingTransport(EnabledPolicy(), Guard())
-        request = transport.policy.resolve(PublicRequest("ticker", "btc_jpy")).value
-        result_holder = []
-        thread = threading.Thread(
-            target=lambda: result_holder.append(
-                transport.get(request, timeout_seconds=30, max_response_bytes=1024)
-            )
+        from tests.observation_test_support import (
+            ControlledProcessTransport,
+            sleeping_process_command,
+            start_transport_request,
         )
-        thread.start()
-        deadline = time.monotonic() + 2
-        while transport.active_process is None and time.monotonic() < deadline:
-            time.sleep(0.01)
-        self.assertIsNotNone(transport.active_process)
-        process = transport.active_process
+
+        transport = ControlledProcessTransport(sleeping_process_command())
+        _, thread, process, result_holder = start_transport_request(transport)
         transport.stop_active(grace_seconds=0.1, force_seconds=1.0)
         thread.join(timeout=2)
 
