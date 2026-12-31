@@ -402,7 +402,7 @@ class ActivationProtocolTests(unittest.TestCase):
         interpreter_alias = next(
             Path(fields[0])
             for line in ldd.stdout.splitlines()
-            if "=>" in (fields := line.split())
+            if (fields := line.split())
             and fields[0].startswith("/")
             and Path(fields[0]).is_file()
         )
@@ -490,6 +490,27 @@ class ActivationProtocolTests(unittest.TestCase):
                 discover_runtime_files(Path.cwd(), sys.executable)
 
         self.assertGreater(run.call_args.kwargs["timeout"], 0)
+
+    def test_native_dependency_discovery_saves_arrow_alias_from_fixed_ldd_output(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            root = Path(directory)
+            requested = root / "libalias.so"
+            target = root / "libtarget.so"
+            requested.touch()
+            target.touch()
+            completed = subprocess.CompletedProcess(
+                args=["ldd"],
+                returncode=0,
+                stdout=f"{requested} => {target} (0x0000)\n",
+            )
+
+            with (
+                patch("oikos.activation.shutil.which", return_value="/usr/bin/ldd"),
+                patch("oikos.activation.subprocess.run", return_value=completed),
+            ):
+                paths = _native_dependency_files(Path(sys.executable).resolve())
+
+        self.assertIn(requested.absolute(), paths)
 
     def test_runtime_discovery_ignores_untrusted_math_integer_origins(self):
         from types import SimpleNamespace
@@ -756,11 +777,20 @@ class ActivationProtocolTests(unittest.TestCase):
                     decode_operation(payload)
 
     def test_response_decoder_rejects_duplicate_fields_and_wrong_request_id(self):
+        response = (
+            '"id":"req-1","ok":true,"code":"OK","body":"","reason":"",'
+            '"operation":"ticker","received_at":"2026-01-01T00:00:00Z",'
+            '"raw_payload_digest":"' + "a" * 64 + '"'
+        )
         duplicate = (
-            b'{"id":"req-1","id":"req-1","ok":true,"code":"OK","body":"","reason":""}'
+            ('{' + response.replace(
+                '"id":"req-1"',
+                '"id":"req-1","id":"req-1"',
+                1,
+            ) + '}').encode()
         )
         mismatched = (
-            b'{"id":"other","ok":true,"code":"OK","body":"","reason":""}'
+            ('{' + response.replace('"id":"req-1"', '"id":"other"', 1) + '}').encode()
         )
 
         for payload in (duplicate, mismatched):

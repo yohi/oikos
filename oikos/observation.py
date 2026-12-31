@@ -20,6 +20,14 @@ _RUNTIME_STARTUP_TIMEOUT_SECONDS = 15.0
 _WORKER_STOP_TIMEOUT_SECONDS = 2.0
 
 
+def _fsync_directory(path: Path) -> None:
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 @dataclass(frozen=True)
 class ObservationLimits:
     maximum_http_attempts: int = 10
@@ -407,6 +415,7 @@ class ObservationStore:
         if not parent.is_dir():
             raise ValueError("observation parent directory must already exist")
         self.output_dir.mkdir(mode=0o700)
+        _fsync_directory(parent)
         info = self.output_dir.stat()
         if (info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077):
             raise PermissionError("observation directory must be owner-only")
@@ -422,6 +431,8 @@ class ObservationStore:
         )
         self.started_at = datetime.now(timezone.utc)
         self.attempts = 0
+        self.broker_requests = 0
+        self.transport_attempts = 0
         self.saved_count = 0
         self.failed_count = 0
         self.operation_counts: dict[str, int] = {}
@@ -474,6 +485,8 @@ class ObservationStore:
                 self._utc(datetime.now(timezone.utc)) if status != "RUNNING" else None
             ),
             "attempts": attempts,
+            "broker_requests": self.broker_requests,
+            "transport_attempts": self.transport_attempts,
             "operation_counts": dict(sorted(self.operation_counts.items())),
             "saved_count": self.saved_count,
             "failed_count": self.failed_count,
@@ -496,6 +509,7 @@ class ObservationStore:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temp, self.output_dir / self._MANIFEST_FILE)
+        _fsync_directory(self.output_dir)
         return manifest
 
     def append(
@@ -561,10 +575,14 @@ class ObservationStore:
             self.storage_guard.check(
                 self.output_dir, self._measured_bytes() + len(encoded)
             )
-            with (self.output_dir / self._OBSERVATIONS_FILE).open("ab") as handle:
+            observations = self.output_dir / self._OBSERVATIONS_FILE
+            created = not observations.exists()
+            with observations.open("ab") as handle:
                 handle.write(encoded)
                 handle.flush()
                 os.fsync(handle.fileno())
+            if created:
+                _fsync_directory(self.output_dir)
         except (OSError, ValueError, TypeError) as exc:
             self.failed_count += 1
             self._failed = True
@@ -598,6 +616,8 @@ class ObservationStore:
         ):
             raise ValueError("broker and transport counts are invalid")
         self.attempts = attempts
+        self.broker_requests = broker_requests
+        self.transport_attempts = transport_attempts
         complete = (
             reason == "REQUEST_BUDGET_EXHAUSTED"
             and attempts == self.limits.maximum_http_attempts
@@ -733,9 +753,8 @@ def run_mock_observation(
             _handle_observation_failure(
                 store,
                 context,
-                attempts=budget.attempts,
-                broker_requests=context.server.requests,
-                transport_attempts=transport.calls,
+                budget=budget,
+                transport=transport,
                 expected_operations=expected_operations,
                 cause=exc,
             )
@@ -775,28 +794,28 @@ def _handle_observation_failure(
     store: ObservationStore | None,
     context: _MockRuntimeContext,
     *,
-    attempts: int,
-    broker_requests: int,
-    transport_attempts: int,
+    budget: ObservationBudget,
+    transport: _MockObservationTransport,
     expected_operations: tuple[str, ...],
     cause: BaseException,
 ) -> None:
     failures = []
     try:
-        _finish_incomplete_after_error(
-            store,
-            attempts=attempts,
-            broker_requests=broker_requests,
-            transport_attempts=transport_attempts,
-            expected_operations=expected_operations,
-            cause=cause,
-        )
-    except BaseException as exc:
-        failures.append(("persistence", exc))
-    try:
         context.close()
     except BaseException as exc:
         failures.append(("cleanup", exc))
+    if not failures and store is not None and not store._terminal_written:
+        try:
+            _finish_incomplete_after_error(
+                store,
+                attempts=budget.attempts,
+                broker_requests=context.server.requests,
+                transport_attempts=transport.calls,
+                expected_operations=expected_operations,
+                cause=cause,
+            )
+        except BaseException as exc:
+            failures.append(("persistence", exc))
     if failures:
         details = "; ".join(
             f"{kind}={type(exc).__name__}" for kind, exc in failures

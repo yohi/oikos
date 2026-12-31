@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import shutil
 import sqlite3
 import sys
@@ -125,6 +126,10 @@ def _run_observation(args: argparse.Namespace) -> int:
             "PUBLIC_OBSERVATION_BLOCKED",
             "this command only runs with --mock; no public approval is available",
         )
+    if not isinstance(args.run_id, str) or not re.fullmatch(
+        r"[A-Za-z0-9_-]{1,64}", args.run_id
+    ):
+        return _error("INVALID_INPUT", "observation run id is invalid")
     if args.max_requests > 10 or args.max_duration_seconds > 120:
         return _error(
             "INVALID_INPUT",

@@ -115,6 +115,62 @@ class PublicPolicyTests(unittest.TestCase):
         self.assertEqual(opener.calls, 1)
         self.assertEqual(budget.attempts, 1)
 
+    def test_budget_timeout_is_capped_by_caller_timeout(self):
+        class EnabledPolicy(PublicPolicy):
+            boundary_verified = True
+
+        class Guard:
+            def allow_https(self, method, host, path):
+                return True
+
+        class Response:
+            status = 200
+            headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def geturl(self):
+                return "https://public.bitbank.cc/btc_jpy/ticker"
+
+            def read(self, size):
+                return b"{}"
+
+        class Opener:
+            timeout = None
+
+            def open(self, request, *, timeout):
+                self.timeout = timeout
+                return Response()
+
+        limits = ObservationLimits(
+            maximum_http_attempts=1,
+            maximum_duration_seconds=10,
+            minimum_request_interval_seconds=0.1,
+            request_timeout_seconds=8,
+            maximum_response_bytes=1024,
+            maximum_storage_bytes=16 * 1024 * 1024,
+        )
+        budget = ObservationBudget(limits, started_at=10.0)
+        policy = EnabledPolicy()
+        transport = HTTPSPublicTransport(policy, Guard(), budget=budget)
+        opener = Opener()
+        transport._opener = opener
+        request = policy.resolve(PublicRequest("ticker", "btc_jpy")).value
+
+        with patch("oikos.public_data.time.monotonic", return_value=10.0):
+            result = transport.get(
+                request,
+                timeout_seconds=2,
+                max_response_bytes=1024,
+            )
+
+        self.assertTrue(result.ok)
+        self.assertEqual(opener.timeout, 2)
+
     def test_budgeted_transport_preserves_last_attempt_exception_reason(self):
         class EnabledPolicy(PublicPolicy):
             boundary_verified = True

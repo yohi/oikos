@@ -94,6 +94,36 @@ class ObservationCliTests(unittest.TestCase):
             self.assertIn("INVALID_INPUT", stderr.getvalue())
             self.assertFalse((root / "observations" / "run-1").exists())
 
+    def test_observe_rejects_invalid_run_id_before_starting_worker(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            root = Path(directory)
+            stderr = io.StringIO()
+            stdout = io.StringIO()
+            original = Path.cwd()
+            os.chdir(root)
+            try:
+                with (
+                    patch("sys.stderr", stderr),
+                    patch("sys.stdout", stdout),
+                    patch(
+                        "oikos.observation.run_mock_observation",
+                        create=True,
+                        return_value={"manifest": {"status": "INCOMPLETE"}},
+                    ) as run,
+                ):
+                    exit_code = main([
+                        "observe",
+                        "--mock",
+                        "--run-id", "invalid/run",
+                        "--output-dir", "observations/run-1",
+                    ])
+            finally:
+                os.chdir(original)
+
+        self.assertEqual(exit_code, 2)
+        self.assertIn("INVALID_INPUT", stderr.getvalue())
+        run.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

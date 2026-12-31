@@ -200,6 +200,9 @@ class ObservationBudgetTests(unittest.TestCase):
             self.assertEqual(row["validation_result"], "NO_TRADE")
             self.assertEqual(manifest["status"], "COMPLETE")
             self.assertEqual(manifest["saved_count"], 1)
+            self.assertEqual(manifest["attempts"], 1)
+            self.assertEqual(manifest["broker_requests"], 1)
+            self.assertEqual(manifest["transport_attempts"], 1)
             self.assertTrue((output / "manifest.json").is_file())
 
     def test_worker_receipt_time_survives_delayed_parent_normalization(self):
@@ -446,11 +449,20 @@ class ObservationBudgetTests(unittest.TestCase):
 
     def test_store_completion_requires_budget_counts_and_operation_sequence(self):
         cases = (
-            ("insufficient", 0, 0, 0, ("ticker",)),
-            ("excessive", 2, 2, 2, ("ticker",)),
-            ("broker_mismatch", 1, 0, 1, ("ticker",)),
+            ("insufficient", 0, 0, 0, (), ()),
+            ("excessive", 2, 2, 2, ("ticker", "depth"), ("ticker", "depth")),
+            ("broker_mismatch", 1, 0, 1, ("ticker",), ("ticker",)),
+            ("transport_mismatch", 1, 1, 0, ("ticker",), ("ticker",)),
+            ("operation_sequence", 1, 1, 1, ("ticker",), ("depth",)),
         )
-        for name, attempts, broker_requests, transport_attempts, operations in cases:
+        for (
+            name,
+            attempts,
+            broker_requests,
+            transport_attempts,
+            saved_operations,
+            expected_operations,
+        ) in cases:
             with self.subTest(name=name), tempfile.TemporaryDirectory(
                 dir=Path.cwd()
             ) as directory:
@@ -466,15 +478,143 @@ class ObservationBudgetTests(unittest.TestCase):
                     ),
                 )
 
+                now = datetime.now(timezone.utc)
+                for operation in saved_operations:
+                    self.assertTrue(
+                        store.append(
+                            operation=operation,
+                            provider="mock",
+                            pair="btc_jpy",
+                            raw_payload=b"{}",
+                            normalized_payload=None,
+                            source_timestamp=None,
+                            received_at=now,
+                            availability_at=now,
+                            schema_identity="schema",
+                            adapter_version="1",
+                            validation_result="VALID",
+                        ).ok
+                    )
+
                 manifest = store.finish(
                     reason="REQUEST_BUDGET_EXHAUSTED",
                     attempts=attempts,
                     broker_requests=broker_requests,
                     transport_attempts=transport_attempts,
-                    expected_operations=operations,
+                    expected_operations=expected_operations,
                 )
 
                 self.assertEqual(manifest["status"], "INCOMPLETE")
+
+    def test_observation_store_syncs_directories_for_durable_files(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            parent = Path(directory)
+            output = parent / "run-1"
+            with (
+                patch(
+                    "oikos.observation._fsync_directory",
+                    side_effect=OSError("parent sync failed"),
+                ),
+                self.assertRaisesRegex(OSError, "parent sync failed"),
+            ):
+                ObservationStore(
+                    parent / "failed-run",
+                    run_id="failed-run",
+                    source="MOCK",
+                    policy_digest="sha256:policy",
+                    runtime_identity="sha256:runtime",
+                )
+
+            with patch("oikos.observation._fsync_directory") as sync_directory:
+                store = ObservationStore(
+                    output,
+                    run_id="run-1",
+                    source="MOCK",
+                    policy_digest="sha256:policy",
+                    runtime_identity="sha256:runtime",
+                    limits=ObservationLimits(maximum_http_attempts=1),
+                    storage_guard=StorageGuard(
+                        StorageLimits(minimum_available_bytes=1)
+                    ),
+                )
+                sync_directory.assert_any_call(parent)
+                sync_directory.assert_any_call(output)
+                sync_directory.reset_mock()
+
+                now = datetime.now(timezone.utc)
+                self.assertTrue(
+                    store.append(
+                        operation="ticker",
+                        provider="mock",
+                        pair="btc_jpy",
+                        raw_payload=b"{}",
+                        normalized_payload=None,
+                        source_timestamp=None,
+                        received_at=now,
+                        availability_at=now,
+                        schema_identity="schema",
+                        adapter_version="1",
+                        validation_result="VALID",
+                    ).ok
+                )
+                sync_directory.assert_called_once_with(output)
+
+                sync_directory.reset_mock()
+                sync_directory.side_effect = OSError("directory sync failed")
+                with self.assertRaises(OSError):
+                    store.finish(
+                        reason="REQUEST_BUDGET_EXHAUSTED",
+                        attempts=1,
+                        broker_requests=1,
+                        transport_attempts=1,
+                        expected_operations=("ticker",),
+                    )
+                sync_directory.assert_called_once_with(output)
+                self.assertFalse(store._terminal_written)
+
+    def test_first_observation_directory_sync_failure_prevents_completion(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            output = Path(directory) / "run-1"
+            store = ObservationStore(
+                output,
+                run_id="run-1",
+                source="MOCK",
+                policy_digest="sha256:policy",
+                runtime_identity="sha256:runtime",
+                limits=ObservationLimits(maximum_http_attempts=1),
+                storage_guard=StorageGuard(
+                    StorageLimits(minimum_available_bytes=1)
+                ),
+            )
+            now = datetime.now(timezone.utc)
+            with patch(
+                "oikos.observation._fsync_directory",
+                side_effect=OSError("observation directory sync failed"),
+            ):
+                result = store.append(
+                    operation="ticker",
+                    provider="mock",
+                    pair="btc_jpy",
+                    raw_payload=b"{}",
+                    normalized_payload=None,
+                    source_timestamp=None,
+                    received_at=now,
+                    availability_at=now,
+                    schema_identity="schema",
+                    adapter_version="1",
+                    validation_result="VALID",
+                )
+
+            self.assertEqual(result.code, "STORAGE_ERROR")
+            self.assertTrue(store._failed)
+            manifest = store.finish(
+                reason="REQUEST_BUDGET_EXHAUSTED",
+                attempts=1,
+                broker_requests=1,
+                transport_attempts=1,
+                expected_operations=("ticker",),
+            )
+            self.assertEqual(manifest["status"], "INCOMPLETE")
 
     def test_store_completion_rejects_wrong_operation_order(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
@@ -669,8 +809,11 @@ class ObservationBudgetTests(unittest.TestCase):
         events = []
 
         class Context:
+            server = type("Server", (), {"requests": 0})()
+
             def close(self):
                 events.append(("close",))
+                self.server.requests = 2
 
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
             output = Path(directory) / "run-1"
@@ -685,12 +828,14 @@ class ObservationBudgetTests(unittest.TestCase):
                     StorageLimits(minimum_available_bytes=1)
                 ),
             )
+            budget = type("Budget", (), {"attempts": 0})()
+            transport = type("Transport", (), {"calls": 0})()
+            context = Context()
             _handle_observation_failure(
                 store,
-                Context(),
-                attempts=0,
-                broker_requests=0,
-                transport_attempts=0,
+                context,
+                budget=budget,
+                transport=transport,
                 expected_operations=("ticker",),
                 cause=KeyboardInterrupt(),
             )
@@ -698,6 +843,9 @@ class ObservationBudgetTests(unittest.TestCase):
 
         self.assertEqual(manifest["status"], "INCOMPLETE")
         self.assertEqual(manifest["termination_reason"], "WORKER_ERROR")
+        self.assertEqual(manifest["attempts"], 0)
+        self.assertEqual(manifest["broker_requests"], 2)
+        self.assertEqual(manifest["transport_attempts"], 0)
         self.assertEqual(events, [("close",)])
 
     def test_terminal_manifest_is_not_written_twice_after_completion(self):
@@ -720,39 +868,40 @@ class ObservationBudgetTests(unittest.TestCase):
         _handle_observation_failure(
             Store(),
             context,
-            attempts=1,
-            broker_requests=1,
-            transport_attempts=1,
+            budget=type("Budget", (), {"attempts": 1})(),
+            transport=type("Transport", (), {"calls": 1})(),
             expected_operations=("ticker",),
             cause=KeyboardInterrupt(),
         )
 
         self.assertTrue(context.closed)
 
-    def test_keyboard_interrupt_reports_terminal_and_cleanup_failures(self):
+    def test_keyboard_interrupt_cleanup_failure_skips_terminal_manifest(self):
         class Store:
             _terminal_written = False
+            finish_called = False
 
             def record_failure(self, operation):
                 pass
 
             def finish(self, **kwargs):
-                raise OSError("terminal write failed")
+                self.finish_called = True
 
         class Context:
             def close(self):
                 raise OSError("cleanup failed")
 
-        with self.assertRaisesRegex(RuntimeError, "persistence.*cleanup"):
+        store = Store()
+        with self.assertRaisesRegex(RuntimeError, "cleanup"):
             _handle_observation_failure(
-                Store(),
+                store,
                 Context(),
-                attempts=0,
-                broker_requests=0,
-                transport_attempts=0,
+                budget=type("Budget", (), {"attempts": 0})(),
+                transport=type("Transport", (), {"calls": 0})(),
                 expected_operations=("ticker",),
                 cause=KeyboardInterrupt(),
             )
+        self.assertFalse(store.finish_called)
 
     def test_worker_nonzero_exit_is_not_budget_exhaustion(self):
         class FailedWorker:

@@ -89,7 +89,10 @@ class HTTPSPublicTransport:
                 started = self.budget.begin_attempt(now=now)
                 if not started.ok:
                     return Result(None, started.code, started.reason)
-                attempt_timeout = self.budget.attempt_timeout(now=now)
+                attempt_timeout = min(
+                    timeout_seconds,
+                    self.budget.attempt_timeout(now=now),
+                )
                 if attempt_timeout <= 0:
                     return Result(None, "DEADLINE_EXCEEDED", "observation deadline reached")
             try:
