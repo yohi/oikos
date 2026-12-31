@@ -4,6 +4,7 @@ from pathlib import Path
 import tempfile
 import json
 import hashlib
+import base64
 
 from oikos.observation import (
     ObservationBudget,
@@ -14,8 +15,19 @@ from oikos.observation import (
     RuntimeBoundEgressGuard,
     RuntimeIdentity,
     ObservationStore,
+    _MockRuntimeContext,
+    _collect_mock_worker_output,
+    _finish_incomplete_after_error,
+    _store_worker_row,
 )
-from oikos.activation import StorageGuard, StorageLimits
+from oikos.activation import (
+    BrokerReceipt,
+    StorageGuard,
+    StorageLimits,
+    _no_duplicate_keys,
+)
+from oikos.public_data import normalize
+from oikos.public_policy import PublicPolicy
 
 
 class ObservationBudgetTests(unittest.TestCase):
@@ -142,10 +154,13 @@ class ObservationBudgetTests(unittest.TestCase):
                 source="MOCK",
                 policy_digest="sha256:policy",
                 runtime_identity="sha256:runtime",
+                limits=ObservationLimits(
+                    maximum_http_attempts=1,
+                    maximum_storage_bytes=4096,
+                ),
                 storage_guard=StorageGuard(
                     StorageLimits(minimum_available_bytes=1)
                 ),
-                limits=ObservationLimits(maximum_storage_bytes=4096),
             )
             raw = b'{"success":1,"data":{"test":"mock"}}'
             received = datetime(2026, 12, 31, tzinfo=timezone.utc)
@@ -163,7 +178,13 @@ class ObservationBudgetTests(unittest.TestCase):
                 adapter_version="oikos-public-v2",
                 validation_result="NO_TRADE",
             )
-            manifest = store.finish(reason="REQUEST_BUDGET_EXHAUSTED", attempts=1)
+            manifest = store.finish(
+                reason="REQUEST_BUDGET_EXHAUSTED",
+                attempts=1,
+                broker_requests=1,
+                transport_attempts=1,
+                expected_operations=("ticker",),
+            )
 
             row = json.loads((output / "observations.jsonl").read_text().strip())
             self.assertTrue(saved.ok)
@@ -172,6 +193,188 @@ class ObservationBudgetTests(unittest.TestCase):
             self.assertEqual(manifest["status"], "COMPLETE")
             self.assertEqual(manifest["saved_count"], 1)
             self.assertTrue((output / "manifest.json").is_file())
+
+    def test_worker_receipt_time_survives_delayed_parent_normalization(self):
+        profile = ObservationProfile.initial_public_observation()
+        policy = PublicPolicy()
+        received_at = datetime.now(timezone.utc).replace(microsecond=0)
+        raw = json.dumps(
+            {
+                "success": 1,
+                "data": {
+                    "sell": "101",
+                    "buy": "100",
+                    "high": "110",
+                    "low": "90",
+                    "open": "95",
+                    "last": "100.5",
+                    "vol": "12.3",
+                    "timestamp": 1,
+                },
+            },
+            separators=(",", ":"),
+        ).encode()
+        row = {
+            "operation": "ticker",
+            "receipt_operation": "ticker",
+            "raw_payload_b64": base64.b64encode(raw).decode("ascii"),
+            "raw_payload_digest": hashlib.sha256(raw).hexdigest(),
+            "received_at": received_at.isoformat().replace("+00:00", "Z"),
+        }
+
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            output = Path(directory) / "run-1"
+            store = ObservationStore(
+                output,
+                run_id="run-1",
+                source="MOCK",
+                policy_digest="sha256:policy",
+                runtime_identity="sha256:runtime",
+                limits=ObservationLimits(maximum_http_attempts=1),
+                storage_guard=StorageGuard(StorageLimits(minimum_available_bytes=1)),
+            )
+            _store_worker_row(
+                row,
+                store=store,
+                profile=profile,
+                policy=policy,
+                expected_receipt=BrokerReceipt(
+                    "ticker",
+                    received_at,
+                    hashlib.sha256(raw).hexdigest(),
+                ),
+                base64_module=base64,
+                normalize=normalize,
+                no_duplicate_keys=_no_duplicate_keys,
+            )
+
+            saved = json.loads((output / "observations.jsonl").read_text().strip())
+
+        self.assertEqual(saved["received_timestamp"], row["received_at"])
+        self.assertEqual(saved["availability_timestamp"], row["received_at"])
+        self.assertGreater(
+            datetime.fromisoformat(
+                saved["ingestion_timestamp"].replace("Z", "+00:00")
+            ),
+            received_at,
+        )
+
+    def test_worker_receipt_rejects_invalid_timestamp(self):
+        profile = ObservationProfile.initial_public_observation()
+        policy = PublicPolicy()
+        raw = json.dumps(
+            {
+                "success": 1,
+                "data": {
+                    "sell": "101",
+                    "buy": "100",
+                    "high": "110",
+                    "low": "90",
+                    "open": "95",
+                    "last": "100.5",
+                    "vol": "12.3",
+                    "timestamp": 1,
+                },
+            },
+            separators=(",", ":"),
+        ).encode()
+        row = {
+            "operation": "ticker",
+            "receipt_operation": "ticker",
+            "raw_payload_b64": base64.b64encode(raw).decode("ascii"),
+            "raw_payload_digest": hashlib.sha256(raw).hexdigest(),
+            "received_at": "not-a-timestamp",
+        }
+
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            output = Path(directory) / "run-1"
+            store = ObservationStore(
+                output,
+                run_id="run-1",
+                source="MOCK",
+                policy_digest="sha256:policy",
+                runtime_identity="sha256:runtime",
+                limits=ObservationLimits(maximum_http_attempts=1),
+                storage_guard=StorageGuard(StorageLimits(minimum_available_bytes=1)),
+            )
+            _store_worker_row(
+                row,
+                store=store,
+                profile=profile,
+                policy=policy,
+                expected_receipt=BrokerReceipt(
+                    "ticker",
+                    datetime.now(timezone.utc),
+                    hashlib.sha256(raw).hexdigest(),
+                ),
+                base64_module=base64,
+                normalize=normalize,
+                no_duplicate_keys=_no_duplicate_keys,
+            )
+
+            self.assertFalse((output / "observations.jsonl").exists())
+            self.assertEqual(store.failed_count, 1)
+
+    def test_worker_receipt_rejects_operation_or_digest_mismatch(self):
+        profile = ObservationProfile.initial_public_observation()
+        policy = PublicPolicy()
+        received_at = datetime.now(timezone.utc)
+        raw = json.dumps(
+            {
+                "success": 1,
+                "data": {
+                    "sell": "101",
+                    "buy": "100",
+                    "high": "110",
+                    "low": "90",
+                    "open": "95",
+                    "last": "100.5",
+                    "vol": "12.3",
+                    "timestamp": 1,
+                },
+            },
+            separators=(",", ":"),
+        ).encode()
+        base_row = {
+            "operation": "ticker",
+            "receipt_operation": "ticker",
+            "raw_payload_b64": base64.b64encode(raw).decode("ascii"),
+            "raw_payload_digest": hashlib.sha256(raw).hexdigest(),
+            "received_at": received_at.isoformat().replace("+00:00", "Z"),
+        }
+        expected_receipts = (
+            BrokerReceipt("depth", received_at, hashlib.sha256(raw).hexdigest()),
+            BrokerReceipt("ticker", received_at, "0" * 64),
+        )
+
+        for expected_receipt in expected_receipts:
+            with self.subTest(expected_receipt=expected_receipt):
+                with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+                    output = Path(directory) / "run-1"
+                    store = ObservationStore(
+                        output,
+                        run_id="run-1",
+                        source="MOCK",
+                        policy_digest="sha256:policy",
+                        runtime_identity="sha256:runtime",
+                        limits=ObservationLimits(maximum_http_attempts=1),
+                        storage_guard=StorageGuard(
+                            StorageLimits(minimum_available_bytes=1)
+                        ),
+                    )
+                    _store_worker_row(
+                        base_row,
+                        store=store,
+                        profile=profile,
+                        policy=policy,
+                        expected_receipt=expected_receipt,
+                        base64_module=base64,
+                        normalize=normalize,
+                        no_duplicate_keys=_no_duplicate_keys,
+                    )
+
+                    self.assertFalse((output / "observations.jsonl").exists())
+                    self.assertEqual(store.failed_count, 1)
 
     def test_store_refuses_existing_run_without_overwriting(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
@@ -222,10 +425,223 @@ class ObservationBudgetTests(unittest.TestCase):
                 ),
             )
 
-            manifest = store.finish(reason="WORKER_ERROR", attempts=0)
+            manifest = store.finish(
+                reason="WORKER_ERROR",
+                attempts=0,
+                broker_requests=0,
+                transport_attempts=0,
+                expected_operations=(),
+            )
 
             self.assertEqual(manifest["status"], "INCOMPLETE")
             self.assertEqual(manifest["termination_reason"], "WORKER_ERROR")
+
+    def test_store_completion_requires_budget_counts_and_operation_sequence(self):
+        cases = (
+            ("insufficient", 0, 0, 0, ("ticker",)),
+            ("excessive", 2, 2, 2, ("ticker",)),
+            ("broker_mismatch", 1, 0, 1, ("ticker",)),
+        )
+        for name, attempts, broker_requests, transport_attempts, operations in cases:
+            with self.subTest(name=name), tempfile.TemporaryDirectory(
+                dir=Path.cwd()
+            ) as directory:
+                store = ObservationStore(
+                    Path(directory) / "run-1",
+                    run_id="run-1",
+                    source="MOCK",
+                    policy_digest="sha256:policy",
+                    runtime_identity="sha256:runtime",
+                    limits=ObservationLimits(maximum_http_attempts=1),
+                    storage_guard=StorageGuard(
+                        StorageLimits(minimum_available_bytes=1)
+                    ),
+                )
+
+                manifest = store.finish(
+                    reason="REQUEST_BUDGET_EXHAUSTED",
+                    attempts=attempts,
+                    broker_requests=broker_requests,
+                    transport_attempts=transport_attempts,
+                    expected_operations=operations,
+                )
+
+                self.assertEqual(manifest["status"], "INCOMPLETE")
+
+    def test_store_completion_rejects_wrong_operation_order(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            store = ObservationStore(
+                Path(directory) / "run-1",
+                run_id="run-1",
+                source="MOCK",
+                policy_digest="sha256:policy",
+                runtime_identity="sha256:runtime",
+                limits=ObservationLimits(maximum_http_attempts=1),
+                storage_guard=StorageGuard(
+                    StorageLimits(minimum_available_bytes=1)
+                ),
+            )
+            received = datetime.now(timezone.utc)
+            store.append(
+                operation="ticker",
+                provider="mock",
+                pair="btc_jpy",
+                raw_payload=b"{}",
+                normalized_payload={},
+                source_timestamp=None,
+                received_at=received,
+                availability_at=received,
+                schema_identity="schema",
+                adapter_version="adapter",
+                validation_result="OK",
+            )
+
+            manifest = store.finish(
+                reason="REQUEST_BUDGET_EXHAUSTED",
+                attempts=1,
+                broker_requests=1,
+                transport_attempts=1,
+                expected_operations=("depth",),
+            )
+
+        self.assertEqual(manifest["status"], "INCOMPLETE")
+        self.assertEqual(
+            manifest["termination_reason"],
+            "OBSERVATION_INTEGRITY_MISMATCH",
+        )
+
+    def test_worker_timeout_kills_process_after_terminate_timeout(self):
+        import subprocess
+
+        class StuckWorker:
+            returncode = None
+            communicate_calls = 0
+            terminated = False
+            killed = False
+
+            def communicate(self, *, timeout):
+                self.communicate_calls += 1
+                if self.communicate_calls < 3:
+                    raise subprocess.TimeoutExpired("worker", timeout)
+                self.returncode = -9
+                return "", ""
+
+            def poll(self):
+                return self.returncode
+
+            def terminate(self):
+                self.terminated = True
+
+            def kill(self):
+                self.killed = True
+
+        worker = StuckWorker()
+
+        stdout, stderr, reason = _collect_mock_worker_output(
+            worker,
+            started_at=0,
+            maximum_duration_seconds=0,
+        )
+
+        self.assertEqual((stdout, stderr, reason), ("", "", "DEADLINE_EXCEEDED"))
+        self.assertTrue(worker.terminated)
+        self.assertTrue(worker.killed)
+        self.assertEqual(worker.communicate_calls, 3)
+
+    def test_worker_nonzero_exit_is_not_budget_exhaustion(self):
+        class FailedWorker:
+            returncode = 7
+
+            def communicate(self, *, timeout):
+                return "", "synthetic worker failure"
+
+        stdout, stderr, reason = _collect_mock_worker_output(
+            FailedWorker(),
+            started_at=0,
+            maximum_duration_seconds=1,
+        )
+
+        self.assertEqual((stdout, stderr), ("", "synthetic worker failure"))
+        self.assertEqual(reason, "WORKER_ERROR")
+
+    def test_runtime_cleanup_continues_after_pipe_close_failure(self):
+        import threading
+
+        class Stream:
+            closed = False
+
+            def __init__(self, fail=False):
+                self.fail = fail
+
+            def close(self):
+                self.closed = True
+                if self.fail:
+                    raise OSError("synthetic pipe close failure")
+
+        class Worker:
+            returncode = 0
+            stdout = Stream(fail=True)
+            stderr = Stream()
+
+            def poll(self):
+                return self.returncode
+
+        class Server:
+            closed = False
+
+            def close(self):
+                self.closed = True
+
+        server = Server()
+        worker = Worker()
+        thread = threading.Thread(target=lambda: None)
+        thread.start()
+        thread.join()
+        context = _MockRuntimeContext(server, worker, thread, [], None)
+
+        with self.assertRaisesRegex(RuntimeError, "runtime cleanup failed"):
+            context.close()
+
+        self.assertTrue(worker.stderr.closed)
+        self.assertTrue(server.closed)
+        self.assertFalse(thread.is_alive())
+
+    def test_terminal_manifest_storage_failure_is_explicit(self):
+        class FailTerminalWrite:
+            checks = 0
+
+            def check(self, path, run_storage_bytes):
+                self.checks += 1
+                if self.checks > 1:
+                    raise OSError("synthetic terminal storage failure")
+
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            output = Path(directory) / "run-1"
+            store = ObservationStore(
+                output,
+                run_id="run-1",
+                source="MOCK",
+                policy_digest="sha256:policy",
+                runtime_identity="sha256:runtime",
+                limits=ObservationLimits(maximum_http_attempts=1),
+                storage_guard=FailTerminalWrite(),
+            )
+
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "TERMINAL_MANIFEST_PERSIST_FAILED",
+            ):
+                _finish_incomplete_after_error(
+                    store,
+                    attempts=0,
+                    broker_requests=0,
+                    transport_attempts=0,
+                    expected_operations=("ticker",),
+                    cause=RuntimeError("synthetic worker failure"),
+                )
+
+            manifest = json.loads((output / "manifest.json").read_text())
+            self.assertEqual(manifest["status"], "RUNNING")
 
 
 if __name__ == "__main__":

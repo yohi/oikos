@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import json
+import hashlib
+import importlib.util
+import math
 import os
 import re
 import shutil
@@ -11,6 +14,7 @@ import subprocess
 import sysconfig
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .domain import Result
@@ -45,6 +49,15 @@ _PROBE_APP_FILES = (
 _SANDBOX_PROBE_ENTRYPOINT = "sandbox_probe.py"
 _OBSERVATION_WORKER_ENTRYPOINT = "observation_worker.py"
 _LD_LIBRARY_COMMAND = "ldd"
+_PYTHON_BOOTSTRAP_FILES = (
+    "encodings/__init__.py",
+    "encodings/aliases.py",
+    "encodings/ascii.py",
+    "encodings/idna.py",
+    "encodings/utf_8.py",
+    "stringprep.py",
+)
+_RUNTIME_DISCOVERY_TIMEOUT_SECONDS = 10.0
 
 
 def _no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -105,7 +118,25 @@ def decode_operation(payload: bytes) -> tuple[str, PublicRequest]:
     return request_id, PublicRequest(operation, pair, date, interval)
 
 
-def decode_response(payload: bytes, expected_id: str, max_response_bytes: int) -> Result[bytes]:
+@dataclass(frozen=True)
+class BrokerReceipt:
+    operation: str
+    received_at: datetime
+    raw_payload_digest: str
+
+
+@dataclass(frozen=True)
+class BrokerResponse:
+    payload: bytes
+    receipt: BrokerReceipt
+
+
+def decode_response(
+    payload: bytes,
+    expected_id: str,
+    max_response_bytes: int,
+    expected_operation: str | None = None,
+) -> Result[BrokerResponse]:
     try:
         response = json.loads(
             payload.decode("utf-8"), object_pairs_hook=_no_duplicate_keys
@@ -113,14 +144,26 @@ def decode_response(payload: bytes, expected_id: str, max_response_bytes: int) -
     except (UnicodeError, json.JSONDecodeError, ValueError):
         return Result(None, "INVALID_RESPONSE", "broker response is not strict JSON")
     if (not isinstance(response, dict)
-            or set(response) != {"id", "ok", "code", "body", "reason"}
+            or set(response) != {
+                "id",
+                "ok",
+                "code",
+                "body",
+                "reason",
+                "operation",
+                "received_at",
+                "raw_payload_digest",
+            }
             or response["id"] != expected_id
             or not isinstance(response["ok"], bool)
             or not isinstance(response["code"], str)
             or not isinstance(response["reason"], str)):
         return Result(None, "INVALID_RESPONSE", "broker response schema or id is invalid")
     if not response["ok"]:
-        if response["body"] is not None:
+        if (response["body"] is not None
+                or response["operation"] is not None
+                or response["received_at"] is not None
+                or response["raw_payload_digest"] is not None):
             return Result(None, "INVALID_RESPONSE", "failed broker response contains a body")
         if response["code"] == "OK":
             return Result(None, "INVALID_RESPONSE", "failed broker response has success code")
@@ -133,17 +176,60 @@ def decode_response(payload: bytes, expected_id: str, max_response_bytes: int) -
         return Result(None, "INVALID_RESPONSE", "broker response encoding is invalid")
     if len(raw_body) > max_response_bytes:
         return Result(None, "RESPONSE_TOO_LARGE", "response exceeds configured limit")
-    return Result(raw_body)
+    operation = response["operation"]
+    timestamp = response["received_at"]
+    digest = response["raw_payload_digest"]
+    if (not isinstance(operation, str)
+            or (expected_operation is not None and operation != expected_operation)
+            or not isinstance(timestamp, str)
+            or not isinstance(digest, str)
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)
+            or hashlib.sha256(raw_body).hexdigest() != digest):
+        return Result(None, "INVALID_RESPONSE", "broker receipt does not match its payload")
+    try:
+        received_at = datetime.fromisoformat(
+            timestamp[:-1] + "+00:00" if timestamp.endswith("Z") else timestamp
+        )
+    except ValueError:
+        return Result(None, "INVALID_RESPONSE", "broker receipt timestamp is invalid")
+    if received_at.tzinfo is None or received_at.utcoffset() != timezone.utc.utcoffset(received_at):
+        return Result(None, "INVALID_RESPONSE", "broker receipt timestamp must be UTC")
+    return Result(BrokerResponse(raw_body, BrokerReceipt(operation, received_at, digest)))
 
 
-def discover_runtime_files(app_root: Path, python: str) -> tuple[Path, ...]:
+def discover_runtime_files(
+    app_root: Path,
+    python: str,
+    *,
+    timeout_seconds: float = _RUNTIME_DISCOVERY_TIMEOUT_SECONDS,
+) -> tuple[Path, ...]:
     """Resolve only imported stdlib files and their native runtime dependencies."""
+    if (isinstance(timeout_seconds, bool)
+            or not isinstance(timeout_seconds, (int, float))
+            or not math.isfinite(timeout_seconds)
+            or timeout_seconds <= 0):
+        raise ValueError("runtime discovery timeout must be positive and finite")
+    deadline = time.monotonic() + timeout_seconds
     app = Path(app_root).resolve()
     executable = Path(python).resolve(strict=True)
     stdlib_roots = _stdlib_roots()
-    files = _discover_runtime_modules(executable, app, stdlib_roots)
+    files = _discover_runtime_modules(
+        executable,
+        app,
+        stdlib_roots,
+        deadline=deadline,
+    )
+    for root in stdlib_roots:
+        files.update(
+            (root / name).resolve()
+            for name in _PYTHON_BOOTSTRAP_FILES
+            if (root / name).is_file()
+        )
+    math_integer = importlib.util.find_spec("_math_integer")
+    if math_integer is not None and math_integer.origin is not None:
+        files.add(Path(math_integer.origin).resolve())
     files.add(executable)
-    files.update(_discover_native_dependencies(executable, files))
+    files.update(_discover_native_dependencies(executable, files, deadline=deadline))
     return tuple(sorted(files, key=str))
 
 
@@ -159,25 +245,34 @@ def _discover_runtime_modules(
     executable: Path,
     app_root: Path,
     stdlib_roots: tuple[Path, ...],
+    *,
+    deadline: float | None = None,
 ) -> set[Path]:
+    _validate_runtime_application_files(app_root)
+    if deadline is None:
+        deadline = time.monotonic() + _RUNTIME_DISCOVERY_TIMEOUT_SECONDS
     command = (
-        "import copy, json, sys\n"
-        "sys.path.insert(0, sys.argv[1])\n"
-        "import oikos.observation_worker\n"
+        "import json, modulefinder, sys\n"
+        "finder = modulefinder.ModuleFinder(path=[sys.argv[1], *sys.path])\n"
+        "finder.import_hook('oikos.observation_worker')\n"
         "print(json.dumps(sorted({"
-        "module.__file__ for module in sys.modules.values() "
-        "if getattr(module, '__file__', None)})))\n"
+        "module.__file__ for module in finder.modules.values() "
+        "if module.__file__})))\n"
     )
-    completed = subprocess.run(
-        [str(executable), "-I", "-S", "-c", command, str(app_root)],
-        check=True,
-        close_fds=True,
-        capture_output=True,
-        text=True,
-        env={"PYTHONDONTWRITEBYTECODE": "1"},
-    )
+    try:
+        completed = subprocess.run(
+            [str(executable), "-I", "-S", "-c", command, str(app_root)],
+            check=True,
+            close_fds=True,
+            capture_output=True,
+            text=True,
+            env={"PYTHONDONTWRITEBYTECODE": "1"},
+            timeout=_remaining_runtime_seconds(deadline),
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise TimeoutError("runtime module discovery exceeded its deadline") from exc
     return {
-        Path(source).absolute()
+        Path(source).resolve()
         for source in json.loads(completed.stdout)
         if Path(source).is_file()
         and not Path(source).resolve().is_relative_to(app_root)
@@ -185,9 +280,29 @@ def _discover_runtime_modules(
     }
 
 
+def _validate_runtime_application_files(app_root: Path) -> None:
+    package_root = app_root / "oikos"
+    try:
+        package_info = package_root.lstat()
+    except OSError as exc:
+        raise FileNotFoundError(package_root) from exc
+    if not stat.S_ISDIR(package_info.st_mode):
+        raise ValueError("application package must be a regular directory")
+    for name in _PROBE_APP_FILES:
+        app_file = package_root / name
+        try:
+            info = app_file.lstat()
+        except OSError as exc:
+            raise FileNotFoundError(app_file) from exc
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("application files must be regular files")
+
+
 def _discover_native_dependencies(
     executable: Path,
     runtime_files: set[Path],
+    *,
+    deadline: float,
 ) -> set[Path]:
     native = {path for path in runtime_files if path == executable or ".so" in path.name}
     ldd = shutil.which(_LD_LIBRARY_COMMAND)
@@ -201,21 +316,32 @@ def _discover_native_dependencies(
         if binary in checked:
             continue
         checked.add(binary)
-        for dependency in _native_dependencies_for_binary(binary, ldd):
+        for dependency in _native_dependencies_for_binary(binary, ldd, deadline=deadline):
             dependencies.add(dependency)
             if ".so" in dependency.name and dependency not in checked:
                 pending.append(dependency)
     return dependencies
 
 
-def _native_dependencies_for_binary(binary: Path, ldd: str) -> tuple[Path, ...]:
-    result = subprocess.run(
-        [ldd, str(binary)],
-        check=True,
-        close_fds=True,
-        capture_output=True,
-        text=True,
-    )
+def _native_dependencies_for_binary(
+    binary: Path,
+    ldd: str,
+    *,
+    deadline: float | None = None,
+) -> tuple[Path, ...]:
+    if deadline is None:
+        deadline = time.monotonic() + _RUNTIME_DISCOVERY_TIMEOUT_SECONDS
+    try:
+        result = subprocess.run(
+            [ldd, str(binary)],
+            check=True,
+            close_fds=True,
+            capture_output=True,
+            text=True,
+            timeout=_remaining_runtime_seconds(deadline),
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise TimeoutError("native dependency discovery exceeded its deadline") from exc
     dependencies: list[Path] = []
     for line in result.stdout.splitlines():
         fields = line.split()
@@ -224,6 +350,13 @@ def _native_dependencies_for_binary(binary: Path, ldd: str) -> tuple[Path, ...]:
             if candidate is not None and candidate.is_file():
                 dependencies.append(candidate.absolute())
     return tuple(dependencies)
+
+
+def _remaining_runtime_seconds(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("runtime discovery deadline expired")
+    return remaining
 
 
 def _parse_ldd_line(
@@ -484,8 +617,10 @@ class SocketPublicTransport:
         self.policy = policy
         self.timeout_seconds = timeout_seconds
         self._request_number = 0
+        self.last_receipt: BrokerReceipt | None = None
 
     def get(self, request, *, timeout_seconds: float, max_response_bytes: int) -> Result[bytes]:
+        self.last_receipt = None
         if not isinstance(timeout_seconds, (int, float)) or timeout_seconds <= 0:
             return Result(None, "INVALID_INPUT", "timeout must be positive")
         if (isinstance(max_response_bytes, bool) or not isinstance(max_response_bytes, int)
@@ -505,7 +640,16 @@ class SocketPublicTransport:
                 response = _receive_frame(connection, 2 * MAX_RESPONSE_BYTES + 4096)
         except (OSError, TimeoutError, ValueError, UnicodeError, json.JSONDecodeError) as exc:
             return Result(None, "BROKER_UNAVAILABLE", type(exc).__name__)
-        return decode_response(response, request_id, max_response_bytes)
+        decoded = decode_response(
+            response,
+            request_id,
+            max_response_bytes,
+            expected_operation=mapped.operation,
+        )
+        if not decoded.ok or decoded.value is None:
+            return Result(None, decoded.code, decoded.reason)
+        self.last_receipt = decoded.value.receipt
+        return Result(decoded.value.payload)
 
 
 def _typed_request(resolved, policy) -> PublicRequest | None:
@@ -567,6 +711,7 @@ class BrokerServer:
         self.runtime_identity = runtime_identity
         self.runtime_identity_factory = runtime_identity_factory
         self.requests = 0
+        self.response_receipts: list[BrokerReceipt] = []
         self._last_request_at: float | None = None
         self._listener: socket.socket | None = None
         self._socket_identity: tuple[int, int] | None = None
@@ -669,7 +814,13 @@ class BrokerServer:
                     self._reply(connection, request_id, False, "RESPONSE_TOO_LARGE", None,
                                 "response exceeds broker limit")
                     return
-                self._reply(connection, request_id, True, "OK", result.value, "")
+                receipt = BrokerReceipt(
+                    request.operation,
+                    datetime.now(timezone.utc),
+                    hashlib.sha256(result.value).hexdigest(),
+                )
+                self.response_receipts.append(receipt)
+                self._reply(connection, request_id, True, "OK", result.value, "", receipt)
             except (ConnectionError, OSError, PermissionError, ValueError, TypeError):
                 try:
                     self._reply(connection, request_id, False, "REQUEST_REJECTED", None,
@@ -687,7 +838,7 @@ class BrokerServer:
             self.serve_one()
 
     @staticmethod
-    def _reply(connection, request_id, ok, code, body, reason) -> None:
+    def _reply(connection, request_id, ok, code, body, reason, receipt=None) -> None:
         envelope = json.dumps(
             {
                 "id": request_id,
@@ -695,6 +846,15 @@ class BrokerServer:
                 "code": code,
                 "body": None if body is None else body.hex(),
                 "reason": reason,
+                "operation": None if receipt is None else receipt.operation,
+                "received_at": (
+                    None
+                    if receipt is None
+                    else receipt.received_at.isoformat().replace("+00:00", "Z")
+                ),
+                "raw_payload_digest": (
+                    None if receipt is None else receipt.raw_payload_digest
+                ),
             },
             sort_keys=True,
             separators=(",", ":"),

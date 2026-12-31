@@ -105,14 +105,13 @@ def _run_worker(max_requests: int, minimum_interval_milliseconds: int) -> int:
             time.sleep(minimum_interval_milliseconds / 1000 + 0.01)
         operation = profile.operations[index % len(profile.operations)]
         request = PublicRequest(operation, profile.pair)
-        received_at = datetime.now(timezone.utc)
         result = adapter.read(request)
-        if not _write_observation(operation, result, received_at):
+        if not _write_observation(operation, result):
             return 3
     return 0
 
 
-def _write_observation(operation: str, result, received_at: datetime) -> bool:
+def _write_observation(operation: str, result) -> bool:
     value = result.value
     raw_payload = None if value is None else value.get("raw_payload")
     normalized = None if value is None else {
@@ -125,8 +124,18 @@ def _write_observation(operation: str, result, received_at: datetime) -> bool:
         "raw_payload_b64": (
             None if raw_payload is None else base64.b64encode(raw_payload).decode("ascii")
         ),
+        "raw_payload_digest": (
+            None if value is None else value.get("raw_payload_digest")
+        ),
+        "receipt_operation": (
+            None if value is None else value.get("receipt_operation")
+        ),
         "normalized": _jsonable(normalized),
-        "received_at": received_at.isoformat().replace("+00:00", "Z"),
+        "received_at": (
+            None
+            if value is None or not isinstance(value.get("received_at"), datetime)
+            else value["received_at"].isoformat().replace("+00:00", "Z")
+        ),
     }
     sys.stdout.write(json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n")
     sys.stdout.flush()

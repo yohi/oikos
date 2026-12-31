@@ -1,6 +1,7 @@
 import unittest
 import os
 import json
+import hashlib
 import decimal
 import importlib.util
 import shutil
@@ -357,6 +358,10 @@ class ActivationProtocolTests(unittest.TestCase):
                 runtime_files,
             )
             self.assertIn(
+                Path(sysconfig.get_path("stdlib")).resolve() / "encodings" / "utf_8.py",
+                runtime_files,
+            )
+            self.assertIn(
                 Path(sysconfig.get_path("stdlib")).resolve() / "encodings" / "idna.py",
                 runtime_files,
             )
@@ -379,6 +384,14 @@ class ActivationProtocolTests(unittest.TestCase):
             Path(sysconfig.get_path("stdlib")).resolve() / "copy.py",
             runtime_files,
         )
+        self.assertIn(
+            Path(sysconfig.get_path("stdlib")).resolve() / "encodings" / "utf_8.py",
+            runtime_files,
+        )
+        if sys.version_info >= (3, 15):
+            math_integer = importlib.util.find_spec("_math_integer")
+            self.assertIsNotNone(math_integer)
+            self.assertIn(Path(math_integer.origin).resolve(), runtime_files)
         ldd = subprocess.run(
             [shutil.which("ldd"), str(Path(sys.executable).resolve())],
             check=True,
@@ -399,6 +412,84 @@ class ActivationProtocolTests(unittest.TestCase):
             runtime_files,
         )
         self.assertTrue(all(path.is_file() for path in runtime_files))
+
+    def test_runtime_dependency_discovery_does_not_execute_application_canary(self):
+        from oikos.activation import _discover_runtime_modules
+
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            root = Path(directory)
+            app = root / "app"
+            package = app / "oikos"
+            package.mkdir(parents=True)
+            for name in _PROBE_APP_MODULES:
+                (package / name).write_text("", encoding="utf-8")
+            marker = root / "application-imported"
+            worker = package / "observation_worker.py"
+            worker.write_text(
+                "from pathlib import Path\n"
+                f"Path({str(marker)!r}).write_text('executed')\n"
+                "import json\n",
+                encoding="utf-8",
+            )
+            stdlib_roots = tuple(
+                Path(path).resolve()
+                for key in ("stdlib", "platstdlib")
+                if (path := sysconfig.get_path(key)) is not None
+                and Path(path).is_dir()
+            )
+
+            _discover_runtime_modules(
+                Path(sys.executable).resolve(),
+                app.resolve(),
+                stdlib_roots,
+            )
+
+            self.assertFalse(marker.exists())
+
+    def test_runtime_dependency_discovery_rejects_symlinked_application_before_scan(self):
+        from oikos.activation import _discover_runtime_modules
+
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            root = Path(directory)
+            app = root / "app"
+            package = app / "oikos"
+            package.mkdir(parents=True)
+            for name in _PROBE_APP_MODULES:
+                if name != "observation_worker.py":
+                    (package / name).write_text("", encoding="utf-8")
+            marker = root / "application-imported"
+            canary = root / "canary.py"
+            canary.write_text(
+                "from pathlib import Path\n"
+                f"Path({str(marker)!r}).write_text('executed')\n",
+                encoding="utf-8",
+            )
+            (package / "observation_worker.py").symlink_to(canary)
+            stdlib_roots = tuple(
+                Path(path).resolve()
+                for key in ("stdlib", "platstdlib")
+                if (path := sysconfig.get_path(key)) is not None
+                and Path(path).is_dir()
+            )
+
+            with self.assertRaises(ValueError):
+                _discover_runtime_modules(
+                    Path(sys.executable).resolve(),
+                    app.resolve(),
+                    stdlib_roots,
+                )
+
+            self.assertFalse(marker.exists())
+
+    def test_runtime_dependency_discovery_has_a_finite_subprocess_timeout(self):
+        from oikos.activation import discover_runtime_files
+
+        timed_out = subprocess.TimeoutExpired("runtime-scan", 1)
+        with patch("oikos.activation.subprocess.run", side_effect=timed_out) as run:
+            with self.assertRaises(TimeoutError):
+                discover_runtime_files(Path.cwd(), sys.executable)
+
+        self.assertGreater(run.call_args.kwargs["timeout"], 0)
 
     def test_bubblewrap_preflight_mounts_dynamic_executable_dependencies(self):
         binary = Path("/bin/true").resolve()
@@ -634,6 +725,11 @@ class ActivationProtocolTests(unittest.TestCase):
             self.assertFalse(thread.is_alive())
             self.assertTrue(response.ok, response)
             self.assertEqual(json.loads(response.value), {"success": 1, "data": {"test": "ok"}})
+            self.assertEqual(client.last_receipt.operation, "depth")
+            self.assertEqual(
+                client.last_receipt.raw_payload_digest,
+                hashlib.sha256(response.value).hexdigest(),
+            )
             self.assertFalse(path.exists())
 
     def test_broker_allows_first_request_before_monotonic_interval(self):
@@ -1539,6 +1635,27 @@ class ActivationProtocolTests(unittest.TestCase):
                 {item["operation"] for item in observations},
                 {"ticker", "depth", "circuit_break_info"},
             )
+            self.assertEqual(
+                [item["operation"] for item in observations],
+                ["ticker", "depth", "circuit_break_info"],
+            )
+            for item in observations:
+                self.assertEqual(
+                    item["raw_payload_digest"],
+                    hashlib.sha256(item["raw_payload"].encode("utf-8")).hexdigest(),
+                )
+                self.assertEqual(
+                    item["received_timestamp"],
+                    item["availability_timestamp"],
+                )
+                self.assertGreater(
+                    datetime.fromisoformat(
+                        item["ingestion_timestamp"].replace("Z", "+00:00")
+                    ),
+                    datetime.fromisoformat(
+                        item["received_timestamp"].replace("Z", "+00:00")
+                    ),
+                )
             self.assertEqual(
                 next(item for item in observations if item["operation"] == "ticker")[
                     "validation_result"

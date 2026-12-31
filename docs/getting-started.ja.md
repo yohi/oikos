@@ -94,4 +94,6 @@ python3 -m oikos observe \
 
 出力先は未作成で、親Directoryは作成済みである必要があります。固定WorkerをBubblewrap内で起動し、許可されたOperationだけをLocal Unix Socket Broker経由で実行します。Raw Payload、正規化データ、出所情報、Digest付きManifestを保存します。Request上限は10回、実行時間上限は120秒です。`--mock`がない場合は出力を作成する前に拒否します。Mock実行は公開通信の承認や現行取引Ruleの証拠ではありません。
 
+保存した各行では、Brokerが確認したUTC受信時刻とOperationをRaw Payload Digestに結び付け、保存時刻は別に記録します。Manifestを完了扱いにするには、設定したAttempt上限、BrokerとTransportの件数、Operation順序、Payload Receiptが一致する必要があります。起動とWorker停止には期限を設け、終端Manifestの保存失敗は完了扱いにせず明示します。
+
 現行取引所Fee、数量・価格Increment、最小・最大注文数量、適用日はUNKNOWNです。固定版Schemaでは公式CandlestickのTimestamp境界が確認できないため、正規化は`NO_TRADE`を返します。確定足と推測しません。Public ObservationとPublic Paperの実市場Commandは有効化していません。実市場Requestの前に、Runtimeに結び付いた通信境界Evidenceと、Host/Path/Methodおよび有限上限へのOwner明示承認が必要です。Public Observationには現行Ruleの確認は必要ありません。Public Paperにはさらに現行Ruleの確認、市場状態、Data鮮度、Ledger Reconciliationの確認が必要です。

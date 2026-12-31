@@ -127,7 +127,6 @@ def _run_observation(args: argparse.Namespace) -> int:
             "Mock Observation limits cannot exceed 10 requests or 120 seconds",
         )
     try:
-        from .activation import discover_runtime_files
         from .observation import run_mock_observation
 
         result = run_mock_observation(
@@ -138,7 +137,7 @@ def _run_observation(args: argparse.Namespace) -> int:
             app_root=Path.cwd(),
             python=sys.executable,
             bubblewrap=shutil.which("bwrap") or "",
-            runtime_files=discover_runtime_files(Path.cwd(), sys.executable),
+            runtime_files=(),
         )
     except (OSError, RuntimeError, ValueError) as exc:
         return _error("OBSERVATION_FAILED", f"{type(exc).__name__}: {exc}")

@@ -184,7 +184,26 @@ class PublicDataAdapter:
                 payload = json.loads(payload.decode("utf-8"))
             except (UnicodeError, json.JSONDecodeError):
                 return Result(None, "INVALID_INPUT", "public response is not valid UTF-8 JSON")
-        received_at = getattr(self.transport, "received_at", datetime.now(timezone.utc))
+        receipt = getattr(self.transport, "last_receipt", None)
+        if receipt is None:
+            received_at = getattr(
+                self.transport, "received_at", datetime.now(timezone.utc)
+            )
+            receipt_operation = None
+            raw_payload_digest = (
+                None if raw_payload is None else hashlib.sha256(raw_payload).hexdigest()
+            )
+        else:
+            if (raw_payload is None
+                    or receipt.operation != request.operation
+                    or receipt.raw_payload_digest != hashlib.sha256(raw_payload).hexdigest()
+                    or not isinstance(receipt.received_at, datetime)
+                    or receipt.received_at.tzinfo is None
+                    or receipt.received_at.utcoffset() != timedelta(0)):
+                return Result(None, "INVALID_RESPONSE", "broker receipt does not match response")
+            received_at = receipt.received_at
+            receipt_operation = receipt.operation
+            raw_payload_digest = receipt.raw_payload_digest
         normalized = normalize(
             payload,
             received_at,
@@ -194,6 +213,9 @@ class PublicDataAdapter:
         if normalized.value is not None and raw_payload is not None:
             value = dict(normalized.value)
             value["raw_payload"] = raw_payload
+            value["received_at"] = received_at
+            value["receipt_operation"] = receipt_operation
+            value["raw_payload_digest"] = raw_payload_digest
             return Result(value, normalized.code, normalized.reason)
         return normalized
 

@@ -145,6 +145,12 @@ is capped at 10 and duration at 120 seconds. Without `--mock`, the command
 fails closed before creating output. A Mock run is not public-network approval
 or evidence of current exchange rules.
 
+Each saved row binds the Broker's UTC receipt time and operation to the raw
+payload digest, and records ingestion time separately. The Manifest is complete
+only when the configured attempt budget, Broker and transport counts, operation
+order, and payload receipts agree. Startup and worker shutdown are bounded; a
+failed terminal Manifest write is reported rather than treated as completion.
+
 Current exchange fees, quantity/price increments, minimum and maximum order
 sizes, and effective dates remain UNKNOWN. The official candle timestamp
 boundary is not established by the pinned schema, so candlestick normalization

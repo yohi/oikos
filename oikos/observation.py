@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, is_dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
 import json
@@ -15,6 +15,9 @@ import re
 
 from .activation import StorageGuard, StorageLimits
 from .domain import Result
+
+_RUNTIME_STARTUP_TIMEOUT_SECONDS = 15.0
+_WORKER_STOP_TIMEOUT_SECONDS = 2.0
 
 
 @dataclass(frozen=True)
@@ -415,7 +418,9 @@ class ObservationStore:
         self.saved_count = 0
         self.failed_count = 0
         self.operation_counts: dict[str, int] = {}
+        self.operation_sequence: list[str] = []
         self._failed = False
+        self._terminal_written = False
         self._write_manifest("RUNNING", None, 0)
 
     @staticmethod
@@ -532,6 +537,7 @@ class ObservationStore:
                 "provider": provider,
                 "pair": pair,
                 "operation": operation,
+                "ingestion_timestamp": self._utc(datetime.now(timezone.utc)),
                 "source_timestamp": source_timestamp,
                 "received_timestamp": received,
                 "availability_timestamp": available,
@@ -558,6 +564,7 @@ class ObservationStore:
             return Result(None, "STORAGE_ERROR", type(exc).__name__)
         self.saved_count += 1
         self.operation_counts[operation] = self.operation_counts.get(operation, 0) + 1
+        self.operation_sequence.append(operation)
         return Result(row)
 
     def record_failure(self, operation: str) -> None:
@@ -565,16 +572,45 @@ class ObservationStore:
         self.operation_counts[operation] = self.operation_counts.get(operation, 0) + 1
         self._failed = True
 
-    def finish(self, *, reason: str, attempts: int) -> dict:
+    def finish(
+        self,
+        *,
+        reason: str,
+        attempts: int,
+        broker_requests: int,
+        transport_attempts: int,
+        expected_operations: tuple[str, ...],
+    ) -> dict:
+        if self._terminal_written:
+            raise RuntimeError("observation manifest is already terminal")
         if not isinstance(attempts, int) or isinstance(attempts, bool) or attempts < 0:
             raise ValueError("attempt count is invalid")
+        if any(
+            not isinstance(count, int) or isinstance(count, bool) or count < 0
+            for count in (broker_requests, transport_attempts)
+        ):
+            raise ValueError("broker and transport counts are invalid")
         self.attempts = attempts
-        status = (
-            "COMPLETE"
-            if not self._failed and reason == "REQUEST_BUDGET_EXHAUSTED"
-            else "INCOMPLETE"
+        complete = (
+            reason == "REQUEST_BUDGET_EXHAUSTED"
+            and attempts == self.limits.maximum_http_attempts
+            and broker_requests == attempts
+            and transport_attempts == attempts
+            and self.saved_count == attempts
+            and self.failed_count == 0
+            and not self._failed
+            and len(expected_operations) == attempts
+            and tuple(self.operation_sequence) == expected_operations
         )
-        return self._write_manifest(status, reason, attempts)
+        status = "COMPLETE" if complete else "INCOMPLETE"
+        terminal_reason = (
+            reason
+            if complete or reason != "REQUEST_BUDGET_EXHAUSTED"
+            else "OBSERVATION_INTEGRITY_MISMATCH"
+        )
+        manifest = self._write_manifest(status, terminal_reason, attempts)
+        self._terminal_written = True
+        return manifest
 
 
 def run_mock_observation(
@@ -606,6 +642,10 @@ def run_mock_observation(
     )
     _validate_observation_output(output_dir)
     started_at = time.monotonic()
+    startup_deadline = min(
+        started_at + limits.maximum_duration_seconds,
+        started_at + _RUNTIME_STARTUP_TIMEOUT_SECONDS,
+    )
     budget = ObservationBudget(limits, started_at=started_at)
     policy = PublicPolicy()
     transport = _MockObservationTransport(budget, _mock_public_payloads())
@@ -620,6 +660,12 @@ def run_mock_observation(
             transport=transport,
             max_requests=max_requests,
             limits=limits,
+            startup_deadline=startup_deadline,
+        )
+        store = None
+        expected_operations = tuple(
+            profile.operations[index % len(profile.operations)]
+            for index in range(max_requests)
         )
         try:
             context.identity = _wait_for_runtime_identity(
@@ -627,7 +673,7 @@ def run_mock_observation(
                 context.worker,
                 deadline=min(
                     started_at + limits.maximum_duration_seconds,
-                    time.monotonic() + 5,
+                    startup_deadline,
                 ),
             )
             store = ObservationStore(
@@ -648,6 +694,7 @@ def run_mock_observation(
                 store=store,
                 profile=profile,
                 policy=policy,
+                expected_receipts=context.server.response_receipts,
                 base64_module=base64,
                 normalize=normalize,
                 no_duplicate_keys=_no_duplicate_keys,
@@ -657,7 +704,14 @@ def run_mock_observation(
                 store.record_failure("broker")
             if context.worker.returncode != 0 and reason == "REQUEST_BUDGET_EXHAUSTED":
                 reason = "WORKER_ERROR"
-            manifest = store.finish(reason=reason, attempts=budget.attempts)
+            context.close()
+            manifest = store.finish(
+                reason=reason,
+                attempts=budget.attempts,
+                broker_requests=context.server.requests,
+                transport_attempts=transport.calls,
+                expected_operations=expected_operations,
+            )
             return {
                 "manifest": manifest,
                 "transport_attempts": transport.calls,
@@ -668,8 +722,45 @@ def run_mock_observation(
                 "worker_stderr": stderr,
                 "runtime_identity": context.identity.digest,
             }
+        except Exception as exc:
+            _finish_incomplete_after_error(
+                store,
+                attempts=budget.attempts,
+                broker_requests=context.server.requests,
+                transport_attempts=transport.calls,
+                expected_operations=expected_operations,
+                cause=exc,
+            )
+            raise
         finally:
             context.close()
+
+
+def _finish_incomplete_after_error(
+    store: ObservationStore | None,
+    *,
+    attempts: int,
+    broker_requests: int,
+    transport_attempts: int,
+    expected_operations: tuple[str, ...],
+    cause: Exception,
+) -> None:
+    if store is None or store._terminal_written:
+        return
+    store.record_failure("worker")
+    try:
+        store.finish(
+            reason="WORKER_ERROR",
+            attempts=attempts,
+            broker_requests=broker_requests,
+            transport_attempts=transport_attempts,
+            expected_operations=expected_operations,
+        )
+    except Exception as persist_error:
+        raise RuntimeError(
+            "TERMINAL_MANIFEST_PERSIST_FAILED: "
+            f"cause={type(cause).__name__}; persistence={type(persist_error).__name__}"
+        ) from persist_error
 
 
 def _mock_observation_profile(
@@ -738,23 +829,39 @@ class _MockRuntimeContext:
     server_thread: object
     server_errors: list[Exception]
     identity: RuntimeIdentity | None
+    closed: bool = False
 
     def close(self) -> None:
-        import subprocess
-
-        if self.worker.poll() is None:
-            self.worker.terminate()
+        if self.closed:
+            return
+        cleanup_errors = []
+        try:
+            if self.worker.poll() is None:
+                _stop_worker_and_collect(self.worker)
+        except Exception as exc:
+            cleanup_errors.append(exc)
+        for cleanup in (
+            lambda: self.worker.stdout.close()
+            if self.worker.stdout is not None else None,
+            lambda: self.worker.stderr.close()
+            if self.worker.stderr is not None else None,
+            self.server.close,
+            lambda: self.server_thread.join(timeout=6),
+        ):
             try:
-                self.worker.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                self.worker.kill()
-                self.worker.wait(timeout=2)
-        if self.worker.stdout is not None:
-            self.worker.stdout.close()
-        if self.worker.stderr is not None:
-            self.worker.stderr.close()
-        self.server.close()
-        self.server_thread.join(timeout=6)
+                cleanup()
+            except Exception as exc:
+                cleanup_errors.append(exc)
+        self.closed = True
+        if self.server_thread.is_alive():
+            cleanup_errors.append(
+                RuntimeError("observation broker thread did not stop")
+            )
+        if cleanup_errors:
+            raise RuntimeError(
+                "observation runtime cleanup failed: "
+                + ", ".join(type(error).__name__ for error in cleanup_errors)
+            ) from cleanup_errors[0]
 
 
 def _start_mock_runtime(
@@ -768,6 +875,7 @@ def _start_mock_runtime(
     transport,
     max_requests: int,
     limits: ObservationLimits,
+    startup_deadline: float,
 ) -> _MockRuntimeContext:
     import subprocess
     import threading
@@ -792,7 +900,11 @@ def _start_mock_runtime(
         encoding="utf-8",
     )
     if not runtime_files:
-        runtime_files = discover_runtime_files(app_root, python)
+        runtime_files = discover_runtime_files(
+            app_root,
+            python,
+            timeout_seconds=_remaining_seconds(startup_deadline),
+        )
     server = BrokerServer(
         runtime / "broker.sock",
         policy,
@@ -803,7 +915,6 @@ def _start_mock_runtime(
         max_response_bytes=limits.maximum_response_bytes,
         minimum_interval_seconds=limits.minimum_request_interval_seconds,
     )
-    server.open()
     runner = BubblewrapRunner(
         bubblewrap,
         python,
@@ -813,6 +924,7 @@ def _start_mock_runtime(
         runtime_files=runtime_files,
         entrypoint=_OBSERVATION_WORKER_ENTRYPOINT,
     )
+    server.open()
     session_id = secrets.token_hex(16)
     worker_holder: list[subprocess.Popen[str] | None] = [None]
     server_errors: list[Exception] = []
@@ -828,27 +940,38 @@ def _start_mock_runtime(
         socket_path=runtime / "broker.sock",
         runner=runner,
     )
-    server_thread.start()
+    thread_started = False
+    worker = None
+    context = None
     try:
+        server_thread.start()
+        thread_started = True
         worker = runner.start_probe()
-    except (OSError, RuntimeError, ValueError, TypeError):
-        server.close()
-        server_thread.join(timeout=6)
-        raise
-    worker_holder[0] = worker
-    context = _MockRuntimeContext(
-        server, worker, server_thread, server_errors, identity=None
-    )
-    try:
+        worker_holder[0] = worker
+        context = _MockRuntimeContext(
+            server, worker, server_thread, server_errors, identity=None
+        )
         ready_path = runtime / "launcher.ready"
         with ready_path.open("x", encoding="ascii") as handle:
             handle.write(session_id)
             handle.flush()
             os.fsync(handle.fileno())
-    except (OSError, RuntimeError, ValueError, TypeError):
-        context.close()
+        return context
+    except BaseException:
+        if context is not None:
+            context.close()
+        elif worker is not None:
+            _stop_worker_and_collect(worker)
+            server.close()
+            if thread_started:
+                server_thread.join(timeout=6)
+        else:
+            server.close()
+            if thread_started:
+                server_thread.join(timeout=6)
+        if thread_started and server_thread.is_alive():
+            raise RuntimeError("observation broker thread did not stop during startup cleanup")
         raise
-    return context
 
 
 def _runtime_identity_factory(
@@ -893,7 +1016,7 @@ def _wait_for_runtime_identity(server, worker, *, deadline: float) -> RuntimeIde
            and time.monotonic() < deadline):
         time.sleep(0.01)
     if server.runtime_identity is None:
-        stdout, stderr = worker.communicate(timeout=2)
+        stdout, stderr = _stop_worker_and_collect(worker)
         raise RuntimeError(
             "RUNTIME_BOUNDARY_UNAVAILABLE: "
             f"exit={worker.returncode}; stderr={stderr.strip()}; stdout={stdout.strip()}"
@@ -908,11 +1031,32 @@ def _collect_mock_worker_output(worker, *, started_at: float, maximum_duration_s
     try:
         stdout, stderr = worker.communicate(timeout=remaining)
     except subprocess.TimeoutExpired:
-        worker.terminate()
-        stdout, stderr = worker.communicate(timeout=2)
+        stdout, stderr = _stop_worker_and_collect(worker)
         return stdout, stderr, "DEADLINE_EXCEEDED"
     reason = "REQUEST_BUDGET_EXHAUSTED" if worker.returncode == 0 else "WORKER_ERROR"
     return stdout, stderr, reason
+
+
+def _stop_worker_and_collect(worker) -> tuple[str, str]:
+    import subprocess
+
+    if worker.poll() is None:
+        worker.terminate()
+    try:
+        return worker.communicate(timeout=_WORKER_STOP_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        worker.kill()
+    try:
+        return worker.communicate(timeout=_WORKER_STOP_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("observation worker did not stop after kill") from exc
+
+
+def _remaining_seconds(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("observation startup deadline expired")
+    return remaining
 
 
 def _store_worker_rows(
@@ -921,11 +1065,16 @@ def _store_worker_rows(
     store: ObservationStore,
     profile: ObservationProfile,
     policy,
+    expected_receipts,
     base64_module,
     normalize,
     no_duplicate_keys,
 ) -> None:
-    for line in stdout.splitlines():
+    lines = stdout.splitlines()
+    for index, line in enumerate(lines):
+        if index >= len(expected_receipts):
+            store.record_failure("unknown")
+            continue
         try:
             row = json.loads(line)
         except ValueError:
@@ -936,10 +1085,14 @@ def _store_worker_rows(
             store=store,
             profile=profile,
             policy=policy,
+            expected_receipt=expected_receipts[index],
             base64_module=base64_module,
             normalize=normalize,
             no_duplicate_keys=no_duplicate_keys,
         )
+    if len(lines) != len(expected_receipts):
+        for receipt in expected_receipts[len(lines):]:
+            store.record_failure(receipt.operation)
 
 
 def _store_worker_row(
@@ -948,6 +1101,7 @@ def _store_worker_row(
     store: ObservationStore,
     profile: ObservationProfile,
     policy,
+    expected_receipt,
     base64_module,
     normalize,
     no_duplicate_keys,
@@ -962,11 +1116,16 @@ def _store_worker_row(
         return
     try:
         raw_payload = base64_module.b64decode(row["raw_payload_b64"], validate=True)
+        received_at = _parse_worker_receipt(
+            row,
+            operation,
+            raw_payload,
+            expected_receipt=expected_receipt,
+        )
         payload = json.loads(
             raw_payload.decode("utf-8"),
             object_pairs_hook=no_duplicate_keys,
         )
-        received_at = datetime.now(timezone.utc)
         normalized = normalize(
             payload,
             received_at,
@@ -992,6 +1151,38 @@ def _store_worker_row(
         )
     except (ValueError, TypeError):
         store.record_failure(operation)
+
+
+def _parse_worker_receipt(
+    row: dict,
+    operation: str,
+    raw_payload: bytes,
+    *,
+    expected_receipt,
+) -> datetime:
+    raw_timestamp = row.get("received_at")
+    digest = row.get("raw_payload_digest")
+    if (row.get("receipt_operation") != operation
+            or expected_receipt.operation != operation
+            or not isinstance(raw_timestamp, str)
+            or not isinstance(digest, str)
+            or hashlib.sha256(raw_payload).hexdigest() != digest
+            or digest != expected_receipt.raw_payload_digest):
+        raise ValueError("worker receipt does not match its operation or payload")
+    try:
+        received_at = datetime.fromisoformat(
+            raw_timestamp[:-1] + "+00:00"
+            if raw_timestamp.endswith("Z")
+            else raw_timestamp
+        )
+    except ValueError as exc:
+        raise ValueError("worker receipt timestamp is invalid") from exc
+    if (received_at.tzinfo is None
+            or received_at.utcoffset() != timedelta(0)
+            or received_at > datetime.now(timezone.utc) + timedelta(seconds=1)
+            or received_at != expected_receipt.received_at):
+        raise ValueError("worker receipt timestamp must be a current UTC instant")
+    return received_at
 
 
 def _application_digest(app_root: Path) -> str:
