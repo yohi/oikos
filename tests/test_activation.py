@@ -44,6 +44,8 @@ _PROBE_APP_MODULES = (
     "engine.py",
     "ledger.py",
     "paper.py",
+    "observation.py",
+    "observation_worker.py",
     "public_data.py",
     "public_policy.py",
     "report.py",
@@ -366,6 +368,37 @@ class ActivationProtocolTests(unittest.TestCase):
                 math_integer = importlib.util.find_spec("_math_integer")
                 self.assertIsNotNone(math_integer)
                 self.assertIn(Path(math_integer.origin).absolute(), runtime_files)
+
+    def test_runtime_dependency_discovery_includes_observation_worker(self):
+        from oikos.activation import discover_runtime_files
+
+        runtime_files = discover_runtime_files(Path.cwd(), sys.executable)
+
+        self.assertIn(Path(sys.executable).resolve(), runtime_files)
+        self.assertIn(
+            Path(sysconfig.get_path("stdlib")).resolve() / "copy.py",
+            runtime_files,
+        )
+        ldd = subprocess.run(
+            [shutil.which("ldd"), str(Path(sys.executable).resolve())],
+            check=True,
+            close_fds=True,
+            capture_output=True,
+            text=True,
+        )
+        interpreter_alias = next(
+            Path(fields[0])
+            for line in ldd.stdout.splitlines()
+            if "=>" in (fields := line.split())
+            and fields[0].startswith("/")
+            and Path(fields[0]).is_file()
+        )
+        self.assertIn(interpreter_alias, runtime_files)
+        self.assertNotIn(
+            Path.cwd() / "oikos" / "observation_worker.py",
+            runtime_files,
+        )
+        self.assertTrue(all(path.is_file() for path in runtime_files))
 
     def test_bubblewrap_preflight_mounts_dynamic_executable_dependencies(self):
         binary = Path("/bin/true").resolve()
@@ -848,6 +881,58 @@ class ActivationProtocolTests(unittest.TestCase):
 
             self.assertFalse(thread.is_alive())
             self.assertEqual(upstream.calls, 2)
+
+    def test_broker_rejects_runtime_identity_not_matching_live_peer(self):
+        from oikos.observation import RuntimeIdentity
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "broker.sock"
+            runtime_identity = RuntimeIdentity(
+                session_id="stale-session",
+                application_identity="sha256:application",
+                policy_digest=PublicPolicy().digest,
+                broker_pid=os.getpid(),
+                broker_start_time="stale",
+                sandbox_pid=os.getpid(),
+                sandbox_start_time="stale",
+                network_namespace="net:[stale]",
+                socket_path=str(path),
+                socket_device=0,
+                socket_inode=0,
+                mount_digest="sha256:mounts",
+            )
+
+            class TestTransport:
+                calls = 0
+
+                def get(self, request, *, timeout_seconds, max_response_bytes):
+                    self.calls += 1
+                    return Result(b"{}")
+
+            transport = TestTransport()
+            broker = BrokerServer(
+                path,
+                PublicPolicy(),
+                transport,
+                allowed_uid=os.getuid(),
+                max_requests=1,
+                runtime_identity=runtime_identity,
+            )
+            broker.open()
+            thread = threading.Thread(target=broker.serve_one)
+            thread.start()
+            client = SocketPublicTransport(path, PublicPolicy())
+            response = client.get(
+                PublicPolicy().resolve(PublicRequest("depth", "btc_jpy")).value,
+                timeout_seconds=2,
+                max_response_bytes=1024,
+            )
+            thread.join(timeout=2)
+            broker.close()
+
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(response.code, "RUNTIME_INVALID")
+            self.assertEqual(transport.calls, 0)
 
     def test_dedicated_broker_process_is_bounded_and_public_transport_stays_blocked(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1392,6 +1477,77 @@ class ActivationProtocolTests(unittest.TestCase):
             self.assertGreater(output["fill_counts"]["HOLD"], 0, output)
             self.assertGreater(output["fill_counts"]["FIXED"], 0, output)
             self.assertEqual(output["ai_select"], "NOT_RUN")
+
+    def test_mock_observation_worker_saves_three_operations_inside_bubblewrap(self):
+        self._require_bubblewrap()
+        with tempfile.TemporaryDirectory(
+            prefix="oikos-observation-e2e-", dir=Path.cwd()
+        ) as directory:
+            root = Path(directory)
+            output_parent = root / "observations"
+            output_parent.mkdir(mode=0o700)
+            output_dir = os.path.relpath(output_parent / "mock-run", Path.cwd())
+            completed = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "oikos",
+                    "observe",
+                    "--mock",
+                    "--run-id",
+                    "mock-run",
+                    "--output-dir",
+                    output_dir,
+                    "--max-requests",
+                    "3",
+                    "--max-duration-seconds",
+                    "15",
+                ],
+                cwd=Path.cwd(),
+                env={
+                    "PATH": os.environ.get("PATH", ""),
+                    "PYTHONDONTWRITEBYTECODE": "1",
+                },
+                check=False,
+                close_fds=True,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            result = json.loads(completed.stdout)
+
+            manifest = result["manifest"]
+            self.assertEqual(result["worker_returncode"], 0, result)
+            self.assertEqual(manifest["status"], "COMPLETE", result)
+            observations = [
+                json.loads(line)
+                for line in (
+                    output_parent / "mock-run" / "observations.jsonl"
+                ).read_text(encoding="utf-8").splitlines()
+            ]
+            self.assertEqual(manifest["status"], "COMPLETE")
+            self.assertEqual(manifest["source"], "MOCK")
+            self.assertEqual(manifest["saved_count"], 3)
+            self.assertEqual(result["broker_requests"], 3)
+            self.assertEqual(result["transport_attempts"], 3)
+            self.assertEqual(
+                manifest["operation_counts"],
+                {"circuit_break_info": 1, "depth": 1, "ticker": 1},
+            )
+            self.assertEqual(
+                {item["operation"] for item in observations},
+                {"ticker", "depth", "circuit_break_info"},
+            )
+            self.assertEqual(
+                next(item for item in observations if item["operation"] == "ticker")[
+                    "validation_result"
+                ],
+                "NO_TRADE",
+            )
+            self.assertEqual(manifest["attempts"], 3)
+            self.assertEqual(result["worker_returncode"], 0)
+            self.assertEqual(list(root.rglob("*.sqlite*")), [])
 
 
 if __name__ == "__main__":

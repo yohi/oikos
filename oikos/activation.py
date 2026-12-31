@@ -3,10 +3,12 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import stat
 import socket
 import struct
 import subprocess
+import sysconfig
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,6 +34,8 @@ _PROBE_APP_FILES = (
     "engine.py",
     "ledger.py",
     "paper.py",
+    "observation.py",
+    "observation_worker.py",
     "public_data.py",
     "public_policy.py",
     "report.py",
@@ -129,6 +133,79 @@ def decode_response(payload: bytes, expected_id: str, max_response_bytes: int) -
     return Result(raw_body)
 
 
+def discover_runtime_files(app_root: Path, python: str) -> tuple[Path, ...]:
+    """Resolve only imported stdlib files and their native runtime dependencies."""
+    app = Path(app_root).resolve()
+    executable = Path(python).resolve(strict=True)
+    stdlib_roots = tuple(
+        Path(path).resolve()
+        for key in ("stdlib", "platstdlib")
+        if (path := sysconfig.get_path(key)) is not None and Path(path).is_dir()
+    )
+    command = (
+        "import copy, json, sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import oikos.observation_worker\n"
+        "print(json.dumps(sorted({"
+        "module.__file__ for module in sys.modules.values() "
+        "if getattr(module, '__file__', None)})))\n"
+    )
+    completed = subprocess.run(
+        [str(executable), "-I", "-S", "-c", command, str(app)],
+        check=True,
+        close_fds=True,
+        capture_output=True,
+        text=True,
+        env={"PYTHONDONTWRITEBYTECODE": "1"},
+    )
+    files = {
+        Path(source).absolute()
+        for source in json.loads(completed.stdout)
+        if Path(source).is_file()
+        and not Path(source).resolve().is_relative_to(app)
+        and any(Path(source).resolve().is_relative_to(root) for root in stdlib_roots)
+    }
+    files.add(executable)
+    native = {path for path in files if path == executable or ".so" in path.name}
+    ldd = shutil.which("ldd")
+    if ldd is None:
+        raise FileNotFoundError("ldd is required for the isolated Python runtime")
+    checked: set[Path] = set()
+    pending = list(native)
+    while pending:
+        binary = pending.pop()
+        if binary in checked:
+            continue
+        checked.add(binary)
+        result = subprocess.run(
+            [ldd, str(binary)],
+            check=True,
+            close_fds=True,
+            capture_output=True,
+            text=True,
+        )
+        for line in result.stdout.splitlines():
+            fields = line.split()
+            candidate = None
+            if "=>" in fields:
+                requested = fields[0]
+                if requested.startswith("/") and Path(requested).is_file():
+                    files.add(Path(requested).absolute())
+                index = fields.index("=>") + 1
+                if index < len(fields):
+                    candidate = fields[index]
+            elif fields:
+                candidate = fields[0]
+            if candidate == "not":
+                raise RuntimeError(f"unresolved native dependency: {line}")
+            if candidate is not None and candidate.startswith("/") and Path(candidate).is_file():
+                dependency = Path(candidate).absolute()
+                files.add(dependency)
+                if ".so" in dependency.name and dependency not in checked:
+                    pending.append(dependency)
+    return tuple(sorted(files, key=str))
+
+
 class BubblewrapRunner:
     """Launches only the fixed offline probe in an isolated namespace."""
 
@@ -141,6 +218,7 @@ class BubblewrapRunner:
         runtime_dir: Path,
         *,
         runtime_files: tuple[Path, ...],
+        entrypoint: str = "sandbox_probe.py",
     ):
         self.bubblewrap = str(Path(bubblewrap).resolve())
         self.python = str(Path(python).resolve())
@@ -148,6 +226,9 @@ class BubblewrapRunner:
         self.state_dir = Path(state_dir).resolve()
         self.runtime_dir = Path(runtime_dir).resolve()
         self.runtime_files = tuple(Path(path).absolute() for path in runtime_files)
+        if entrypoint not in {"sandbox_probe.py", "observation_worker.py"}:
+            raise ValueError("sandbox entrypoint is not approved")
+        self.entrypoint = entrypoint
         forbidden_roots = (
             Path("/run"),
             Path("/var"),
@@ -180,7 +261,11 @@ class BubblewrapRunner:
             for root in protected_roots
         ):
             raise ValueError("sandbox fixture root overlaps an application or runtime mount")
-        allowed_state_files = {"policy.json", "probe-targets.json"}
+        allowed_state_files = {
+            "policy.json",
+            "probe-targets.json",
+            "observation.json",
+        }
         for entry in self.state_dir.iterdir():
             if (entry.name not in allowed_state_files
                     or not stat.S_ISREG(entry.lstat().st_mode)):
@@ -282,7 +367,7 @@ class BubblewrapRunner:
                 f"/app/oikos/{app_file.name}",
             ))
         command.extend(("--bind", str(self.state_dir), "/state"))
-        command.extend(("--bind", str(self.runtime_dir), "/run/oikos"))
+        command.extend(("--ro-bind", str(self.runtime_dir), "/run/oikos"))
         command.extend((
             "--chdir", fixture_root,
             "--setenv", "HOME", "/state",
@@ -292,9 +377,21 @@ class BubblewrapRunner:
             self.python,
             "-I",
             "-S",
-            "/app/oikos/sandbox_probe.py",
+            f"/app/oikos/{self.entrypoint}",
         ))
         return command
+
+    def start_probe(self) -> subprocess.Popen[str]:
+        return subprocess.Popen(
+            self.command(),
+            cwd=self.app_root,
+            env={},
+            stdin=subprocess.DEVNULL,
+            close_fds=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
 
     def run_probe(self, *, timeout_seconds: float) -> subprocess.CompletedProcess[str]:
         if timeout_seconds <= 0:
@@ -404,6 +501,8 @@ class BrokerServer:
         timeout_seconds: float = 5.0,
         max_response_bytes: int = MAX_RESPONSE_BYTES,
         minimum_interval_seconds: float = 0.0,
+        runtime_identity=None,
+        runtime_identity_factory=None,
     ):
         if (isinstance(max_requests, bool) or not isinstance(max_requests, int)
                 or max_requests <= 0):
@@ -423,6 +522,8 @@ class BrokerServer:
         self.timeout_seconds = timeout_seconds
         self.max_response_bytes = max_response_bytes
         self.minimum_interval_seconds = minimum_interval_seconds
+        self.runtime_identity = runtime_identity
+        self.runtime_identity_factory = runtime_identity_factory
         self.requests = 0
         self._last_request_at: float | None = None
         self._listener: socket.socket | None = None
@@ -467,12 +568,36 @@ class BrokerServer:
             request_id = "invalid"
             try:
                 peer = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
-                _, uid, _ = struct.unpack("3i", peer)
+                peer_pid, uid, _ = struct.unpack("3i", peer)
                 if uid != self.allowed_uid:
                     raise PermissionError("peer uid is not approved")
                 request_id, request = decode_operation(
                     _receive_frame(connection, MAX_REQUEST_BYTES)
                 )
+                if self.runtime_identity is None and self.runtime_identity_factory is not None:
+                    try:
+                        self.runtime_identity = self.runtime_identity_factory(peer_pid)
+                    except (OSError, ValueError, RuntimeError, TypeError):
+                        self._reply(
+                            connection, request_id, False, "RUNTIME_INVALID", None,
+                            "runtime identity could not be established",
+                        )
+                        return
+                if self.runtime_identity is not None:
+                    runtime_current = self.runtime_identity.is_current()
+                    if peer_pid != self.runtime_identity.sandbox_pid or not runtime_current:
+                        self._reply(
+                            connection, request_id, False, "RUNTIME_INVALID", None,
+                            (
+                                (
+                                    f"sandbox peer pid mismatch: "
+                                    f"expected {self.runtime_identity.sandbox_pid}, got {peer_pid}"
+                                )
+                                if peer_pid != self.runtime_identity.sandbox_pid
+                                else "runtime process, namespace, or socket identity changed"
+                            ),
+                        )
+                        return
                 resolved = self.policy.resolve(request)
                 if not resolved.ok or resolved.value is None:
                     raise ValueError("operation is outside the broker allowlist")

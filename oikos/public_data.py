@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import ssl
+import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Protocol
@@ -36,9 +37,16 @@ class _NoRedirect(HTTPRedirectHandler):
 class HTTPSPublicTransport:
     """stdlib HTTPS client; refuses to open sockets without an injected guard."""
 
-    def __init__(self, policy: PublicPolicy, boundary: EgressGuard | None = None):
+    def __init__(
+        self,
+        policy: PublicPolicy,
+        boundary: EgressGuard | None = None,
+        *,
+        budget=None,
+    ):
         self.policy = policy
         self.boundary = boundary
+        self.budget = budget
         self.offline_fixture = False
         self._opener = self._build_opener()
 
@@ -73,10 +81,20 @@ class HTTPSPublicTransport:
                 or not self.boundary.allow_https(request.method, request.host, request.path)):
             return Result(None, "PAPER_BLOCKED", "request is outside the verified egress policy")
         url = f"https://{request.host}{request.path}"
-        for attempt in range(2):
+        attempts = 1 if self.budget is not None else 2
+        for attempt in range(attempts):
+            attempt_timeout = timeout_seconds
+            if self.budget is not None:
+                now = time.monotonic()
+                started = self.budget.begin_attempt(now=now)
+                if not started.ok:
+                    return Result(None, started.code, started.reason)
+                attempt_timeout = self.budget.attempt_timeout(now=now)
+                if attempt_timeout <= 0:
+                    return Result(None, "DEADLINE_EXCEEDED", "observation deadline reached")
             try:
                 http_request = Request(url, method="GET", headers={"Accept": "application/json"})
-                with self._opener.open(http_request, timeout=timeout_seconds) as response:
+                with self._opener.open(http_request, timeout=attempt_timeout) as response:
                     if response.geturl() != url:
                         return Result(None, "HTTP_REDIRECT_BLOCKED", "response URL changed")
                     if response.status != 200:
@@ -157,6 +175,7 @@ class PublicDataAdapter:
         )
         if not response.ok or response.value is None:
             return Result(None, response.code, response.reason)
+        raw_payload = response.value if isinstance(response.value, bytes) else None
         payload = response.value
         if isinstance(payload, bytes):
             if len(payload) > 1_000_000:
@@ -166,12 +185,17 @@ class PublicDataAdapter:
             except (UnicodeError, json.JSONDecodeError):
                 return Result(None, "INVALID_INPUT", "public response is not valid UTF-8 JSON")
         received_at = getattr(self.transport, "received_at", datetime.now(timezone.utc))
-        return normalize(
+        normalized = normalize(
             payload,
             received_at,
             operation=request.operation,
             provider="mock" if self.offline_fixture else "bitbank",
         )
+        if normalized.value is not None and raw_payload is not None:
+            value = dict(normalized.value)
+            value["raw_payload"] = raw_payload
+            return Result(value, normalized.code, normalized.reason)
+        return normalized
 
 
 def normalize(

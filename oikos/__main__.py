@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
+import shutil
 import sqlite3
 import sys
 from pathlib import Path
@@ -28,6 +30,16 @@ def _positive_int(value: str) -> int:
     return parsed
 
 
+def _positive_seconds(value: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be a positive finite number") from exc
+    if not math.isfinite(parsed) or parsed <= 0:
+        raise argparse.ArgumentTypeError("must be a positive finite number")
+    return parsed
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m oikos", description="Offline historical virtual portfolio simulator")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -46,6 +58,20 @@ def _parser() -> argparse.ArgumentParser:
     paper.add_argument("--db", required=True, type=Path)
     paper.add_argument("--run-id", required=True)
     paper.add_argument("--max-polls", required=True, type=_positive_int)
+    observe = subparsers.add_parser(
+        "observe", help="collect bounded observations (Mock-only in this build)"
+    )
+    observe.add_argument("--run-id", required=True)
+    observe.add_argument("--output-dir", required=True, type=Path)
+    observe.add_argument("--max-requests", type=_positive_int, default=10)
+    observe.add_argument(
+        "--max-duration-seconds", type=_positive_seconds, default=120.0
+    )
+    observe.add_argument(
+        "--mock",
+        action="store_true",
+        help="use the offline local Mock transport (no public HTTPS)",
+    )
     return parser
 
 
@@ -62,6 +88,13 @@ def _scope_cli_paths(args: argparse.Namespace) -> None:
         if not resolved.is_relative_to(root):
             raise ValueError(f"--{name} path must stay within the current working directory")
         setattr(args, name, resolved)
+    output_dir = getattr(args, "output_dir", None)
+    if output_dir is not None:
+        candidate = output_dir.absolute()
+        resolved = candidate.parent.resolve() / candidate.name
+        if not resolved.is_relative_to(root):
+            raise ValueError("--output-dir must stay within the current working directory")
+        setattr(args, "output_dir", resolved)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -77,7 +110,40 @@ def main(argv: list[str] | None = None) -> int:
             "PAPER_BLOCKED",
             "public adapter identity and independent network boundary are not verified",
         )
+    if args.command == "observe":
+        return _run_observation(args)
     return _run_control(args)
+
+
+def _run_observation(args: argparse.Namespace) -> int:
+    if not args.mock:
+        return _error(
+            "PUBLIC_OBSERVATION_BLOCKED",
+            "this command only runs with --mock; no public approval is available",
+        )
+    if args.max_requests > 10 or args.max_duration_seconds > 120:
+        return _error(
+            "INVALID_INPUT",
+            "Mock Observation limits cannot exceed 10 requests or 120 seconds",
+        )
+    try:
+        from .activation import discover_runtime_files
+        from .observation import run_mock_observation
+
+        result = run_mock_observation(
+            output_dir=args.output_dir,
+            run_id=args.run_id,
+            max_requests=args.max_requests,
+            max_duration_seconds=args.max_duration_seconds,
+            app_root=Path.cwd(),
+            python=sys.executable,
+            bubblewrap=shutil.which("bwrap") or "",
+            runtime_files=discover_runtime_files(Path.cwd(), sys.executable),
+        )
+    except (OSError, RuntimeError, ValueError) as exc:
+        return _error("OBSERVATION_FAILED", f"{type(exc).__name__}: {exc}")
+    sys.stdout.write(json.dumps(result, sort_keys=True, separators=(",", ":")) + "\n")
+    return 0 if result["manifest"]["status"] == "COMPLETE" else 3
 
 
 def _run_simulation(args: argparse.Namespace) -> int:

@@ -34,6 +34,7 @@ See [Getting started](docs/getting-started.md) for replay, reporting, pause and 
 - Frozen Dataset export and REPLAY with matching economic results.
 - Fixed public-request mapping and official response-schema normalization; public transport remains fail-closed without independent egress proof and complete trading rules.
 - Restricted length-framed Unix-socket broker and finite Bubblewrap Mock E2E; no live activation command is provided.
+- Bounded Mock Observation through the isolated worker, with raw-payload provenance and a digested run manifest; public observation remains blocked.
 
 ## How it works
 
@@ -51,7 +52,7 @@ Frozen, labelled synthetic observations feed Oikos's causal clock and determinis
 
 ## Development status
 
-Phase H Historical MVP, Phase P's Mock Forward E2E, and a Bubblewrap-isolated local Mock E2E are implemented for offline synthetic data. Official public response schemas are pinned, while public network activation remains blocked pending full boundary verification, complete current instrument rules, and explicit Human Owner approval. AI Strategist and real-market evaluation are not implemented.
+Phase H Historical MVP, Phase P's Mock Forward E2E, and Bubblewrap-isolated local Mock Forward and Mock Observation E2Es are implemented for offline data. The `observe` command requires `--mock`; public network activation remains blocked pending full boundary verification and explicit Human Owner approval. Public Paper additionally requires complete current instrument rules. AI Strategist and real-market evaluation are not implemented.
 
 ## License
 

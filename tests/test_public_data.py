@@ -2,9 +2,10 @@ import hashlib
 import unittest
 from datetime import datetime, timezone
 from decimal import Decimal
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from oikos.domain import Result, Snapshot
+from oikos.observation import ObservationBudget, ObservationLimits
 from oikos.public_data import HTTPSPublicTransport, PublicDataAdapter, normalize
 from oikos.public_policy import PublicPolicy, PublicRequest, ResolvedRequest
 
@@ -76,6 +77,43 @@ class PublicPolicyTests(unittest.TestCase):
         result = transport.get(request, timeout_seconds=1, max_response_bytes=1024)
         self.assertEqual(result.code, "PAPER_BLOCKED")
         self.assertEqual(opener.calls, 0)
+
+    def test_https_transport_consumes_shared_attempt_budget_before_open(self):
+        class EnabledPolicy(PublicPolicy):
+            boundary_verified = True
+
+        class Guard:
+            def allow_https(self, method, host, path):
+                return True
+
+        class Opener:
+            calls = 0
+
+            def open(self, *args, **kwargs):
+                self.calls += 1
+                raise OSError("local mock failure")
+
+        limits = ObservationLimits(
+            maximum_http_attempts=1,
+            maximum_duration_seconds=10,
+            minimum_request_interval_seconds=1,
+            request_timeout_seconds=2,
+            maximum_response_bytes=1024,
+            maximum_storage_bytes=16 * 1024 * 1024,
+        )
+        budget = ObservationBudget(limits, started_at=10.0)
+        policy = EnabledPolicy()
+        transport = HTTPSPublicTransport(policy, Guard(), budget=budget)
+        opener = Opener()
+        transport._opener = opener
+        request = policy.resolve(PublicRequest("ticker", "btc_jpy")).value
+
+        with patch("oikos.public_data.time.monotonic", return_value=10.0):
+            result = transport.get(request, timeout_seconds=2, max_response_bytes=1024)
+
+        self.assertEqual(result.code, "UNAVAILABLE")
+        self.assertEqual(opener.calls, 1)
+        self.assertEqual(budget.attempts, 1)
 
     def test_unvalidated_cli_artifact_and_boundary_stay_disabled(self):
         policy = PublicPolicy()
@@ -185,6 +223,29 @@ class PublicPolicyTests(unittest.TestCase):
                 f"mock:depth:btc_jpy:{result.value['source_payload_digest']}".encode()
             ).hexdigest(),
         )
+
+    def test_adapter_retains_raw_payload_for_observation_provenance(self):
+        received = datetime(2026, 12, 29, 12, tzinfo=timezone.utc)
+        raw = (
+            b'{"success":1,"data":{"sell":"101","buy":"100","high":"110",'
+            b'"low":"90","open":"95","last":"100.5","vol":"12.3",'
+            b'"timestamp":1798531200000}}'
+        )
+
+        class RawTransport:
+            offline_fixture = True
+            received_at = received
+
+            def get(self, request, *, timeout_seconds, max_response_bytes):
+                return Result(raw)
+
+        adapter = PublicDataAdapter(
+            PublicPolicy(), RawTransport(), offline_fixture=True
+        )
+        result = adapter.read(PublicRequest("ticker", "btc_jpy"))
+
+        self.assertEqual(result.code, "NO_TRADE")
+        self.assertEqual(result.value["raw_payload"], raw)
 
     def test_official_ticker_does_not_invent_quote_liquidity(self):
         received = datetime(2026, 12, 29, 12, tzinfo=timezone.utc)
