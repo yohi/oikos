@@ -226,8 +226,14 @@ def discover_runtime_files(
             if (root / name).is_file()
         )
     math_integer = importlib.util.find_spec("_math_integer")
-    if math_integer is not None and math_integer.origin is not None:
-        files.add(Path(math_integer.origin).resolve())
+    if math_integer is not None:
+        origin = math_integer.origin
+        if origin not in (None, "built-in", "frozen"):
+            candidate = Path(origin).resolve()
+            if candidate.is_file() and any(
+                candidate.is_relative_to(root) for root in stdlib_roots
+            ):
+                files.add(candidate)
     files.add(executable)
     files.update(_discover_native_dependencies(executable, files, deadline=deadline))
     return tuple(sorted(files, key=str))

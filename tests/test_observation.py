@@ -5,6 +5,7 @@ import tempfile
 import json
 import hashlib
 import base64
+from unittest.mock import patch
 
 from oikos.observation import (
     ObservationBudget,
@@ -18,6 +19,7 @@ from oikos.observation import (
     _MockRuntimeContext,
     _collect_mock_worker_output,
     _finish_incomplete_after_error,
+    _handle_observation_failure,
     _store_worker_row,
 )
 from oikos.activation import (
@@ -548,6 +550,204 @@ class ObservationBudgetTests(unittest.TestCase):
         self.assertTrue(worker.killed)
         self.assertEqual(worker.communicate_calls, 3)
 
+    def test_worker_output_returned_after_deadline_is_not_success(self):
+        class CompletedWorker:
+            returncode = 0
+
+            def communicate(self, *, timeout):
+                clock[0] = 12.0
+                return "late output", ""
+
+        clock = [10.0]
+        with patch("oikos.observation.time.monotonic", side_effect=lambda: clock[0]):
+            stdout, stderr, reason = _collect_mock_worker_output(
+                CompletedWorker(),
+                started_at=0.0,
+                maximum_duration_seconds=11.0,
+            )
+
+        self.assertEqual((stdout, stderr, reason), ("late output", "", "DEADLINE_EXCEEDED"))
+
+    def test_startup_identity_received_at_deadline_is_rejected(self):
+        from oikos.observation import _wait_for_runtime_identity
+
+        clock = [5.0]
+        identity = object()
+
+        class Server:
+            runtime_identity = identity
+
+        class Worker:
+            returncode = 0
+
+            def poll(self):
+                return 0
+
+            def communicate(self, *, timeout):
+                return "", ""
+
+        with patch("oikos.observation.time.monotonic", side_effect=lambda: clock[0]):
+            with self.assertRaisesRegex(RuntimeError, "RUNTIME_BOUNDARY_UNAVAILABLE"):
+                _wait_for_runtime_identity(Server(), Worker(), deadline=5.0)
+
+    def test_startup_launch_finishing_after_deadline_is_cleaned_up(self):
+        from oikos.observation import _start_mock_runtime
+
+        class FakeServer:
+            def __init__(self, *args, **kwargs):
+                self.runtime_identity_factory = None
+                self.closed = False
+
+            def open(self):
+                pass
+
+            def close(self):
+                self.closed = True
+
+        class FakeThread:
+            def __init__(self, *args, **kwargs):
+                self.started = False
+
+            def start(self):
+                self.started = True
+
+            def join(self, timeout=None):
+                pass
+
+            def is_alive(self):
+                return False
+
+        class FakeWorker:
+            pid = 123
+            returncode = None
+            stdout = None
+            stderr = None
+
+            def poll(self):
+                return self.returncode
+
+        class FakeRunner:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def start_probe(self):
+                clock[0] = 2.0
+                return FakeWorker()
+
+        clock = [0.0]
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch("oikos.activation.BrokerServer", FakeServer),
+            patch("oikos.activation.BubblewrapRunner", FakeRunner),
+            patch("threading.Thread", FakeThread),
+            patch("oikos.observation.time.monotonic", side_effect=lambda: clock[0]),
+            patch("oikos.observation._stop_worker_and_collect", return_value=("", "")) as stop,
+        ):
+            with self.assertRaisesRegex(TimeoutError, "startup deadline"):
+                _start_mock_runtime(
+                    root=Path(directory),
+                    app_root=Path.cwd(),
+                    python="python",
+                    bubblewrap="bwrap",
+                    runtime_files=(Path(__file__),),
+                    policy=PublicPolicy(),
+                    transport=object(),
+                    max_requests=1,
+                    limits=ObservationLimits(maximum_http_attempts=1),
+                    startup_deadline=1.0,
+                )
+
+        stop.assert_called_once()
+
+    def test_keyboard_interrupt_failure_records_incomplete_and_cleans_runtime(self):
+        events = []
+
+        class Context:
+            def close(self):
+                events.append(("close",))
+
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            output = Path(directory) / "run-1"
+            store = ObservationStore(
+                output,
+                run_id="run-1",
+                source="MOCK",
+                policy_digest="sha256:policy",
+                runtime_identity="sha256:runtime",
+                limits=ObservationLimits(maximum_http_attempts=1),
+                storage_guard=StorageGuard(
+                    StorageLimits(minimum_available_bytes=1)
+                ),
+            )
+            _handle_observation_failure(
+                store,
+                Context(),
+                attempts=0,
+                broker_requests=0,
+                transport_attempts=0,
+                expected_operations=("ticker",),
+                cause=KeyboardInterrupt(),
+            )
+            manifest = json.loads((output / "manifest.json").read_text())
+
+        self.assertEqual(manifest["status"], "INCOMPLETE")
+        self.assertEqual(manifest["termination_reason"], "WORKER_ERROR")
+        self.assertEqual(events, [("close",)])
+
+    def test_terminal_manifest_is_not_written_twice_after_completion(self):
+        class Store:
+            _terminal_written = True
+
+            def record_failure(self, operation):
+                raise AssertionError("completed store must not be modified")
+
+            def finish(self, **kwargs):
+                raise AssertionError("terminal manifest must not be written twice")
+
+        class Context:
+            closed = False
+
+            def close(self):
+                self.closed = True
+
+        context = Context()
+        _handle_observation_failure(
+            Store(),
+            context,
+            attempts=1,
+            broker_requests=1,
+            transport_attempts=1,
+            expected_operations=("ticker",),
+            cause=KeyboardInterrupt(),
+        )
+
+        self.assertTrue(context.closed)
+
+    def test_keyboard_interrupt_reports_terminal_and_cleanup_failures(self):
+        class Store:
+            _terminal_written = False
+
+            def record_failure(self, operation):
+                pass
+
+            def finish(self, **kwargs):
+                raise OSError("terminal write failed")
+
+        class Context:
+            def close(self):
+                raise OSError("cleanup failed")
+
+        with self.assertRaisesRegex(RuntimeError, "persistence.*cleanup"):
+            _handle_observation_failure(
+                Store(),
+                Context(),
+                attempts=0,
+                broker_requests=0,
+                transport_attempts=0,
+                expected_operations=("ticker",),
+                cause=KeyboardInterrupt(),
+            )
+
     def test_worker_nonzero_exit_is_not_budget_exhaustion(self):
         class FailedWorker:
             returncode = 7
@@ -555,11 +755,12 @@ class ObservationBudgetTests(unittest.TestCase):
             def communicate(self, *, timeout):
                 return "", "synthetic worker failure"
 
-        stdout, stderr, reason = _collect_mock_worker_output(
-            FailedWorker(),
-            started_at=0,
-            maximum_duration_seconds=1,
-        )
+        with patch("oikos.observation.time.monotonic", return_value=0.5):
+            stdout, stderr, reason = _collect_mock_worker_output(
+                FailedWorker(),
+                started_at=0,
+                maximum_duration_seconds=1,
+            )
 
         self.assertEqual((stdout, stderr), ("", "synthetic worker failure"))
         self.assertEqual(reason, "WORKER_ERROR")

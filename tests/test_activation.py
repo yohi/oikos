@@ -491,6 +491,77 @@ class ActivationProtocolTests(unittest.TestCase):
 
         self.assertGreater(run.call_args.kwargs["timeout"], 0)
 
+    def test_runtime_discovery_ignores_untrusted_math_integer_origins(self):
+        from types import SimpleNamespace
+
+        from oikos.activation import discover_runtime_files
+
+        with tempfile.TemporaryDirectory() as directory:
+            untrusted_origin = Path(directory) / "foreign-extension.so"
+            untrusted_origin.write_bytes(b"synthetic")
+            native_inputs = []
+
+            def discover_native(executable, runtime_files, *, deadline):
+                native_inputs.append(set(runtime_files))
+                return set()
+
+            with (
+                patch(
+                    "oikos.activation._discover_runtime_modules",
+                    return_value=set(),
+                ),
+                patch(
+                    "oikos.activation._discover_native_dependencies",
+                    side_effect=discover_native,
+                ),
+                patch(
+                    "oikos.activation.importlib.util.find_spec",
+                    return_value=SimpleNamespace(origin=str(untrusted_origin)),
+                ),
+            ):
+                runtime_files = discover_runtime_files(Path.cwd(), sys.executable)
+
+            self.assertNotIn(untrusted_origin.resolve(), runtime_files)
+            self.assertNotIn(untrusted_origin.resolve(), native_inputs[0])
+
+    def test_runtime_discovery_distinguishes_builtin_and_missing_math_integer(self):
+        from types import SimpleNamespace
+
+        from oikos.activation import discover_runtime_files
+
+        for spec in (SimpleNamespace(origin="built-in"), None):
+            with self.subTest(spec=spec):
+                native_inputs = []
+
+                def discover_native(executable, runtime_files, *, deadline):
+                    native_inputs.append(set(runtime_files))
+                    return set()
+
+                with (
+                    patch(
+                        "oikos.activation._discover_runtime_modules",
+                        return_value=set(),
+                    ),
+                    patch(
+                        "oikos.activation._discover_native_dependencies",
+                        side_effect=discover_native,
+                    ),
+                    patch(
+                        "oikos.activation.importlib.util.find_spec",
+                        return_value=spec,
+                    ),
+                ):
+                    runtime_files = discover_runtime_files(
+                        Path.cwd(),
+                        sys.executable,
+                    )
+
+                self.assertTrue(runtime_files)
+                self.assertEqual(
+                    native_inputs[0],
+                    set(runtime_files),
+                )
+
     def test_bubblewrap_preflight_mounts_dynamic_executable_dependencies(self):
         binary = Path("/bin/true").resolve()
         dependencies = set(_native_dependency_files(binary))

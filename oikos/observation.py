@@ -722,9 +722,10 @@ def run_mock_observation(
                 "worker_stderr": stderr,
                 "runtime_identity": context.identity.digest,
             }
-        except Exception as exc:
-            _finish_incomplete_after_error(
+        except BaseException as exc:
+            _handle_observation_failure(
                 store,
+                context,
                 attempts=budget.attempts,
                 broker_requests=context.server.requests,
                 transport_attempts=transport.calls,
@@ -743,7 +744,7 @@ def _finish_incomplete_after_error(
     broker_requests: int,
     transport_attempts: int,
     expected_operations: tuple[str, ...],
-    cause: Exception,
+    cause: BaseException,
 ) -> None:
     if store is None or store._terminal_written:
         return
@@ -761,6 +762,41 @@ def _finish_incomplete_after_error(
             "TERMINAL_MANIFEST_PERSIST_FAILED: "
             f"cause={type(cause).__name__}; persistence={type(persist_error).__name__}"
         ) from persist_error
+
+
+def _handle_observation_failure(
+    store: ObservationStore | None,
+    context: _MockRuntimeContext,
+    *,
+    attempts: int,
+    broker_requests: int,
+    transport_attempts: int,
+    expected_operations: tuple[str, ...],
+    cause: BaseException,
+) -> None:
+    failures = []
+    try:
+        _finish_incomplete_after_error(
+            store,
+            attempts=attempts,
+            broker_requests=broker_requests,
+            transport_attempts=transport_attempts,
+            expected_operations=expected_operations,
+            cause=cause,
+        )
+    except BaseException as exc:
+        failures.append(("persistence", exc))
+    try:
+        context.close()
+    except BaseException as exc:
+        failures.append(("cleanup", exc))
+    if failures:
+        details = "; ".join(
+            f"{kind}={type(exc).__name__}" for kind, exc in failures
+        )
+        raise RuntimeError(
+            f"OBSERVATION_FAILURE_UNRESOLVED: cause={type(cause).__name__}; {details}"
+        ) from failures[0][1]
 
 
 def _mock_observation_profile(
@@ -946,16 +982,19 @@ def _start_mock_runtime(
     try:
         server_thread.start()
         thread_started = True
+        _remaining_seconds(startup_deadline)
         worker = runner.start_probe()
         worker_holder[0] = worker
         context = _MockRuntimeContext(
             server, worker, server_thread, server_errors, identity=None
         )
+        _remaining_seconds(startup_deadline)
         ready_path = runtime / "launcher.ready"
         with ready_path.open("x", encoding="ascii") as handle:
             handle.write(session_id)
             handle.flush()
             os.fsync(handle.fileno())
+        _remaining_seconds(startup_deadline)
         return context
     except BaseException:
         if context is not None:
@@ -1015,7 +1054,7 @@ def _wait_for_runtime_identity(server, worker, *, deadline: float) -> RuntimeIde
            and worker.poll() is None
            and time.monotonic() < deadline):
         time.sleep(0.01)
-    if server.runtime_identity is None:
+    if server.runtime_identity is None or time.monotonic() >= deadline:
         stdout, stderr = _stop_worker_and_collect(worker)
         raise RuntimeError(
             "RUNTIME_BOUNDARY_UNAVAILABLE: "
@@ -1027,11 +1066,14 @@ def _wait_for_runtime_identity(server, worker, *, deadline: float) -> RuntimeIde
 def _collect_mock_worker_output(worker, *, started_at: float, maximum_duration_seconds: float):
     import subprocess
 
-    remaining = max(0.0, started_at + maximum_duration_seconds - time.monotonic())
+    deadline = started_at + maximum_duration_seconds
+    remaining = max(0.0, deadline - time.monotonic())
     try:
         stdout, stderr = worker.communicate(timeout=remaining)
     except subprocess.TimeoutExpired:
         stdout, stderr = _stop_worker_and_collect(worker)
+        return stdout, stderr, "DEADLINE_EXCEEDED"
+    if time.monotonic() >= deadline:
         return stdout, stderr, "DEADLINE_EXCEEDED"
     reason = "REQUEST_BUDGET_EXHAUSTED" if worker.returncode == 0 else "WORKER_ERROR"
     return stdout, stderr, reason
