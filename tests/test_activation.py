@@ -1079,6 +1079,31 @@ class ActivationProtocolTests(unittest.TestCase):
             self.assertFalse(thread.is_alive())
             self.assertEqual(upstream.calls, 2)
 
+    def test_broker_continues_after_temporary_accept_timeout(self):
+        import socket
+
+        broker = BrokerServer(
+            Path("unused.sock"),
+            PublicPolicy(),
+            object(),
+            allowed_uid=os.getuid(),
+            max_requests=1,
+        )
+        broker._listener = object()
+        calls = []
+
+        def serve_one():
+            calls.append("accept")
+            if len(calls) == 1:
+                raise socket.timeout()
+            broker.received_requests = 1
+            broker.requests = 1
+
+        broker.serve_one = serve_one
+        broker.serve_requests(1)
+
+        self.assertEqual(calls, ["accept", "accept"])
+
     def test_broker_rejects_runtime_identity_not_matching_live_peer(self):
         from oikos.observation import RuntimeIdentity
 

@@ -12,11 +12,12 @@ import secrets
 import stat
 import time
 import re
+import select
 
 from .activation import StorageGuard, StorageLimits
 from .domain import Result
 
-_RUNTIME_STARTUP_TIMEOUT_SECONDS = 15.0
+_RUNTIME_STARTUP_TIMEOUT_SECONDS = 40.0
 _WORKER_STOP_TIMEOUT_SECONDS = 2.0
 
 
@@ -228,6 +229,9 @@ class RuntimeIdentity:
 @dataclass(frozen=True)
 class OwnerApproval:
     runtime_digest: str
+    run_id: str
+    output_dir: str
+    profile_digest: str
     host: str
     port: int
     method: str
@@ -241,16 +245,40 @@ class OwnerApproval:
 class OwnerApprovalAuthority:
     """Issues ephemeral approvals only after an exact controlling-terminal response."""
 
-    def __init__(self, identity: RuntimeIdentity, profile: ObservationProfile):
+    def __init__(
+        self,
+        identity: RuntimeIdentity,
+        profile: ObservationProfile,
+        *,
+        run_id: str,
+        output_dir: Path,
+    ):
+        if (not isinstance(run_id, str)
+                or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", run_id)):
+            raise ValueError("owner approval run id is invalid")
+        normalized_output = Path(output_dir).resolve()
+        if not normalized_output.is_absolute():
+            raise ValueError("owner approval output directory must be absolute")
         self.identity = identity
         self.profile = profile
+        self.run_id = run_id
+        self.output_dir = str(normalized_output)
         self._key = secrets.token_bytes(32)
+
+    @staticmethod
+    def _profile_digest(profile: ObservationProfile) -> str:
+        return hashlib.sha256(json.dumps(
+            asdict(profile), sort_keys=True, separators=(",", ":")
+        ).encode()).hexdigest()
 
     @staticmethod
     def _payload(approval: OwnerApproval) -> bytes:
         return json.dumps(
             {
                 "runtime_digest": approval.runtime_digest,
+                "run_id": approval.run_id,
+                "output_dir": approval.output_dir,
+                "profile_digest": approval.profile_digest,
                 "host": approval.host,
                 "port": approval.port,
                 "method": approval.method,
@@ -263,7 +291,14 @@ class OwnerApprovalAuthority:
             separators=(",", ":"),
         ).encode()
 
-    def confirm_from_terminal(self) -> OwnerApproval | None:
+    def confirm_from_terminal(
+        self, *, timeout_seconds: float = 30.0
+    ) -> OwnerApproval | None:
+        if (isinstance(timeout_seconds, bool)
+                or not isinstance(timeout_seconds, (int, float))
+                or not math.isfinite(timeout_seconds)
+                or timeout_seconds <= 0):
+            return None
         if not self.identity.is_current():
             return None
         expected = f"AUTHORIZE {self.identity.digest[:16]}"
@@ -271,24 +306,41 @@ class OwnerApprovalAuthority:
             descriptor = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
         except OSError:
             return None
+        approved_paths = ", ".join(
+            f"/{self.profile.pair}/{operation}"
+            for operation in self.profile.operations
+        )
         with os.fdopen(descriptor, "r+", encoding="utf-8") as terminal:
             terminal.write(
                 "Public Observation approval request\n"
                 f"Runtime: {self.identity.digest}\n"
+                f"Run ID: {self.run_id}\n"
                 f"Target: {self.profile.method} https://{self.profile.host}:"
                 f"{self.profile.port}\n"
                 f"Pair: {self.profile.pair}; operations: {', '.join(self.profile.operations)}\n"
+                f"Paths: {approved_paths}\n"
                 f"Maximum attempts: {self.profile.limits.maximum_http_attempts}\n"
                 f"Deadline seconds: {self.profile.limits.maximum_duration_seconds:g}\n"
-                f"Storage bytes: {self.profile.limits.maximum_storage_bytes}\n"
+                f"Storage: {self.output_dir} (maximum "
+                f"{self.profile.limits.maximum_storage_bytes} bytes)\n"
+                f"Minimum free storage: {10 * 1024**3} bytes\n"
+                "No real or virtual orders and no LLM inference will run.\n"
                 f"To approve this exact runtime, type: {expected}\n> "
             )
             terminal.flush()
-            response = terminal.readline().strip()
+            ready, _, _ = select.select([terminal], [], [], float(timeout_seconds))
+            if not ready:
+                return None
+            response = terminal.readline(257).strip()
+        if not self.identity.is_current():
+            return None
         if not hmac.compare_digest(response, expected):
             return None
         unsigned = OwnerApproval(
             runtime_digest=self.identity.digest,
+            run_id=self.run_id,
+            output_dir=self.output_dir,
+            profile_digest=self._profile_digest(self.profile),
             host=self.profile.host,
             port=self.profile.port,
             method=self.profile.method,
@@ -305,6 +357,22 @@ class OwnerApprovalAuthority:
         return OwnerApproval(**{**unsigned.__dict__, "signature": signature})
 
     def verifies(self, approval: OwnerApproval) -> bool:
+        if (not isinstance(approval, OwnerApproval)
+                or approval.runtime_digest != self.identity.digest
+                or approval.run_id != self.run_id
+                or approval.output_dir != self.output_dir
+                or approval.profile_digest != self._profile_digest(self.profile)
+                or approval.host != self.profile.host
+                or approval.port != self.profile.port
+                or approval.method != self.profile.method
+                or approval.paths != tuple(
+                    f"/{self.profile.pair}/{operation}"
+                    for operation in self.profile.operations
+                )
+                or approval.maximum_attempts != self.profile.limits.maximum_http_attempts
+                or approval.maximum_storage_bytes
+                != self.profile.limits.maximum_storage_bytes):
+            return False
         expected = hmac.new(self._key, self._payload(approval), hashlib.sha256).hexdigest()
         return hmac.compare_digest(approval.signature, expected)
 
@@ -763,6 +831,186 @@ def run_mock_observation(
             context.close()
 
 
+def run_public_observation(
+    *,
+    output_dir: Path,
+    run_id: str,
+    max_requests: int,
+    max_duration_seconds: float,
+    app_root: Path,
+    python: str,
+    bubblewrap: str,
+    runtime_files: tuple[Path, ...],
+    _controlled_responses: dict[str, bytes] | None = None,
+    _approval_provider=None,
+) -> dict:
+    """Run the guarded PUBLIC source path; controlled bytes are test-only."""
+    import base64
+    import tempfile
+    from dataclasses import replace
+
+    from .activation import _no_duplicate_keys
+    from .public_data import HTTPSPublicTransport, normalize
+    from .public_policy import PublicPolicy
+
+    profile = ObservationProfile.initial_public_observation()
+    profile, limits = _mock_observation_profile(
+        profile,
+        max_requests=max_requests,
+        max_duration_seconds=max_duration_seconds,
+        replace=replace,
+    )
+    _validate_observation_output(output_dir)
+    started_at = time.monotonic()
+    startup_deadline = min(
+        started_at + limits.maximum_duration_seconds,
+        started_at + _RUNTIME_STARTUP_TIMEOUT_SECONDS,
+    )
+    budget = ObservationBudget(limits, started_at=started_at)
+    policy = PublicPolicy()
+    transport = (
+        HTTPSPublicTransport(policy, budget=budget)
+        if _controlled_responses is None
+        else _ControlledPublicObservationTransport(budget, _controlled_responses)
+    )
+    store_holder: list[ObservationStore | None] = [None]
+
+    def authorize_runtime(context):
+        identity = context.identity
+        if identity is None or not identity.is_current():
+            raise RuntimeError(
+                "RUNTIME_BOUNDARY_UNAVAILABLE: "
+                f"broker={None if identity is None else identity.broker_pid}; "
+                f"sandbox={None if identity is None else identity.sandbox_pid}; "
+                f"worker_exit={context.worker.poll()}"
+            )
+        authority = OwnerApprovalAuthority(
+            identity,
+            profile,
+            run_id=run_id,
+            output_dir=_resolve_observation_output_path(output_dir),
+        )
+        if _approval_provider is None:
+            approval = authority.confirm_from_terminal(
+                timeout_seconds=min(
+                    30.0,
+                    budget.remaining_seconds(now=time.monotonic()),
+                )
+            )
+        else:
+            approval = _approval_provider(authority, identity, profile)
+        if approval is None:
+            raise PermissionError("OWNER_APPROVAL_REQUIRED: approval was absent")
+        if not identity.is_current():
+            raise PermissionError("RUNTIME_BOUNDARY_UNAVAILABLE: runtime expired")
+        if not authority.verifies(approval):
+            raise PermissionError("OWNER_APPROVAL_REQUIRED: approval binding failed")
+        if approval.expires_at <= time.monotonic():
+            raise PermissionError("OWNER_APPROVAL_REQUIRED: approval expired")
+        guard = RuntimeBoundEgressGuard(
+            identity,
+            approval,
+            authority=authority,
+            profile=profile,
+        )
+        first_path = f"/{profile.pair}/{profile.operations[0]}"
+        if not guard.allow_https("GET", profile.host, first_path):
+            raise PermissionError("OWNER_APPROVAL_REQUIRED")
+        transport.boundary = guard
+        policy.boundary_verified = True
+        context.identity = identity
+        context.server.runtime_identity = identity
+        store_holder[0] = ObservationStore(
+            output_dir,
+            run_id=run_id,
+            source="PUBLIC",
+            policy_digest=policy.digest,
+            runtime_identity=identity.digest,
+            limits=limits,
+        )
+
+    with tempfile.TemporaryDirectory(prefix="oikos-observe-runtime-") as temp_dir:
+        context = _start_mock_runtime(
+            root=Path(temp_dir),
+            app_root=app_root,
+            python=python,
+            bubblewrap=bubblewrap,
+            runtime_files=runtime_files,
+            policy=policy,
+            transport=transport,
+            max_requests=max_requests,
+            limits=limits,
+            startup_deadline=startup_deadline,
+            worker_source="PUBLIC",
+            before_worker_release=authorize_runtime,
+        )
+        store = store_holder[0]
+        expected_operations = tuple(
+            profile.operations[index % len(profile.operations)]
+            for index in range(max_requests)
+        )
+        try:
+            stdout, stderr, reason = _collect_mock_worker_output(
+                context.worker,
+                started_at=started_at,
+                maximum_duration_seconds=limits.maximum_duration_seconds,
+                stop_active_transport=lambda: _stop_active_transport(transport),
+                runtime_is_current=lambda: (
+                    context.identity is not None and context.identity.is_current()
+                ),
+            )
+            if time.monotonic() >= budget.deadline:
+                reason = "DEADLINE_EXCEEDED"
+            _store_worker_rows(
+                stdout,
+                store=store,
+                profile=profile,
+                policy=policy,
+                expected_receipts=context.server.response_receipts,
+                base64_module=base64,
+                normalize=normalize,
+                no_duplicate_keys=_no_duplicate_keys,
+                source="PUBLIC",
+                deadline=budget.deadline,
+            )
+            if context.server_errors:
+                reason = "BROKER_ERROR"
+                store.record_failure("broker")
+            if context.worker.returncode != 0 and reason == "REQUEST_BUDGET_EXHAUSTED":
+                reason = "WORKER_ERROR"
+            context.close()
+            attempts = getattr(transport, "calls", 0)
+            manifest = store.finish(
+                reason=reason,
+                attempts=budget.attempts,
+                broker_requests=context.server.requests,
+                transport_attempts=attempts,
+                expected_operations=expected_operations,
+            )
+            return {
+                "manifest": manifest,
+                "transport_attempts": attempts,
+                "broker_requests": context.server.requests,
+                "elapsed_seconds": time.monotonic() - started_at,
+                "worker_returncode": context.worker.returncode,
+                "worker_stdout": stdout,
+                "worker_stderr": stderr,
+                "runtime_identity": context.identity.digest,
+            }
+        except BaseException as exc:
+            _handle_observation_failure(
+                store,
+                context,
+                budget=budget,
+                transport=transport,
+                expected_operations=expected_operations,
+                cause=exc,
+            )
+            raise
+        finally:
+            context.close()
+
+
 def _finish_incomplete_after_error(
     store: ObservationStore | None,
     *,
@@ -884,6 +1132,46 @@ class _MockObservationTransport:
         return Result(payload)
 
 
+class _ControlledPublicObservationTransport:
+    """Networkless transport double used only to verify the PUBLIC source path."""
+
+    def __init__(self, budget: ObservationBudget, responses: dict[str, bytes]):
+        if not isinstance(responses, dict) or any(
+            path not in {
+                "/btc_jpy/ticker",
+                "/btc_jpy/depth",
+                "/btc_jpy/circuit_break_info",
+            }
+            or not isinstance(payload, bytes)
+            or len(payload) > budget.limits.maximum_response_bytes
+            for path, payload in responses.items()
+        ):
+            raise ValueError("controlled public responses are invalid")
+        self.budget = budget
+        self.responses = dict(responses)
+        self.boundary = None
+        self.calls = 0
+
+    def get(self, request, *, timeout_seconds, max_response_bytes):
+        if (self.boundary is None
+                or not self.boundary.allow_https(
+                    request.method, request.host, request.path
+                )):
+            return Result(None, "PAPER_BLOCKED", "runtime guard rejected request")
+        if timeout_seconds <= 0:
+            return Result(None, "INVALID_INPUT", "timeout must be positive")
+        attempt = self.budget.begin_attempt(now=time.monotonic())
+        if not attempt.ok:
+            return Result(None, attempt.code, attempt.reason)
+        self.calls += 1
+        payload = self.responses.get(request.path)
+        if payload is None:
+            return Result(None, "REQUEST_REJECTED", "controlled response is unavailable")
+        if len(payload) > max_response_bytes:
+            return Result(None, "RESPONSE_TOO_LARGE", "response exceeds configured limit")
+        return Result(payload)
+
+
 @dataclass
 class _MockRuntimeContext:
     server: object
@@ -891,6 +1179,7 @@ class _MockRuntimeContext:
     server_thread: object
     server_errors: list[Exception]
     identity: RuntimeIdentity | None
+    transport: object = None
     closed: bool = False
     cleanup_error: RuntimeError | None = None
 
@@ -898,6 +1187,10 @@ class _MockRuntimeContext:
         if self.closed:
             return
         cleanup_errors = []
+        try:
+            _stop_active_transport(self.transport)
+        except Exception as exc:
+            cleanup_errors.append(exc)
         try:
             if self.worker.poll() is None:
                 _stop_worker_and_collect(self.worker)
@@ -940,6 +1233,8 @@ def _start_mock_runtime(
     max_requests: int,
     limits: ObservationLimits,
     startup_deadline: float,
+    worker_source: str = "MOCK",
+    before_worker_release=None,
 ) -> _MockRuntimeContext:
     import subprocess
     import threading
@@ -958,6 +1253,7 @@ def _start_mock_runtime(
     config = {
         "max_requests": max_requests,
         "minimum_interval_milliseconds": 1000,
+        "source": worker_source,
     }
     (state / "observation.json").write_text(
         json.dumps(config, sort_keys=True, separators=(",", ":")),
@@ -978,6 +1274,7 @@ def _start_mock_runtime(
         timeout_seconds=limits.request_timeout_seconds,
         max_response_bytes=limits.maximum_response_bytes,
         minimum_interval_seconds=limits.minimum_request_interval_seconds,
+        allow_runtime_probe=(worker_source == "PUBLIC"),
     )
     runner = BubblewrapRunner(
         bubblewrap,
@@ -1014,8 +1311,21 @@ def _start_mock_runtime(
         worker = runner.start_probe()
         worker_holder[0] = worker
         context = _MockRuntimeContext(
-            server, worker, server_thread, server_errors, identity=None
+            server,
+            worker,
+            server_thread,
+            server_errors,
+            identity=None,
+            transport=transport,
         )
+        if worker_source == "PUBLIC":
+            context.identity = _wait_for_runtime_identity(
+                server,
+                worker,
+                deadline=startup_deadline,
+            )
+        if before_worker_release is not None:
+            before_worker_release(context)
         _remaining_seconds(startup_deadline)
         ready_path = runtime / "launcher.ready"
         with ready_path.open("x", encoding="ascii") as handle:
@@ -1025,6 +1335,12 @@ def _start_mock_runtime(
         _remaining_seconds(startup_deadline)
         return context
     except BaseException:
+        try:
+            abort_path = runtime / "launcher.abort"
+            with abort_path.open("x", encoding="ascii") as handle:
+                handle.write("abort")
+        except OSError:
+            pass
         if context is not None:
             context.close()
         elif worker is not None:
@@ -1082,7 +1398,8 @@ def _wait_for_runtime_identity(server, worker, *, deadline: float) -> RuntimeIde
            and worker.poll() is None
            and time.monotonic() < deadline):
         time.sleep(0.01)
-    if server.runtime_identity is None or time.monotonic() >= deadline:
+    if (server.runtime_identity is None or worker.poll() is not None
+            or time.monotonic() >= deadline):
         stdout, stderr = _stop_worker_and_collect(worker)
         raise RuntimeError(
             "RUNTIME_BOUNDARY_UNAVAILABLE: "
@@ -1091,20 +1408,51 @@ def _wait_for_runtime_identity(server, worker, *, deadline: float) -> RuntimeIde
     return server.runtime_identity
 
 
-def _collect_mock_worker_output(worker, *, started_at: float, maximum_duration_seconds: float):
+def _collect_mock_worker_output(
+    worker,
+    *,
+    started_at: float,
+    maximum_duration_seconds: float,
+    stop_active_transport=None,
+    runtime_is_current=None,
+):
     import subprocess
 
     deadline = started_at + maximum_duration_seconds
-    remaining = max(0.0, deadline - time.monotonic())
-    try:
-        stdout, stderr = worker.communicate(timeout=remaining)
-    except subprocess.TimeoutExpired:
-        stdout, stderr = _stop_worker_and_collect(worker)
-        return stdout, stderr, "DEADLINE_EXCEEDED"
-    if time.monotonic() >= deadline:
-        return stdout, stderr, "DEADLINE_EXCEEDED"
-    reason = "REQUEST_BUDGET_EXHAUSTED" if worker.returncode == 0 else "WORKER_ERROR"
-    return stdout, stderr, reason
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            if stop_active_transport is not None:
+                stop_active_transport()
+            try:
+                stdout, stderr = worker.communicate(timeout=0)
+            except subprocess.TimeoutExpired:
+                pass
+            else:
+                return stdout, stderr, "DEADLINE_EXCEEDED"
+            stdout, stderr = _stop_worker_and_collect(worker)
+            return stdout, stderr, "DEADLINE_EXCEEDED"
+        try:
+            stdout, stderr = worker.communicate(timeout=min(remaining, 0.1))
+        except subprocess.TimeoutExpired:
+            if runtime_is_current is not None and not runtime_is_current():
+                if stop_active_transport is not None:
+                    stop_active_transport()
+                stdout, stderr = _stop_worker_and_collect(worker)
+                return stdout, stderr, "RUNTIME_INVALID"
+            continue
+        if time.monotonic() >= deadline:
+            return stdout, stderr, "DEADLINE_EXCEEDED"
+        reason = "REQUEST_BUDGET_EXHAUSTED" if worker.returncode == 0 else "WORKER_ERROR"
+        return stdout, stderr, reason
+
+
+def _stop_active_transport(transport) -> None:
+    stop_active = getattr(transport, "stop_active", None)
+    if stop_active is None:
+        return
+    if not stop_active(grace_seconds=0.25, force_seconds=1.0):
+        raise RuntimeError("HTTPS communication process did not stop or reap")
 
 
 def _stop_worker_and_collect(worker) -> tuple[str, str]:
@@ -1139,6 +1487,8 @@ def _store_worker_rows(
     base64_module,
     normalize,
     no_duplicate_keys,
+    source: str = "MOCK",
+    deadline: float | None = None,
 ) -> None:
     lines = stdout.splitlines()
     for index, line in enumerate(lines):
@@ -1159,6 +1509,8 @@ def _store_worker_rows(
             base64_module=base64_module,
             normalize=normalize,
             no_duplicate_keys=no_duplicate_keys,
+            source=source,
+            deadline=deadline,
         )
     if len(lines) != len(expected_receipts):
         for receipt in expected_receipts[len(lines):]:
@@ -1175,6 +1527,8 @@ def _store_worker_row(
     base64_module,
     normalize,
     no_duplicate_keys,
+    source: str = "MOCK",
+    deadline: float | None = None,
 ) -> None:
     if not isinstance(row, dict):
         store.record_failure("unknown")
@@ -1200,15 +1554,18 @@ def _store_worker_row(
             payload,
             received_at,
             operation=operation,
-            provider="mock",
+            provider="mock" if source == "MOCK" else "bitbank",
         )
         if normalized.value is None or normalized.code not in {"OK", "NO_TRADE"}:
+            store.record_failure(operation)
+            return
+        if deadline is not None and time.monotonic() >= deadline:
             store.record_failure(operation)
             return
         normalized_payload = _observation_jsonable(dict(normalized.value))
         store.append(
             operation=operation,
-            provider="mock",
+            provider="mock" if source == "MOCK" else "bitbank",
             pair=profile.pair,
             raw_payload=raw_payload,
             normalized_payload=normalized_payload,

@@ -1,5 +1,11 @@
 import hashlib
+import subprocess
+import sys
+import tempfile
+import threading
+import time
 import unittest
+from pathlib import Path
 from datetime import datetime, timezone
 from decimal import Decimal
 from unittest.mock import Mock, patch
@@ -11,6 +17,203 @@ from oikos.public_policy import PublicPolicy, PublicRequest, ResolvedRequest
 
 
 class PublicPolicyTests(unittest.TestCase):
+    def test_stalled_dns_connect_tls_and_response_stages_are_process_killable(self):
+        class EnabledPolicy(PublicPolicy):
+            boundary_verified = True
+
+        class Guard:
+            def allow_https(self, method, host, path):
+                return True
+
+        for stage in ("dns", "tcp_connect", "tls_handshake", "response_read"):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as directory:
+                marker = Path(directory) / "stage"
+
+                class StalledStageTransport(HTTPSPublicTransport):
+                    def _start_network_process(
+                        self, request, *, timeout_seconds, max_response_bytes
+                    ):
+                        code = (
+                            "import pathlib,sys,time; "
+                            "pathlib.Path(sys.argv[1]).write_text(sys.argv[2]); "
+                            "time.sleep(30)"
+                        )
+                        return subprocess.Popen(
+                            [sys.executable, "-c", code, str(marker), stage],
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            close_fds=True,
+                        )
+
+                transport = StalledStageTransport(EnabledPolicy(), Guard())
+                request = transport.policy.resolve(
+                    PublicRequest("ticker", "btc_jpy")
+                ).value
+                thread = threading.Thread(
+                    target=transport.get,
+                    kwargs={
+                        "request": request,
+                        "timeout_seconds": 30,
+                        "max_response_bytes": 1024,
+                    },
+                )
+                thread.start()
+                deadline = time.monotonic() + 2
+                while not marker.exists() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                process = transport.active_process
+
+                self.assertEqual(marker.read_text(encoding="utf-8"), stage)
+                self.assertIsNotNone(process)
+                self.assertTrue(
+                    transport.stop_active(grace_seconds=0.1, force_seconds=1.0)
+                )
+                thread.join(timeout=2)
+                self.assertFalse(thread.is_alive())
+                self.assertIsNotNone(process.returncode)
+
+    def test_https_transport_active_network_process_is_terminated_and_reaped(self):
+        class EnabledPolicy(PublicPolicy):
+            boundary_verified = True
+
+        class Guard:
+            def allow_https(self, method, host, path):
+                return True
+
+        class HangingTransport(HTTPSPublicTransport):
+            def _start_network_process(self, request, *, timeout_seconds, max_response_bytes):
+                return subprocess.Popen(
+                    [sys.executable, "-c", "import time; time.sleep(30)"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    close_fds=True,
+                )
+
+        transport = HangingTransport(EnabledPolicy(), Guard())
+        request = transport.policy.resolve(PublicRequest("ticker", "btc_jpy")).value
+        result_holder = []
+        thread = threading.Thread(
+            target=lambda: result_holder.append(
+                transport.get(request, timeout_seconds=30, max_response_bytes=1024)
+            )
+        )
+        thread.start()
+        deadline = time.monotonic() + 2
+        while transport.active_process is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertIsNotNone(transport.active_process)
+        process = transport.active_process
+        transport.stop_active(grace_seconds=0.1, force_seconds=1.0)
+        thread.join(timeout=2)
+
+        self.assertFalse(thread.is_alive())
+        self.assertIsNotNone(process.returncode)
+        self.assertEqual(process.poll(), process.returncode)
+        self.assertEqual(len(result_holder), 1)
+
+    def test_transport_does_not_send_request_after_deadline_during_process_start(self):
+        class EnabledPolicy(PublicPolicy):
+            boundary_verified = True
+
+        class Guard:
+            def allow_https(self, method, host, path):
+                return True
+
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / "request-received"
+
+            class WaitingTransport(HTTPSPublicTransport):
+                def _start_network_process(
+                    self, request, *, timeout_seconds, max_response_bytes
+                ):
+                    code = (
+                        "import pathlib,sys; sys.stdin.buffer.read(); "
+                        "pathlib.Path(sys.argv[1]).write_text('sent')"
+                    )
+                    return subprocess.Popen(
+                        [sys.executable, "-c", code, str(marker)],
+                        stdin=subprocess.PIPE,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        close_fds=True,
+                    )
+
+            budget = ObservationBudget(
+                ObservationLimits(
+                    maximum_http_attempts=1,
+                    maximum_duration_seconds=10,
+                    request_timeout_seconds=5,
+                ),
+                started_at=10.0,
+            )
+            policy = EnabledPolicy()
+            transport = WaitingTransport(policy, Guard(), budget=budget)
+            request = policy.resolve(PublicRequest("ticker", "btc_jpy")).value
+            with patch("oikos.public_data.time.monotonic", side_effect=(10.0, 20.0)):
+                result = transport.get(
+                    request,
+                    timeout_seconds=5,
+                    max_response_bytes=1024,
+                )
+
+            self.assertEqual(result.code, "DEADLINE_EXCEEDED")
+            self.assertEqual(budget.attempts, 1)
+            self.assertFalse(marker.exists())
+
+    def test_https_transport_force_kills_network_process_that_ignores_terminate(self):
+        class EnabledPolicy(PublicPolicy):
+            boundary_verified = True
+
+        class Guard:
+            def allow_https(self, method, host, path):
+                return True
+
+        class StubbornTransport(HTTPSPublicTransport):
+            def _start_network_process(self, request, *, timeout_seconds, max_response_bytes):
+                return subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-c",
+                        "import pathlib,signal,sys,time; "
+                        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                        "pathlib.Path(sys.argv[1]).write_text('ready'); time.sleep(30)",
+                        str(marker),
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    close_fds=True,
+                )
+
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / "ready"
+            transport = StubbornTransport(EnabledPolicy(), Guard())
+            request = transport.policy.resolve(PublicRequest("ticker", "btc_jpy")).value
+            result_holder = []
+            thread = threading.Thread(
+                target=lambda: result_holder.append(
+                    transport.get(request, timeout_seconds=30, max_response_bytes=1024)
+                )
+            )
+            thread.start()
+            deadline = time.monotonic() + 2
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue(marker.exists())
+            process = transport.active_process
+            started = time.monotonic()
+            transport.stop_active(grace_seconds=0.05, force_seconds=1.0)
+            elapsed = time.monotonic() - started
+            thread.join(timeout=2)
+
+        self.assertFalse(thread.is_alive())
+        self.assertLess(elapsed, 1.5)
+        self.assertEqual(process.returncode, -9)
+        self.assertEqual(process.poll(), process.returncode)
+        self.assertEqual(len(result_holder), 1)
+
     def test_exact_allowlist_and_fixed_argv(self):
         policy = PublicPolicy()
         ticker = policy.resolve(PublicRequest("ticker", "btc_jpy"))
@@ -170,6 +373,60 @@ class PublicPolicyTests(unittest.TestCase):
 
         self.assertTrue(result.ok)
         self.assertEqual(opener.timeout, 2)
+
+    def test_response_arriving_after_budget_deadline_is_not_accepted(self):
+        class EnabledPolicy(PublicPolicy):
+            boundary_verified = True
+
+        class Guard:
+            def allow_https(self, method, host, path):
+                return True
+
+        class Response:
+            status = 200
+            headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def geturl(self):
+                return "https://public.bitbank.cc/btc_jpy/ticker"
+
+            def read(self, size):
+                return b'{"success":1}'
+
+        class Opener:
+            def open(self, request, *, timeout):
+                return Response()
+
+        budget = ObservationBudget(
+            ObservationLimits(
+                maximum_http_attempts=1,
+                maximum_duration_seconds=10,
+                minimum_request_interval_seconds=1,
+                request_timeout_seconds=5,
+                maximum_response_bytes=1024,
+                maximum_storage_bytes=4096,
+            ),
+            started_at=10.0,
+        )
+        policy = EnabledPolicy()
+        transport = HTTPSPublicTransport(policy, Guard(), budget=budget)
+        transport._opener = Opener()
+        request = policy.resolve(PublicRequest("ticker", "btc_jpy")).value
+
+        with patch("oikos.public_data.time.monotonic", side_effect=(19.0, 20.0)):
+            result = transport.get(
+                request,
+                timeout_seconds=5,
+                max_response_bytes=1024,
+            )
+
+        self.assertEqual(result.code, "DEADLINE_EXCEEDED")
+        self.assertIsNone(result.value)
 
     def test_budgeted_transport_preserves_last_attempt_exception_reason(self):
         class EnabledPolicy(PublicPolicy):

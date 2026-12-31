@@ -154,10 +154,49 @@ failed terminal Manifest write is reported rather than treated as completion.
 Current exchange fees, quantity/price increments, minimum and maximum order
 sizes, and effective dates remain UNKNOWN. The official candle timestamp
 boundary is not established by the pinned schema, so candlestick normalization
-returns `NO_TRADE`; it does not infer that a candle is confirmed. No Public
-Observation or Public Paper command is enabled. Both modes require runtime-
-matched boundary evidence and explicit owner authorization for the exact
-host/path/method and finite limits before any market request. Public
-Observation does not require trading rules. Public Paper additionally requires
-verified current rules, confirmed market state, fresh data, and a healthy
-reconciled ledger.
+returns `NO_TRADE`; it does not infer that a candle is confirmed. Public
+Observation requires runtime-matched boundary evidence and exact terminal owner
+authorization for the host/path/method and finite limits before any market
+request. Public Observation does not require trading rules. Public Paper
+remains blocked and additionally requires verified current rules, confirmed
+market state, fresh data, and a healthy reconciled ledger.
+
+## Public Observation status
+
+The PUBLIC source path is exercised locally with the real Bubblewrap worker,
+dedicated Unix socket, Runtime Guard, budget, adapter, storage and Manifest,
+using a controlled transport double. This makes no external request and is not
+evidence of DNS, TLS, or bitbank connectivity. The HTTPS transport runs each
+fixed request in a tracked one-shot child process. The launcher terminates and
+reaps that process at the absolute deadline, on runtime invalidation, or during
+interrupt cleanup; if graceful termination does not work it sends a forced
+kill. Deadline time and cleanup/manifest persistence time are separate.
+
+No external DNS, TLS, or exchange response has been checked. Do not run a live
+smoke test until the Human Owner has reviewed the local evidence and explicitly
+chooses to issue the exact terminal approval. `paper` remains `PAPER_BLOCKED`.
+
+The bounded Public Observation command for a later, explicitly approved smoke
+test is:
+
+```bash
+python3 -m oikos observe \
+  --public \
+  --run-id public-observation-smoke \
+  --output-dir observations/public-observation-smoke \
+  --max-requests 3 \
+  --max-duration-seconds 120
+```
+
+Before any request, the trusted launcher displays the Runtime Identity, Run ID,
+output path, target
+`GET https://public.bitbank.cc:443`, the exact ticker/depth/circuit-break paths,
+BTC/JPY pair, 3-request cap, 120-second deadline and 16 MiB storage cap before
+accepting the matching terminal confirmation. The command never enables
+orders, virtual orders, or LLM inference. Create the `observations` parent
+directory first; an existing run directory is never overwritten. The limits
+are at most 10 HTTP attempts, 120 seconds, and 16 MiB of run storage, with a
+minimum 10 GiB free-space check. Ctrl-C or deadline expiry stops the active
+HTTPS process before the worker and persists an `INCOMPLETE` manifest. External
+connectivity and response correctness remain unverified until an owner-approved
+run.

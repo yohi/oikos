@@ -96,4 +96,23 @@ python3 -m oikos observe \
 
 保存した各行では、Brokerが確認したUTC受信時刻とOperationをRaw Payload Digestに結び付け、保存時刻は別に記録します。Manifestを完了扱いにするには、設定したAttempt上限、BrokerとTransportの件数、Operation順序、Payload Receiptが一致する必要があります。起動とWorker停止には期限を設け、終端Manifestの保存失敗は完了扱いにせず明示します。
 
-現行取引所Fee、数量・価格Increment、最小・最大注文数量、適用日はUNKNOWNです。固定版Schemaでは公式CandlestickのTimestamp境界が確認できないため、正規化は`NO_TRADE`を返します。確定足と推測しません。Public ObservationとPublic Paperの実市場Commandは有効化していません。実市場Requestの前に、Runtimeに結び付いた通信境界Evidenceと、Host/Path/Methodおよび有限上限へのOwner明示承認が必要です。Public Observationには現行Ruleの確認は必要ありません。Public Paperにはさらに現行Ruleの確認、市場状態、Data鮮度、Ledger Reconciliationの確認が必要です。
+現行取引所Fee、数量・価格Increment、最小・最大注文数量、適用日はUNKNOWNです。固定版Schemaでは公式CandlestickのTimestamp境界が確認できないため、正規化は`NO_TRADE`を返します。確定足と推測しません。Public Observationは、Runtimeに結び付いた通信境界Evidenceと、Host/Path/Methodおよび有限上限へのOwner端末承認が実行ごとに必要です。Public Observationには現行Ruleの確認は必要ありません。Public Paperは引き続き拒否され、さらに現行Rule、市場状態、Data鮮度、Ledger Reconciliationの確認が必要です。
+
+## Public Observationの状態
+
+PUBLIC Source経路は、実Bubblewrap Worker、専用Unix Socket、Runtime Guard、Budget、Adapter、Storage、Manifestを使い、制御されたTransport Doubleでローカル検証します。外部通信は行わず、DNS、TLS、bitbankへの接続Evidenceでもありません。
+
+PUBLIC Source経路は制御Transportを使ってローカル実行します。HTTPS TransportはDNS、接続、TLS、Response読込みを追跡可能な子Processで行い、Launcherは絶対期限、Runtime失効、Ctrl-Cで通信Processを停止・回収してからWorkerを停止します。通常停止が効かない場合は強制停止します。停止・回収と`INCOMPLETE` Manifest保存は外部通信なしで検証します。外部DNS、TLS、bitbank Responseは未確認です。`paper`は引き続き`PAPER_BLOCKED`です。
+
+Human Ownerがローカル検証結果を確認した後、明示承認した場合に限り、次のPublic Observation Smoke Testを実行できます。
+
+```bash
+python3 -m oikos observe \
+  --public \
+  --run-id public-observation-smoke \
+  --output-dir observations/public-observation-smoke \
+  --max-requests 3 \
+  --max-duration-seconds 120
+```
+
+通信前に信頼されたLauncherはRuntime Identity、Run ID、保存先、対象`GET https://public.bitbank.cc:443`、Ticker/Depth/Circuit Breakの許可Path、BTC/JPY、Request上限3回、期限120秒、保存上限16 MiBを表示します。Ownerは表示されたRuntimeに対応する端末確認文字列を入力します。このCommandのAttempt上限は3回で、実行時間は120秒、最低空き容量は10 GiBです。注文、仮想注文、LLM推論は行いません。先に`observations`親Directoryを作成してください。既存Run Directoryは上書きしません。Ctrl-Cまたは期限超過時はHTTPS Processを先に停止してWorkerを止め、中断・期限超過時は`INCOMPLETE` Manifestを保存します。外部接続・Responseはまだ検証されていないため、実行するかはHuman Ownerが判断してください。

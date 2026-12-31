@@ -1,11 +1,16 @@
 from __future__ import annotations
 
 import hashlib
+import base64
 import json
 import ssl
+import subprocess
+import sys
+import threading
 import time
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from typing import Protocol
 from urllib.error import HTTPError, URLError
 from urllib.request import (
@@ -47,8 +52,50 @@ class HTTPSPublicTransport:
         self.policy = policy
         self.boundary = boundary
         self.budget = budget
+        self.calls = 0
         self.offline_fixture = False
         self._opener = self._build_opener()
+        self._safe_opener = self._opener
+        self._active_process: subprocess.Popen[bytes] | None = None
+        self._active_lock = threading.Lock()
+
+    @property
+    def active_process(self) -> subprocess.Popen[bytes] | None:
+        with self._active_lock:
+            return self._active_process
+
+    def _start_network_process(
+        self, request: ResolvedRequest, *, timeout_seconds: float, max_response_bytes: int
+    ) -> subprocess.Popen[bytes]:
+        worker = Path(__file__).with_name("public_https_worker.py")
+        return subprocess.Popen(
+            [sys.executable, "-I", str(worker)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env={},
+            close_fds=True,
+        )
+
+    def stop_active(
+        self, *, grace_seconds: float = 0.25, force_seconds: float = 1.0
+    ) -> bool:
+        """Stop only this transport's active direct child and confirm its exit."""
+        process = self.active_process
+        if process is None:
+            return True
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=grace_seconds)
+            except subprocess.TimeoutExpired:
+                if process.poll() is None:
+                    process.kill()
+                try:
+                    process.wait(timeout=force_seconds)
+                except subprocess.TimeoutExpired:
+                    return False
+        return process.poll() is not None
 
     @staticmethod
     def _build_opener():
@@ -95,7 +142,16 @@ class HTTPSPublicTransport:
                 )
                 if attempt_timeout <= 0:
                     return Result(None, "DEADLINE_EXCEEDED", "observation deadline reached")
+                self.calls += 1
+            else:
+                self.calls += 1
             try:
+                if self._opener is self._safe_opener:
+                    return self._get_in_network_process(
+                        request,
+                        timeout_seconds=attempt_timeout,
+                        max_response_bytes=max_response_bytes,
+                    )
                 http_request = Request(url, method="GET", headers={"Accept": "application/json"})
                 with self._opener.open(http_request, timeout=attempt_timeout) as response:
                     if response.geturl() != url:
@@ -108,6 +164,13 @@ class HTTPSPublicTransport:
                     body = response.read(max_response_bytes + 1)
                     if len(body) > max_response_bytes:
                         return Result(None, "RESPONSE_TOO_LARGE", "response exceeds configured limit")
+                    if (self.budget is not None
+                            and time.monotonic() >= self.budget.deadline):
+                        return Result(
+                            None,
+                            "DEADLINE_EXCEEDED",
+                            "response completed after observation deadline",
+                        )
                     return Result(body)
             except HTTPError as exc:
                 if exc.code == 429:
@@ -120,6 +183,105 @@ class HTTPSPublicTransport:
                     return Result(None, "TIMEOUT" if isinstance(exc, TimeoutError) else "UNAVAILABLE",
                                   type(exc).__name__)
         return Result(None, "UNAVAILABLE", "bounded public request attempts exhausted")
+
+    def _get_in_network_process(
+        self,
+        request: ResolvedRequest,
+        *,
+        timeout_seconds: float,
+        max_response_bytes: int,
+    ) -> Result[bytes]:
+        process = self._start_network_process(
+            request,
+            timeout_seconds=timeout_seconds,
+            max_response_bytes=max_response_bytes,
+        )
+        with self._active_lock:
+            if self._active_process is not None:
+                process.kill()
+                process.wait()
+                return Result(None, "BROKER_BUSY", "network process is already active")
+            self._active_process = process
+        payload = json.dumps(
+            {
+                "host": request.host,
+                "path": request.path,
+                "method": request.method,
+                "timeout_seconds": timeout_seconds,
+                "maximum_response_bytes": max_response_bytes,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        try:
+            if (self.budget is not None
+                    and time.monotonic() >= self.budget.deadline):
+                self.stop_active(grace_seconds=0.05, force_seconds=1.0)
+                return Result(None, "DEADLINE_EXCEEDED", "observation deadline reached")
+            if (self.boundary is None
+                    or not self.boundary.allow_https(
+                        request.method, request.host, request.path
+                    )):
+                self.stop_active(grace_seconds=0.05, force_seconds=1.0)
+                return Result(None, "RUNTIME_INVALID", "runtime guard rejected request")
+            try:
+                stdout, _ = process.communicate(
+                    input=payload,
+                    timeout=timeout_seconds,
+                )
+            except subprocess.TimeoutExpired:
+                deadline_expired = (
+                    self.budget is not None
+                    and time.monotonic() >= self.budget.deadline
+                )
+                self.stop_active(grace_seconds=0.05, force_seconds=1.0)
+                return Result(
+                    None,
+                    "DEADLINE_EXCEEDED" if deadline_expired else "TIMEOUT",
+                    "HTTPS process exceeded its absolute deadline"
+                    if deadline_expired
+                    else "HTTPS request timed out",
+                )
+            if self.budget is not None and time.monotonic() >= self.budget.deadline:
+                return Result(None, "DEADLINE_EXCEEDED", "response completed after observation deadline")
+            try:
+                response = json.loads(stdout.decode("utf-8"))
+            except (UnicodeError, json.JSONDecodeError):
+                return Result(None, "UNAVAILABLE", "HTTPS worker returned invalid output")
+            if process.returncode != 0:
+                return Result(None, "UNAVAILABLE", "HTTPS worker exited unsuccessfully")
+            if not isinstance(response, dict) or response.get("ok") is not True:
+                code = response.get("code") if isinstance(response, dict) else None
+                reason = response.get("reason") if isinstance(response, dict) else None
+                return Result(
+                    None,
+                    code if isinstance(code, str) else "UNAVAILABLE",
+                    reason if isinstance(reason, str) else "HTTPS request failed",
+                )
+            try:
+                body = base64.b64decode(response["body_b64"], validate=True)
+            except (KeyError, ValueError, TypeError):
+                return Result(None, "INVALID_RESPONSE", "HTTPS worker payload is invalid")
+            if len(body) > max_response_bytes:
+                return Result(None, "RESPONSE_TOO_LARGE", "response exceeds configured limit")
+            return Result(body)
+        finally:
+            if process.poll() is None:
+                self.stop_active(grace_seconds=0.05, force_seconds=1.0)
+            try:
+                process.communicate(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                if process.poll() is None:
+                    process.kill()
+                try:
+                    process.communicate(timeout=1.0)
+                except subprocess.TimeoutExpired as exc:
+                    raise RuntimeError(
+                        "HTTPS communication process could not be reaped"
+                    ) from exc
+            with self._active_lock:
+                if self._active_process is process:
+                    self._active_process = None
 
 
 def _operation_for(path: str) -> str:

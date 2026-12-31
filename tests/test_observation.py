@@ -5,7 +5,12 @@ import tempfile
 import json
 import hashlib
 import base64
-from unittest.mock import patch
+import hmac
+import shutil
+import sys
+import threading
+import time
+from unittest.mock import MagicMock, patch
 
 from oikos.observation import (
     ObservationBudget,
@@ -29,10 +34,214 @@ from oikos.activation import (
     _no_duplicate_keys,
 )
 from oikos.public_data import normalize
-from oikos.public_policy import PublicPolicy
+from oikos.public_policy import PublicPolicy, PublicRequest
 
 
 class ObservationBudgetTests(unittest.TestCase):
+    def test_absolute_deadline_stops_and_reaps_active_https_process_before_worker(self):
+        import subprocess
+        from oikos.public_data import HTTPSPublicTransport
+
+        class EnabledPolicy(PublicPolicy):
+            boundary_verified = True
+
+        class Guard:
+            def allow_https(self, method, host, path):
+                return True
+
+        class HangingTransport(HTTPSPublicTransport):
+            def _start_network_process(self, request, *, timeout_seconds, max_response_bytes):
+                return subprocess.Popen(
+                    [sys.executable, "-c", "import time; time.sleep(30)"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    close_fds=True,
+                )
+
+        transport = HangingTransport(EnabledPolicy(), Guard())
+        request = transport.policy.resolve(PublicRequest("ticker", "btc_jpy")).value
+        transport_thread = threading.Thread(
+            target=transport.get,
+            kwargs={
+                "request": request,
+                "timeout_seconds": 30,
+                "max_response_bytes": 1024,
+            },
+        )
+        transport_thread.start()
+        deadline = time.monotonic() + 2
+        while transport.active_process is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertIsNotNone(transport.active_process)
+        network_process = transport.active_process
+        worker = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        started_at = time.monotonic()
+        stdout, stderr, reason = _collect_mock_worker_output(
+            worker,
+            started_at=started_at,
+            maximum_duration_seconds=0.2,
+            stop_active_transport=lambda: transport.stop_active(
+                grace_seconds=0.05, force_seconds=1.0
+            ),
+        )
+        transport_thread.join(timeout=2)
+
+        self.assertEqual((stdout, stderr, reason), ("", "", "DEADLINE_EXCEEDED"))
+        self.assertFalse(transport_thread.is_alive())
+        self.assertIsNotNone(network_process.returncode)
+        self.assertIsNotNone(worker.returncode)
+        self.assertLess(time.monotonic() - started_at, 2.0)
+
+    def test_keyboard_interrupt_cleanup_stops_network_process_worker_and_writes_manifest(self):
+        import subprocess
+        from oikos.public_data import HTTPSPublicTransport
+
+        class EnabledPolicy(PublicPolicy):
+            boundary_verified = True
+
+        class Guard:
+            def allow_https(self, method, host, path):
+                return True
+
+        class HangingTransport(HTTPSPublicTransport):
+            def _start_network_process(self, request, *, timeout_seconds, max_response_bytes):
+                return subprocess.Popen(
+                    [sys.executable, "-c", "import time; time.sleep(30)"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    close_fds=True,
+                )
+
+        class Server:
+            requests = 0
+
+            def close(self):
+                pass
+
+        transport = HangingTransport(EnabledPolicy(), Guard())
+        request = transport.policy.resolve(PublicRequest("ticker", "btc_jpy")).value
+        transport_thread = threading.Thread(
+            target=transport.get,
+            kwargs={
+                "request": request,
+                "timeout_seconds": 30,
+                "max_response_bytes": 1024,
+            },
+        )
+        transport_thread.start()
+        deadline = time.monotonic() + 2
+        while transport.active_process is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertIsNotNone(transport.active_process)
+        network_process = transport.active_process
+        worker = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        server_thread = threading.Thread(target=lambda: None)
+        server_thread.start()
+        server_thread.join()
+        context = _MockRuntimeContext(
+            Server(), worker, server_thread, [], None, transport=transport
+        )
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            store = ObservationStore(
+                Path(directory) / "interrupted",
+                run_id="interrupted",
+                source="PUBLIC",
+                policy_digest="sha256:policy",
+                runtime_identity="sha256:runtime",
+                limits=ObservationLimits(maximum_http_attempts=1),
+            )
+            started_at = time.monotonic()
+            _handle_observation_failure(
+                store,
+                context,
+                budget=type("Budget", (), {"attempts": 1})(),
+                transport=transport,
+                expected_operations=("ticker",),
+                cause=KeyboardInterrupt(),
+            )
+            elapsed = time.monotonic() - started_at
+            manifest = json.loads((store.output_dir / "manifest.json").read_text())
+
+        transport_thread.join(timeout=2)
+        self.assertFalse(transport_thread.is_alive())
+        self.assertIsNotNone(network_process.returncode)
+        self.assertIsNotNone(worker.returncode)
+        self.assertLess(elapsed, 2.0)
+        self.assertEqual(manifest["status"], "INCOMPLETE")
+
+    def test_runtime_invalidation_stops_active_https_process_before_deadline(self):
+        import subprocess
+        from oikos.public_data import HTTPSPublicTransport
+
+        class EnabledPolicy(PublicPolicy):
+            boundary_verified = True
+
+        class Guard:
+            def allow_https(self, method, host, path):
+                return True
+
+        class HangingTransport(HTTPSPublicTransport):
+            def _start_network_process(self, request, *, timeout_seconds, max_response_bytes):
+                return subprocess.Popen(
+                    [sys.executable, "-c", "import time; time.sleep(30)"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    close_fds=True,
+                )
+
+        transport = HangingTransport(EnabledPolicy(), Guard())
+        request = transport.policy.resolve(PublicRequest("ticker", "btc_jpy")).value
+        transport_thread = threading.Thread(
+            target=transport.get,
+            kwargs={
+                "request": request,
+                "timeout_seconds": 30,
+                "max_response_bytes": 1024,
+            },
+        )
+        transport_thread.start()
+        deadline = time.monotonic() + 2
+        while transport.active_process is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        network_process = transport.active_process
+        self.assertIsNotNone(network_process)
+        worker = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        started_at = time.monotonic()
+        stdout, stderr, reason = _collect_mock_worker_output(
+            worker,
+            started_at=started_at,
+            maximum_duration_seconds=5.0,
+            stop_active_transport=lambda: transport.stop_active(
+                grace_seconds=0.05, force_seconds=1.0
+            ),
+            runtime_is_current=lambda: False,
+        )
+        transport_thread.join(timeout=2)
+
+        self.assertEqual(reason, "RUNTIME_INVALID")
+        self.assertFalse(transport_thread.is_alive())
+        self.assertIsNotNone(network_process.returncode)
+        self.assertIsNotNone(worker.returncode)
+        self.assertLess(time.monotonic() - started_at, 2.0)
+
     @staticmethod
     def _unavailable_runtime_identity():
         return RuntimeIdentity(
@@ -118,11 +327,84 @@ class ObservationBudgetTests(unittest.TestCase):
             guard.allow_https("GET", "public.bitbank.cc", "/btc_jpy/ticker")
         )
 
+    def test_owner_approval_binds_run_and_output_and_uses_finite_tty_wait(self):
+        profile = ObservationProfile.initial_public_observation()
+        identity = self._unavailable_runtime_identity()
+        authority = OwnerApprovalAuthority(
+            identity,
+            profile,
+            run_id="public-run-1",
+            output_dir=Path("observations/public-run-1"),
+        )
+        terminal = MagicMock()
+        terminal.__enter__.return_value = terminal
+        terminal.readline.return_value = f"AUTHORIZE {identity.digest[:16]}\n"
+
+        with (
+            patch("oikos.observation.os.open", return_value=41),
+            patch("oikos.observation.os.fdopen", return_value=terminal),
+            patch("oikos.observation.select.select", return_value=([terminal], [], []))
+                as wait_for_input,
+            patch.object(RuntimeIdentity, "is_current", return_value=True),
+            patch("oikos.observation.time.monotonic", return_value=123.0),
+        ):
+            approval = authority.confirm_from_terminal(timeout_seconds=7.0)
+
+        self.assertIsNotNone(approval)
+        self.assertEqual(approval.run_id, "public-run-1")
+        self.assertEqual(
+            approval.output_dir,
+            str(Path("observations/public-run-1").resolve()),
+        )
+        self.assertEqual(approval.expires_at, 243.0)
+        wait_for_input.assert_called_once_with([terminal], [], [], 7.0)
+        prompt = terminal.write.call_args.args[0]
+        self.assertIn("/btc_jpy/ticker", prompt)
+        self.assertIn("/btc_jpy/depth", prompt)
+        self.assertIn("/btc_jpy/circuit_break_info", prompt)
+        self.assertIn("10737418240", prompt)
+        self.assertTrue(authority.verifies(approval))
+
+    def test_owner_approval_timeout_fails_closed_without_reading_tty(self):
+        profile = ObservationProfile.initial_public_observation()
+        identity = self._unavailable_runtime_identity()
+        authority = OwnerApprovalAuthority(
+            identity,
+            profile,
+            run_id="public-run-1",
+            output_dir=Path("observations/public-run-1"),
+        )
+        terminal = MagicMock()
+        terminal.__enter__.return_value = terminal
+
+        with (
+            patch("oikos.observation.os.open", return_value=41),
+            patch("oikos.observation.os.fdopen", return_value=terminal),
+            patch("oikos.observation.select.select", return_value=([], [], [])),
+        ):
+            approval = authority.confirm_from_terminal(timeout_seconds=0.01)
+
+        self.assertIsNone(approval)
+        terminal.readline.assert_not_called()
+
+    def test_owner_authority_rejects_wrong_approval_type_without_exception(self):
+        authority = OwnerApprovalAuthority(
+            self._unavailable_runtime_identity(),
+            ObservationProfile.initial_public_observation(),
+            run_id="run-1",
+            output_dir=Path("observations/run-1"),
+        )
+
+        self.assertFalse(authority.verifies({"signature": "not-an-approval"}))
+
     def test_egress_guard_rejects_test_identity_not_bound_to_live_runtime(self):
         profile = ObservationProfile.initial_public_observation()
         identity = self._unavailable_runtime_identity()
         approval = OwnerApproval(
             runtime_digest=identity.digest,
+            run_id="run-1",
+            output_dir=str(Path("observations/run-1").resolve()),
+            profile_digest=OwnerApprovalAuthority._profile_digest(profile),
             host=profile.host,
             port=profile.port,
             method=profile.method,
@@ -133,7 +415,12 @@ class ObservationBudgetTests(unittest.TestCase):
             signature="forged",
         )
 
-        authority = OwnerApprovalAuthority(identity, profile)
+        authority = OwnerApprovalAuthority(
+            identity,
+            profile,
+            run_id="run-1",
+            output_dir=Path("observations/run-1"),
+        )
         guard = RuntimeBoundEgressGuard(
             identity,
             approval=approval,
@@ -150,6 +437,102 @@ class ObservationBudgetTests(unittest.TestCase):
         self.assertFalse(
             guard.allow_https("POST", "public.bitbank.cc", "/btc_jpy/ticker")
         )
+
+    def test_public_mode_bubblewrap_e2e_uses_local_transport_and_bound_approval(self):
+        bubblewrap = shutil.which("bwrap")
+        if bubblewrap is None:
+            self.skipTest("Bubblewrap is unavailable")
+
+        from oikos.observation import _mock_public_payloads, run_public_observation
+
+        def approval_fixture(authority, identity, profile):
+            unsigned = OwnerApproval(
+                runtime_digest=identity.digest,
+                run_id="live-path-e2e",
+                output_dir=authority.output_dir,
+                profile_digest=authority._profile_digest(profile),
+                host=profile.host,
+                port=profile.port,
+                method=profile.method,
+                paths=tuple(
+                    f"/{profile.pair}/{operation}"
+                    for operation in profile.operations
+                ),
+                maximum_attempts=profile.limits.maximum_http_attempts,
+                expires_at=time.monotonic() + 100,
+                maximum_storage_bytes=profile.limits.maximum_storage_bytes,
+                signature="",
+            )
+            signature = hmac.new(
+                authority._key,
+                authority._payload(unsigned),
+                hashlib.sha256,
+            ).hexdigest()
+            approval = OwnerApproval(**{**unsigned.__dict__, "signature": signature})
+            if not authority.verifies(approval):
+                raise AssertionError(
+                    "test approval fields do not match authority: "
+                    f"{approval!r} versus run={authority.run_id}, "
+                    f"output={authority.output_dir}, profile="
+                    f"{authority._profile_digest(profile)}"
+                )
+            return approval
+
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            parent = Path(directory) / "observations"
+            parent.mkdir(mode=0o700)
+            result = run_public_observation(
+                output_dir=parent / "live-path-e2e",
+                run_id="live-path-e2e",
+                max_requests=3,
+                max_duration_seconds=15,
+                app_root=Path.cwd(),
+                python=sys.executable,
+                bubblewrap=bubblewrap,
+                runtime_files=(),
+                _controlled_responses=_mock_public_payloads(),
+                _approval_provider=approval_fixture,
+            )
+            manifest = result["manifest"]
+            self.assertEqual(manifest["status"], "COMPLETE", result)
+            observations = [
+                json.loads(line)
+                for line in (parent / "live-path-e2e" / "observations.jsonl")
+                .read_text(encoding="utf-8").splitlines()
+            ]
+
+        self.assertEqual(manifest["source"], "PUBLIC")
+        self.assertEqual(manifest["status"], "COMPLETE")
+        self.assertEqual(manifest["saved_count"], 3)
+        self.assertEqual(result["broker_requests"], 3)
+        self.assertEqual(result["transport_attempts"], 3)
+        self.assertEqual(
+            [row["operation"] for row in observations],
+            ["ticker", "depth", "circuit_break_info"],
+        )
+        self.assertTrue(all(row["provider"] == "bitbank" for row in observations))
+
+    def test_public_launcher_fails_closed_when_bubblewrap_is_unavailable(self):
+        from oikos.observation import run_public_observation
+
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            parent = Path(directory) / "observations"
+            parent.mkdir(mode=0o700)
+            output = parent / "live-run"
+
+            with self.assertRaisesRegex(FileNotFoundError, "Bubblewrap"):
+                run_public_observation(
+                    output_dir=output,
+                    run_id="live-run",
+                    max_requests=3,
+                    max_duration_seconds=120,
+                    app_root=Path.cwd(),
+                    python=sys.executable,
+                    bubblewrap="",
+                    runtime_files=(Path(sys.executable),),
+                )
+
+            self.assertFalse(output.exists())
 
     def test_store_persists_raw_payload_provenance_and_completed_manifest(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:

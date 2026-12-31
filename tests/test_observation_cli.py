@@ -71,6 +71,70 @@ class ObservationCliTests(unittest.TestCase):
             self.assertIn("PUBLIC_OBSERVATION_BLOCKED", stderr.getvalue())
             self.assertFalse(output.exists())
 
+    def test_observe_public_selects_public_launcher_without_mock_fallback(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            root = Path(directory)
+            output = root / "observations" / "run-public"
+            stdout = io.StringIO()
+            original = Path.cwd()
+            os.chdir(root)
+            try:
+                with (
+                    patch("sys.stdout", stdout),
+                    patch(
+                        "oikos.observation.run_public_observation",
+                        return_value={
+                            "manifest": {"status": "INCOMPLETE"},
+                            "transport_attempts": 0,
+                            "broker_requests": 0,
+                        },
+                        create=True,
+                    ) as run_public,
+                    patch("oikos.observation.run_mock_observation") as run_mock,
+                ):
+                    exit_code = main([
+                        "observe",
+                        "--public",
+                        "--run-id", "run-public",
+                        "--output-dir", "observations/run-public",
+                        "--max-requests", "3",
+                        "--max-duration-seconds", "120",
+                    ])
+            finally:
+                os.chdir(original)
+
+        self.assertEqual(exit_code, 3)
+        run_public.assert_called_once()
+        run_mock.assert_not_called()
+        self.assertEqual(run_public.call_args.kwargs["run_id"], "run-public")
+        self.assertEqual(run_public.call_args.kwargs["max_requests"], 3)
+        self.assertFalse(output.exists())
+
+    def test_observe_public_without_terminal_approval_never_starts_market_transport(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            root = Path(directory)
+            (root / "observations").mkdir()
+            output = root / "observations" / "blocked-public"
+            stderr = io.StringIO()
+            original = Path.cwd()
+            os.chdir(root)
+            try:
+                with patch("sys.stderr", stderr):
+                    exit_code = main([
+                        "observe",
+                        "--public",
+                        "--run-id", "blocked-public",
+                        "--output-dir", "observations/blocked-public",
+                        "--max-requests", "3",
+                        "--max-duration-seconds", "120",
+                    ])
+            finally:
+                os.chdir(original)
+
+        self.assertEqual(exit_code, 3)
+        self.assertIn("OBSERVATION_FAILED", stderr.getvalue())
+        self.assertFalse(output.exists())
+
     def test_observe_mock_rejects_limits_above_initial_profile(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
             root = Path(directory)
