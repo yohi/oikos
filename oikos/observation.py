@@ -892,9 +892,12 @@ class _MockRuntimeContext:
     server_errors: list[Exception]
     identity: RuntimeIdentity | None
     closed: bool = False
+    cleanup_error: RuntimeError | None = None
 
     def close(self) -> None:
         if self.closed:
+            if self.cleanup_error is not None:
+                raise self.cleanup_error
             return
         cleanup_errors = []
         try:
@@ -920,10 +923,11 @@ class _MockRuntimeContext:
                 RuntimeError("observation broker thread did not stop")
             )
         if cleanup_errors:
-            raise RuntimeError(
+            self.cleanup_error = RuntimeError(
                 "observation runtime cleanup failed: "
                 + ", ".join(type(error).__name__ for error in cleanup_errors)
-            ) from cleanup_errors[0]
+            )
+            raise self.cleanup_error from cleanup_errors[0]
 
 
 def _start_mock_runtime(

@@ -903,6 +903,54 @@ class ObservationBudgetTests(unittest.TestCase):
             )
         self.assertFalse(store.finish_called)
 
+    def test_close_failure_on_normal_path_skips_terminal_manifest(self):
+        class Store:
+            _terminal_written = False
+            finish_called = False
+
+            def record_failure(self, operation):
+                pass
+
+            def finish(self, **kwargs):
+                self.finish_called = True
+
+        import threading
+
+        class Server:
+            requests = 1
+
+            def close(self):
+                pass
+
+        class Worker:
+            stdout = None
+            stderr = None
+
+            def poll(self):
+                return None
+
+        store = Store()
+        thread = threading.Thread(target=lambda: None)
+        thread.start()
+        thread.join()
+        context = _MockRuntimeContext(Server(), Worker(), thread, [], None)
+        with patch("oikos.observation._stop_worker_and_collect",
+                   side_effect=RuntimeError("worker did not stop")):
+            with self.assertRaisesRegex(RuntimeError, "runtime cleanup failed"):
+                context.close()
+
+            with self.assertRaisesRegex(RuntimeError, "OBSERVATION_FAILURE_UNRESOLVED"):
+                _handle_observation_failure(
+                    store,
+                    context,
+                    budget=type("Budget", (), {"attempts": 1})(),
+                    transport=type("Transport", (), {"calls": 1})(),
+                    expected_operations=("ticker",),
+                    cause=RuntimeError("normal-path cleanup failed"),
+                )
+
+        self.assertFalse(store.finish_called)
+
     def test_worker_nonzero_exit_is_not_budget_exhaustion(self):
         class FailedWorker:
             returncode = 7
