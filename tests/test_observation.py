@@ -132,7 +132,7 @@ class ObservationBudgetTests(unittest.TestCase):
         )
 
     def test_store_persists_raw_payload_provenance_and_completed_manifest(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
             parent = Path(directory) / "observations"
             parent.mkdir()
             output = parent / "run-1"
@@ -174,7 +174,7 @@ class ObservationBudgetTests(unittest.TestCase):
             self.assertTrue((output / "manifest.json").is_file())
 
     def test_store_refuses_existing_run_without_overwriting(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
             output = Path(directory) / "existing"
             output.mkdir()
             (output / "sentinel").write_text("preserve", encoding="ascii")
@@ -190,8 +190,26 @@ class ObservationBudgetTests(unittest.TestCase):
 
             self.assertEqual((output / "sentinel").read_text(), "preserve")
 
+    def test_store_rejects_output_path_outside_current_working_directory(self):
+        with tempfile.TemporaryDirectory(prefix="oikos-observation-outside-") as directory:
+            output = Path(directory) / "run-1"
+
+            with self.assertRaises(ValueError):
+                ObservationStore(
+                    output,
+                    run_id="run-1",
+                    source="MOCK",
+                    policy_digest="sha256:policy",
+                    runtime_identity="sha256:runtime",
+                    storage_guard=StorageGuard(
+                        StorageLimits(minimum_available_bytes=1)
+                    ),
+                )
+
+            self.assertFalse(output.exists())
+
     def test_store_marks_non_budget_termination_incomplete(self):
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
             output = Path(directory) / "run-1"
             store = ObservationStore(
                 output,

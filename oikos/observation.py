@@ -336,6 +336,9 @@ class ObservationStore:
     """Append-only JSONL observations with a digest-bound completion manifest."""
 
     _RUN_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+    _OBSERVATIONS_FILE = "observations.jsonl"
+    _MANIFEST_FILE = "manifest.json"
+    _MANIFEST_TEMP_FILE = "manifest.tmp"
 
     def __init__(
         self,
@@ -354,11 +357,23 @@ class ObservationStore:
             raise ValueError("observation source is invalid")
         if not policy_digest or not runtime_identity:
             raise ValueError("observation runtime and policy identities are required")
-        self.output_dir = Path(output_dir)
+        output_root = Path.cwd().resolve()
+        requested_output = Path(output_dir)
+        if requested_output.is_symlink():
+            raise FileExistsError("observation output must not be a symlink")
+        if not requested_output.is_absolute():
+            requested_output = output_root / requested_output
+        try:
+            self.output_dir = requested_output.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise ValueError("observation output path cannot be resolved") from exc
+        if (self.output_dir == output_root
+                or not self.output_dir.is_relative_to(output_root)):
+            raise ValueError("observation output must stay within the current working directory")
         if self.output_dir.exists() or self.output_dir.is_symlink():
             raise FileExistsError("observation output already exists")
         parent = self.output_dir.parent
-        if not parent.is_dir() or parent.is_symlink():
+        if not parent.is_dir():
             raise ValueError("observation parent directory must already exist")
         self.output_dir.mkdir(mode=0o700)
         info = self.output_dir.stat()
@@ -396,7 +411,11 @@ class ObservationStore:
 
     def _measured_bytes(self) -> int:
         total = 0
-        for name in ("observations.jsonl", "manifest.json", "manifest.tmp"):
+        for name in (
+            self._OBSERVATIONS_FILE,
+            self._MANIFEST_FILE,
+            self._MANIFEST_TEMP_FILE,
+        ):
             path = self.output_dir / name
             try:
                 total += path.stat().st_size
@@ -405,7 +424,7 @@ class ObservationStore:
         return total
 
     def _write_manifest(self, status: str, reason: str | None, attempts: int) -> dict:
-        observations = self.output_dir / "observations.jsonl"
+        observations = self.output_dir / self._OBSERVATIONS_FILE
         payload_digest = (
             hashlib.sha256(observations.read_bytes()).hexdigest()
             if observations.exists() else hashlib.sha256(b"").hexdigest()
@@ -427,7 +446,7 @@ class ObservationStore:
             "failed_count": self.failed_count,
             "termination_reason": reason,
             "files": {
-                "observations.jsonl": {
+                self._OBSERVATIONS_FILE: {
                     "bytes": observations.stat().st_size if observations.exists() else 0,
                     "sha256": payload_digest,
                 },
@@ -438,12 +457,12 @@ class ObservationStore:
         ).hexdigest()
         encoded = self._canonical(manifest) + b"\n"
         self.storage_guard.check(self.output_dir, self._measured_bytes() + len(encoded))
-        temp = self.output_dir / "manifest.tmp"
+        temp = self.output_dir / self._MANIFEST_TEMP_FILE
         with temp.open("xb") as handle:
             handle.write(encoded)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temp, self.output_dir / "manifest.json")
+        os.replace(temp, self.output_dir / self._MANIFEST_FILE)
         return manifest
 
     def append(
@@ -508,11 +527,11 @@ class ObservationStore:
             self.storage_guard.check(
                 self.output_dir, self._measured_bytes() + len(encoded)
             )
-            with (self.output_dir / "observations.jsonl").open("ab") as handle:
+            with (self.output_dir / self._OBSERVATIONS_FILE).open("ab") as handle:
                 handle.write(encoded)
                 handle.flush()
                 os.fsync(handle.fileno())
-        except (OSError, ValueError, UnicodeError, TypeError) as exc:
+        except (OSError, ValueError, TypeError) as exc:
             self.failed_count += 1
             self._failed = True
             return Result(None, "STORAGE_ERROR", type(exc).__name__)
@@ -550,25 +569,101 @@ def run_mock_observation(
 ) -> dict:
     """Run the fixed Mock Observation Worker inside an actual Bubblewrap runtime."""
     import base64
-    import subprocess
-    import threading
     import tempfile
     from dataclasses import replace
 
-    from .activation import (
-        BrokerServer,
-        BubblewrapRunner,
-        _no_duplicate_keys,
-        discover_runtime_files,
-    )
+    from .activation import _no_duplicate_keys
     from .public_policy import PublicPolicy
     from .public_data import normalize
 
     base_profile = ObservationProfile.initial_public_observation()
+    profile, limits = _mock_observation_profile(
+        base_profile,
+        max_requests=max_requests,
+        max_duration_seconds=max_duration_seconds,
+        replace=replace,
+    )
+    _validate_observation_output(output_dir)
+    started_at = time.monotonic()
+    budget = ObservationBudget(limits, started_at=started_at)
+    policy = PublicPolicy()
+    transport = _MockObservationTransport(budget, _mock_public_payloads())
+    with tempfile.TemporaryDirectory(prefix="oikos-observe-runtime-") as temp_dir:
+        context = _start_mock_runtime(
+            root=Path(temp_dir),
+            app_root=app_root,
+            python=python,
+            bubblewrap=bubblewrap,
+            runtime_files=runtime_files,
+            policy=policy,
+            transport=transport,
+            max_requests=max_requests,
+            limits=limits,
+            started_at=started_at,
+        )
+        try:
+            context.identity = _wait_for_runtime_identity(
+                context.server,
+                context.worker,
+                deadline=min(
+                    started_at + limits.maximum_duration_seconds,
+                    time.monotonic() + 5,
+                ),
+            )
+            store = ObservationStore(
+                output_dir,
+                run_id=run_id,
+                source="MOCK",
+                policy_digest=policy.digest,
+                runtime_identity=context.identity.digest,
+                limits=limits,
+            )
+            stdout, stderr, reason = _collect_mock_worker_output(
+                context.worker,
+                started_at=started_at,
+                maximum_duration_seconds=limits.maximum_duration_seconds,
+            )
+            _store_worker_rows(
+                stdout,
+                store=store,
+                profile=profile,
+                policy=policy,
+                base64_module=base64,
+                normalize=normalize,
+                no_duplicate_keys=_no_duplicate_keys,
+            )
+            if context.server_errors:
+                reason = "BROKER_ERROR"
+                store.record_failure("broker")
+            if context.worker.returncode != 0 and reason == "REQUEST_BUDGET_EXHAUSTED":
+                reason = "WORKER_ERROR"
+            manifest = store.finish(reason=reason, attempts=budget.attempts)
+            return {
+                "manifest": manifest,
+                "transport_attempts": transport.calls,
+                "broker_requests": context.server.requests,
+                "elapsed_seconds": time.monotonic() - started_at,
+                "worker_returncode": context.worker.returncode,
+                "worker_stdout": stdout,
+                "worker_stderr": stderr,
+                "runtime_identity": context.identity.digest,
+            }
+        finally:
+            context.close()
+
+
+def _mock_observation_profile(
+    base_profile: ObservationProfile,
+    *,
+    max_requests: int,
+    max_duration_seconds: float,
+    replace,
+) -> tuple[ObservationProfile, ObservationLimits]:
     if (isinstance(max_requests, bool) or not isinstance(max_requests, int)
             or not 1 <= max_requests <= base_profile.limits.maximum_http_attempts
             or isinstance(max_duration_seconds, bool)
             or not isinstance(max_duration_seconds, (int, float))
+            or not math.isfinite(max_duration_seconds)
             or not 0 < max_duration_seconds <= base_profile.limits.maximum_duration_seconds):
         raise ValueError("observation request or duration limit is invalid")
     limits = replace(
@@ -576,240 +671,308 @@ def run_mock_observation(
         maximum_http_attempts=max_requests,
         maximum_duration_seconds=float(max_duration_seconds),
     )
-    profile = replace(base_profile, limits=limits)
-    output_dir = Path(output_dir)
-    if output_dir.exists() or output_dir.is_symlink():
+    return replace(base_profile, limits=limits), limits
+
+
+def _validate_observation_output(output_dir: Path) -> None:
+    requested = Path(output_dir)
+    if requested.is_symlink():
+        raise FileExistsError("observation output must not be a symlink")
+    output = requested.resolve()
+    root = Path.cwd().resolve()
+    if output == root or not output.is_relative_to(root):
+        raise ValueError("observation output must stay within the current working directory")
+    if output.exists() or output.is_symlink():
         raise FileExistsError("observation output already exists")
-    if not output_dir.parent.is_dir() or output_dir.parent.is_symlink():
+    if not output.parent.is_dir():
         raise ValueError("observation output parent must already exist")
-    started_at = time.monotonic()
-    budget = ObservationBudget(limits, started_at=started_at)
-    policy = PublicPolicy()
-    responses = _mock_public_payloads()
 
-    class MockTransport:
-        offline_fixture = True
-        calls = 0
 
-        def get(self, request, *, timeout_seconds, max_response_bytes):
-            attempt = budget.begin_attempt(now=time.monotonic())
-            if not attempt.ok:
-                return Result(None, attempt.code, attempt.reason)
-            self.calls += 1
-            payload = responses.get(request.path)
-            if payload is None:
-                return Result(None, "REQUEST_REJECTED", "operation is not in mock profile")
-            if len(payload) > max_response_bytes:
-                return Result(None, "RESPONSE_TOO_LARGE", "mock payload exceeds response limit")
-            return Result(payload)
+class _MockObservationTransport:
+    offline_fixture = True
 
-    transport = MockTransport()
-    result: dict | None = None
-    store: ObservationStore | None = None
-    server: BrokerServer | None = None
-    worker: subprocess.Popen[str] | None = None
-    server_thread: threading.Thread | None = None
-    server_errors: list[BaseException] = []
-    termination_reason = "WORKER_ERROR"
+    def __init__(self, budget: ObservationBudget, responses: dict[str, bytes]):
+        self.budget = budget
+        self.responses = responses
+        self.calls = 0
+
+    def get(self, request, *, timeout_seconds, max_response_bytes):
+        if timeout_seconds <= 0:
+            return Result(None, "INVALID_INPUT", "timeout must be positive")
+        attempt = self.budget.begin_attempt(now=time.monotonic())
+        if not attempt.ok:
+            return Result(None, attempt.code, attempt.reason)
+        self.calls += 1
+        payload = self.responses.get(request.path)
+        if payload is None:
+            return Result(None, "REQUEST_REJECTED", "operation is not in mock profile")
+        if len(payload) > max_response_bytes:
+            return Result(None, "RESPONSE_TOO_LARGE", "mock payload exceeds response limit")
+        return Result(payload)
+
+
+@dataclass
+class _MockRuntimeContext:
+    server: object
+    worker: object
+    server_thread: object
+    server_errors: list[Exception]
+    identity: RuntimeIdentity | None
+
+    def close(self) -> None:
+        import subprocess
+
+        if self.worker.poll() is None:
+            self.worker.terminate()
+            try:
+                self.worker.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.worker.kill()
+                self.worker.wait(timeout=2)
+        if self.worker.stdout is not None:
+            self.worker.stdout.close()
+        if self.worker.stderr is not None:
+            self.worker.stderr.close()
+        self.server.close()
+        self.server_thread.join(timeout=6)
+
+
+def _start_mock_runtime(
+    *,
+    root: Path,
+    app_root: Path,
+    python: str,
+    bubblewrap: str,
+    runtime_files: tuple[Path, ...],
+    policy,
+    transport,
+    max_requests: int,
+    limits: ObservationLimits,
+    started_at: float,
+) -> _MockRuntimeContext:
+    import subprocess
+    import threading
+
+    from .activation import (
+        BrokerServer,
+        BubblewrapRunner,
+        _OBSERVATION_WORKER_ENTRYPOINT,
+        discover_runtime_files,
+    )
+
+    state = root / "state"
+    runtime = root / "runtime"
+    state.mkdir(mode=0o700)
+    runtime.mkdir(mode=0o700)
+    config = {
+        "max_requests": max_requests,
+        "minimum_interval_milliseconds": 1000,
+    }
+    (state / "observation.json").write_text(
+        json.dumps(config, sort_keys=True, separators=(",", ":")),
+        encoding="utf-8",
+    )
+    if not runtime_files:
+        runtime_files = discover_runtime_files(app_root, python)
+    server = BrokerServer(
+        runtime / "broker.sock",
+        policy,
+        transport,
+        allowed_uid=os.getuid(),
+        max_requests=max_requests,
+        timeout_seconds=limits.request_timeout_seconds,
+        max_response_bytes=limits.maximum_response_bytes,
+        minimum_interval_seconds=limits.minimum_request_interval_seconds,
+    )
+    server.open()
+    runner = BubblewrapRunner(
+        bubblewrap,
+        python,
+        app_root,
+        state,
+        runtime,
+        runtime_files=runtime_files,
+        entrypoint=_OBSERVATION_WORKER_ENTRYPOINT,
+    )
+    session_id = secrets.token_hex(16)
+    worker_holder: list[subprocess.Popen[str] | None] = [None]
+    server_errors: list[Exception] = []
+    server_thread = threading.Thread(
+        target=_serve_mock_requests,
+        args=(server, max_requests, server_errors),
+    )
+    server.runtime_identity_factory = _runtime_identity_factory(
+        worker_holder,
+        session_id=session_id,
+        app_root=app_root,
+        policy=policy,
+        socket_path=runtime / "broker.sock",
+        runner=runner,
+    )
+    server_thread.start()
     try:
-        with tempfile.TemporaryDirectory(prefix="oikos-observe-runtime-") as temp_dir:
-            root = Path(temp_dir)
-            state = root / "state"
-            runtime = root / "runtime"
-            state.mkdir(mode=0o700)
-            runtime.mkdir(mode=0o700)
-            config = {
-                "max_requests": max_requests,
-                "minimum_interval_seconds": 1.0,
-            }
-            (state / "observation.json").write_text(
-                json.dumps(config, sort_keys=True, separators=(",", ":")),
-                encoding="utf-8",
-            )
-            if not runtime_files:
-                runtime_files = discover_runtime_files(app_root, python)
-            server = BrokerServer(
-                runtime / "broker.sock",
-                policy,
-                transport,
-                allowed_uid=os.getuid(),
-                max_requests=max_requests,
-                timeout_seconds=limits.request_timeout_seconds,
-                max_response_bytes=limits.maximum_response_bytes,
-                minimum_interval_seconds=limits.minimum_request_interval_seconds,
-            )
-            server.open()
-            runner = BubblewrapRunner(
-                bubblewrap,
-                python,
-                app_root,
-                state,
-                runtime,
-                runtime_files=runtime_files,
-                entrypoint="observation_worker.py",
-            )
+        worker = runner.start_probe()
+    except (OSError, RuntimeError, ValueError, TypeError):
+        server.close()
+        server_thread.join(timeout=6)
+        raise
+    worker_holder[0] = worker
+    context = _MockRuntimeContext(
+        server, worker, server_thread, server_errors, identity=None
+    )
+    try:
+        ready_path = runtime / "launcher.ready"
+        with ready_path.open("x", encoding="ascii") as handle:
+            handle.write(session_id)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except (OSError, RuntimeError, ValueError, TypeError):
+        context.close()
+        raise
+    return context
 
-            session_id = secrets.token_hex(16)
-            worker_holder: list[subprocess.Popen[str] | None] = [None]
 
-            def capture_runtime(peer_pid: int) -> RuntimeIdentity:
-                launched = worker_holder[0]
-                if launched is None or peer_pid not in _process_descendants(launched.pid):
-                    raise RuntimeError("broker peer is not a launched worker descendant")
-                identity = RuntimeIdentity.capture(
-                    session_id=session_id,
-                    application_identity=_application_digest(app_root),
-                    policy_digest=policy.digest,
-                    broker_pid=os.getpid(),
-                    sandbox_pid=peer_pid,
-                    socket_path=runtime / "broker.sock",
-                    mount_configuration=tuple(runner.command()),
-                )
-                if not identity.is_current():
-                    raise RuntimeError("runtime identity did not prove active isolation")
-                return identity
+def _runtime_identity_factory(
+    worker_holder,
+    *,
+    session_id: str,
+    app_root: Path,
+    policy,
+    socket_path: Path,
+    runner,
+):
+    def capture_runtime(peer_pid: int) -> RuntimeIdentity:
+        worker = worker_holder[0]
+        if worker is None or peer_pid not in _process_descendants(worker.pid):
+            raise RuntimeError("broker peer is not a launched worker descendant")
+        identity = RuntimeIdentity.capture(
+            session_id=session_id,
+            application_identity=_application_digest(app_root),
+            policy_digest=policy.digest,
+            broker_pid=os.getpid(),
+            sandbox_pid=peer_pid,
+            socket_path=socket_path,
+            mount_configuration=tuple(runner.command()),
+        )
+        if not identity.is_current():
+            raise RuntimeError("runtime identity did not prove active isolation")
+        return identity
 
-            server.runtime_identity_factory = capture_runtime
+    return capture_runtime
 
-            def serve() -> None:
-                try:
-                    server.serve_requests(max_requests)
-                except BaseException as exc:
-                    server_errors.append(exc)
 
-            server_thread = threading.Thread(target=serve)
-            server_thread.start()
-            worker = runner.start_probe()
-            worker_holder[0] = worker
-            ready_path = runtime / "launcher.ready"
-            with ready_path.open("x", encoding="ascii") as handle:
-                handle.write(session_id)
-                handle.flush()
-                os.fsync(handle.fileno())
-            identity_deadline = min(
-                started_at + limits.maximum_duration_seconds,
-                time.monotonic() + 5.0,
-            )
-            while (server.runtime_identity is None
-                   and worker.poll() is None
-                   and time.monotonic() < identity_deadline):
-                time.sleep(0.01)
-            identity = server.runtime_identity
-            if identity is None:
-                termination_reason = "RUNTIME_BOUNDARY_UNAVAILABLE"
-                worker_stdout, worker_stderr = worker.communicate(timeout=2)
-                raise RuntimeError(
-                    f"{termination_reason}: exit={worker.returncode}; "
-                    f"stderr={worker_stderr.strip()}; stdout={worker_stdout.strip()}"
-                )
-            store = ObservationStore(
-                output_dir,
-                run_id=run_id,
-                source="MOCK",
-                policy_digest=policy.digest,
-                runtime_identity=identity.digest,
-                limits=limits,
-            )
-            remaining = max(0.0, started_at + limits.maximum_duration_seconds - time.monotonic())
-            try:
-                stdout, stderr = worker.communicate(timeout=remaining)
-            except subprocess.TimeoutExpired:
-                termination_reason = "DEADLINE_EXCEEDED"
-                worker.terminate()
-                stdout, stderr = worker.communicate(timeout=2)
-            if termination_reason != "DEADLINE_EXCEEDED" and worker.returncode == 0:
-                termination_reason = "REQUEST_BUDGET_EXHAUSTED"
-            elif termination_reason != "DEADLINE_EXCEEDED":
-                termination_reason = "WORKER_ERROR"
+def _serve_mock_requests(server, max_requests: int, errors: list[Exception]) -> None:
+    try:
+        server.serve_requests(max_requests)
+    except (OSError, RuntimeError, ValueError, TypeError) as exc:
+        errors.append(exc)
 
-            rows = []
-            for line in stdout.splitlines():
-                try:
-                    rows.append(json.loads(line))
-                except json.JSONDecodeError:
-                    store.record_failure("unknown")
-            for row in rows:
-                operation = row.get("operation", "unknown")
-                if (operation not in profile.operations
-                        or not isinstance(row.get("raw_payload_b64"), str)):
-                    store.record_failure(operation)
-                    continue
-                try:
-                    raw_payload = base64.b64decode(
-                        row["raw_payload_b64"], validate=True
-                    )
-                    payload = json.loads(
-                        raw_payload.decode("utf-8"),
-                        object_pairs_hook=_no_duplicate_keys,
-                    )
-                    received_at = datetime.now(timezone.utc)
-                    normalized = normalize(
-                        payload,
-                        received_at,
-                        operation=operation,
-                        provider="mock",
-                    )
-                    if normalized.value is None or normalized.code not in {"OK", "NO_TRADE"}:
-                        store.record_failure(operation)
-                        continue
-                    normalized_payload = dict(normalized.value)
-                    normalized_payload = _observation_jsonable(normalized_payload)
-                    source_timestamp = normalized_payload.get("source_timestamp")
-                    availability_at = received_at
-                    observation = store.append(
-                        operation=operation,
-                        provider="mock",
-                        pair=profile.pair,
-                        raw_payload=raw_payload,
-                        normalized_payload=normalized_payload,
-                        source_timestamp=source_timestamp,
-                        received_at=received_at,
-                        availability_at=availability_at,
-                        schema_identity=policy.identity["api_schema_id"],
-                        adapter_version=policy.identity["adapter_version"],
-                        validation_result=normalized.code,
-                    )
-                except (ValueError, TypeError, UnicodeError, json.JSONDecodeError):
-                    store.record_failure(operation)
-            if server_errors:
-                termination_reason = "BROKER_ERROR"
-                store.record_failure("broker")
-            if worker.returncode != 0 and termination_reason == "REQUEST_BUDGET_EXHAUSTED":
-                termination_reason = "WORKER_ERROR"
-            manifest = store.finish(
-                reason=termination_reason,
-                attempts=budget.attempts,
-            )
-            result = {
-                "manifest": manifest,
-                "transport_attempts": transport.calls,
-                "broker_requests": server.requests,
-                "elapsed_seconds": time.monotonic() - started_at,
-                "worker_returncode": worker.returncode,
-                "worker_stdout": stdout,
-                "worker_stderr": stderr,
-                "runtime_identity": identity.digest,
-            }
-    finally:
-        if worker is not None and worker.poll() is None:
-            worker.terminate()
-            try:
-                worker.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                worker.kill()
-                worker.wait(timeout=2)
-        if worker is not None:
-            if worker.stdout is not None:
-                worker.stdout.close()
-            if worker.stderr is not None:
-                worker.stderr.close()
-        if server is not None:
-            server.close()
-        if server_thread is not None:
-            server_thread.join(timeout=6)
-    if result is None:
-        raise RuntimeError(termination_reason)
-    return result
+
+def _wait_for_runtime_identity(server, worker, *, deadline: float) -> RuntimeIdentity:
+    while (server.runtime_identity is None
+           and worker.poll() is None
+           and time.monotonic() < deadline):
+        time.sleep(0.01)
+    if server.runtime_identity is None:
+        stdout, stderr = worker.communicate(timeout=2)
+        raise RuntimeError(
+            "RUNTIME_BOUNDARY_UNAVAILABLE: "
+            f"exit={worker.returncode}; stderr={stderr.strip()}; stdout={stdout.strip()}"
+        )
+    return server.runtime_identity
+
+
+def _collect_mock_worker_output(worker, *, started_at: float, maximum_duration_seconds: float):
+    import subprocess
+
+    remaining = max(0.0, started_at + maximum_duration_seconds - time.monotonic())
+    try:
+        stdout, stderr = worker.communicate(timeout=remaining)
+    except subprocess.TimeoutExpired:
+        worker.terminate()
+        stdout, stderr = worker.communicate(timeout=2)
+        return stdout, stderr, "DEADLINE_EXCEEDED"
+    reason = "REQUEST_BUDGET_EXHAUSTED" if worker.returncode == 0 else "WORKER_ERROR"
+    return stdout, stderr, reason
+
+
+def _store_worker_rows(
+    stdout: str,
+    *,
+    store: ObservationStore,
+    profile: ObservationProfile,
+    policy,
+    base64_module,
+    normalize,
+    no_duplicate_keys,
+) -> None:
+    for line in stdout.splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            store.record_failure("unknown")
+            continue
+        _store_worker_row(
+            row,
+            store=store,
+            profile=profile,
+            policy=policy,
+            base64_module=base64_module,
+            normalize=normalize,
+            no_duplicate_keys=no_duplicate_keys,
+        )
+
+
+def _store_worker_row(
+    row: dict,
+    *,
+    store: ObservationStore,
+    profile: ObservationProfile,
+    policy,
+    base64_module,
+    normalize,
+    no_duplicate_keys,
+) -> None:
+    if not isinstance(row, dict):
+        store.record_failure("unknown")
+        return
+    operation = row.get("operation", "unknown")
+    if (operation not in profile.operations
+            or not isinstance(row.get("raw_payload_b64"), str)):
+        store.record_failure(operation)
+        return
+    try:
+        raw_payload = base64_module.b64decode(row["raw_payload_b64"], validate=True)
+        payload = json.loads(
+            raw_payload.decode("utf-8"),
+            object_pairs_hook=no_duplicate_keys,
+        )
+        received_at = datetime.now(timezone.utc)
+        normalized = normalize(
+            payload,
+            received_at,
+            operation=operation,
+            provider="mock",
+        )
+        if normalized.value is None or normalized.code not in {"OK", "NO_TRADE"}:
+            store.record_failure(operation)
+            return
+        normalized_payload = _observation_jsonable(dict(normalized.value))
+        store.append(
+            operation=operation,
+            provider="mock",
+            pair=profile.pair,
+            raw_payload=raw_payload,
+            normalized_payload=normalized_payload,
+            source_timestamp=normalized_payload.get("source_timestamp"),
+            received_at=received_at,
+            availability_at=received_at,
+            schema_identity=policy.identity["api_schema_id"],
+            adapter_version=policy.identity["adapter_version"],
+            validation_result=normalized.code,
+        )
+    except (ValueError, TypeError):
+        store.record_failure(operation)
 
 
 def _application_digest(app_root: Path) -> str:

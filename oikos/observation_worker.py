@@ -7,7 +7,6 @@ from datetime import datetime, timezone
 from decimal import Decimal
 import base64
 import json
-import os
 from pathlib import Path
 import sys
 import time
@@ -37,26 +36,49 @@ def _jsonable(value):
 
 
 def main() -> int:
+    if not _wait_for_launcher():
+        return 4
+    config = _load_config()
+    if config is None:
+        return 2
+    return _run_worker(config["max_requests"], config["minimum_interval_milliseconds"])
+
+
+def _wait_for_launcher() -> bool:
     ready = Path("/run/oikos/launcher.ready")
     ready_deadline = time.monotonic() + 5.0
     while not ready.is_file() and time.monotonic() < ready_deadline:
         time.sleep(0.01)
-    if not ready.is_file():
-        return 4
-    try:
-        raw = json.loads(Path("/state/observation.json").read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        return 2
-    if (not isinstance(raw, dict)
-            or set(raw) != {"max_requests", "minimum_interval_seconds"}
-            or isinstance(raw["max_requests"], bool)
-            or not isinstance(raw["max_requests"], int)
-            or not 1 <= raw["max_requests"] <= 10
-            or isinstance(raw["minimum_interval_seconds"], bool)
-            or not isinstance(raw["minimum_interval_seconds"], (int, float))
-            or raw["minimum_interval_seconds"] != 1.0):
-        return 2
+    return ready.is_file()
 
+
+def _load_config() -> dict | None:
+    try:
+        config = json.loads(Path("/state/observation.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not _valid_config(config):
+        return None
+    return config
+
+
+def _valid_config(config: object) -> bool:
+    if (not isinstance(config, dict)
+            or set(config) != {"max_requests", "minimum_interval_milliseconds"}):
+        return False
+    max_requests = config["max_requests"]
+    interval = config["minimum_interval_milliseconds"]
+    return (
+        isinstance(max_requests, int)
+        and not isinstance(max_requests, bool)
+        and 1 <= max_requests <= 10
+        and isinstance(interval, int)
+        and not isinstance(interval, bool)
+        and interval == 1000
+    )
+
+
+def _run_worker(max_requests: int, minimum_interval_milliseconds: int) -> int:
     profile = ObservationProfile.initial_public_observation()
     policy = PublicPolicy()
     transport = SocketPublicTransport(
@@ -66,33 +88,37 @@ def main() -> int:
     )
     transport.offline_fixture = True
     adapter = PublicDataAdapter(policy, transport, offline_fixture=True)
-    for index in range(raw["max_requests"]):
+    for index in range(max_requests):
         if index:
-            time.sleep(raw["minimum_interval_seconds"] + 0.01)
+            time.sleep(minimum_interval_milliseconds / 1000 + 0.01)
         operation = profile.operations[index % len(profile.operations)]
         request = PublicRequest(operation, profile.pair)
         received_at = datetime.now(timezone.utc)
         result = adapter.read(request)
-        value = result.value
-        raw_payload = None if value is None else value.get("raw_payload")
-        normalized = None if value is None else {
-            key: item for key, item in value.items() if key != "raw_payload"
-        }
-        row = {
-            "operation": operation,
-            "code": result.code,
-            "reason": result.reason,
-            "raw_payload_b64": (
-                None if raw_payload is None else base64.b64encode(raw_payload).decode("ascii")
-            ),
-            "normalized": _jsonable(normalized),
-            "received_at": received_at.isoformat().replace("+00:00", "Z"),
-        }
-        sys.stdout.write(json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n")
-        sys.stdout.flush()
-        if not result.ok and not (result.code == "NO_TRADE" and value is not None):
+        if not _write_observation(operation, result, received_at):
             return 3
     return 0
+
+
+def _write_observation(operation: str, result, received_at: datetime) -> bool:
+    value = result.value
+    raw_payload = None if value is None else value.get("raw_payload")
+    normalized = None if value is None else {
+        key: item for key, item in value.items() if key != "raw_payload"
+    }
+    row = {
+        "operation": operation,
+        "code": result.code,
+        "reason": result.reason,
+        "raw_payload_b64": (
+            None if raw_payload is None else base64.b64encode(raw_payload).decode("ascii")
+        ),
+        "normalized": _jsonable(normalized),
+        "received_at": received_at.isoformat().replace("+00:00", "Z"),
+    }
+    sys.stdout.write(json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+    return result.ok or (result.code == "NO_TRADE" and value is not None)
 
 
 if __name__ == "__main__":

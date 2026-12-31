@@ -42,6 +42,9 @@ _PROBE_APP_FILES = (
     "sandbox_probe.py",
     "strategy.py",
 )
+_SANDBOX_PROBE_ENTRYPOINT = "sandbox_probe.py"
+_OBSERVATION_WORKER_ENTRYPOINT = "observation_worker.py"
+_LD_LIBRARY_COMMAND = "ldd"
 
 
 def _no_duplicate_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -137,11 +140,26 @@ def discover_runtime_files(app_root: Path, python: str) -> tuple[Path, ...]:
     """Resolve only imported stdlib files and their native runtime dependencies."""
     app = Path(app_root).resolve()
     executable = Path(python).resolve(strict=True)
-    stdlib_roots = tuple(
+    stdlib_roots = _stdlib_roots()
+    files = _discover_runtime_modules(executable, app, stdlib_roots)
+    files.add(executable)
+    files.update(_discover_native_dependencies(executable, files))
+    return tuple(sorted(files, key=str))
+
+
+def _stdlib_roots() -> tuple[Path, ...]:
+    return tuple(
         Path(path).resolve()
         for key in ("stdlib", "platstdlib")
         if (path := sysconfig.get_path(key)) is not None and Path(path).is_dir()
     )
+
+
+def _discover_runtime_modules(
+    executable: Path,
+    app_root: Path,
+    stdlib_roots: tuple[Path, ...],
+) -> set[Path]:
     command = (
         "import copy, json, sys\n"
         "sys.path.insert(0, sys.argv[1])\n"
@@ -151,59 +169,80 @@ def discover_runtime_files(app_root: Path, python: str) -> tuple[Path, ...]:
         "if getattr(module, '__file__', None)})))\n"
     )
     completed = subprocess.run(
-        [str(executable), "-I", "-S", "-c", command, str(app)],
+        [str(executable), "-I", "-S", "-c", command, str(app_root)],
         check=True,
         close_fds=True,
         capture_output=True,
         text=True,
         env={"PYTHONDONTWRITEBYTECODE": "1"},
     )
-    files = {
+    return {
         Path(source).absolute()
         for source in json.loads(completed.stdout)
         if Path(source).is_file()
-        and not Path(source).resolve().is_relative_to(app)
+        and not Path(source).resolve().is_relative_to(app_root)
         and any(Path(source).resolve().is_relative_to(root) for root in stdlib_roots)
     }
-    files.add(executable)
-    native = {path for path in files if path == executable or ".so" in path.name}
-    ldd = shutil.which("ldd")
+
+
+def _discover_native_dependencies(
+    executable: Path,
+    runtime_files: set[Path],
+) -> set[Path]:
+    native = {path for path in runtime_files if path == executable or ".so" in path.name}
+    ldd = shutil.which(_LD_LIBRARY_COMMAND)
     if ldd is None:
         raise FileNotFoundError("ldd is required for the isolated Python runtime")
     checked: set[Path] = set()
+    dependencies: set[Path] = set()
     pending = list(native)
     while pending:
         binary = pending.pop()
         if binary in checked:
             continue
         checked.add(binary)
-        result = subprocess.run(
-            [ldd, str(binary)],
-            check=True,
-            close_fds=True,
-            capture_output=True,
-            text=True,
-        )
-        for line in result.stdout.splitlines():
-            fields = line.split()
-            candidate = None
-            if "=>" in fields:
-                requested = fields[0]
-                if requested.startswith("/") and Path(requested).is_file():
-                    files.add(Path(requested).absolute())
-                index = fields.index("=>") + 1
-                if index < len(fields):
-                    candidate = fields[index]
-            elif fields:
-                candidate = fields[0]
-            if candidate == "not":
-                raise RuntimeError(f"unresolved native dependency: {line}")
-            if candidate is not None and candidate.startswith("/") and Path(candidate).is_file():
-                dependency = Path(candidate).absolute()
-                files.add(dependency)
-                if ".so" in dependency.name and dependency not in checked:
-                    pending.append(dependency)
-    return tuple(sorted(files, key=str))
+        for dependency in _native_dependencies_for_binary(binary, ldd):
+            dependencies.add(dependency)
+            if ".so" in dependency.name and dependency not in checked:
+                pending.append(dependency)
+    return dependencies
+
+
+def _native_dependencies_for_binary(binary: Path, ldd: str) -> tuple[Path, ...]:
+    result = subprocess.run(
+        [ldd, str(binary)],
+        check=True,
+        close_fds=True,
+        capture_output=True,
+        text=True,
+    )
+    dependencies: list[Path] = []
+    for line in result.stdout.splitlines():
+        fields = line.split()
+        requested_path, resolved_path = _parse_ldd_line(fields, line)
+        for candidate in (requested_path, resolved_path):
+            if candidate is not None and candidate.is_file():
+                dependencies.append(candidate.absolute())
+    return tuple(dependencies)
+
+
+def _parse_ldd_line(
+    fields: list[str],
+    line: str,
+) -> tuple[Path | None, Path | None]:
+    if "=>" not in fields:
+        return (Path(fields[0]) if fields and fields[0].startswith("/") else None, None)
+    requested = fields[0]
+    index = fields.index("=>") + 1
+    if index >= len(fields):
+        return (Path(requested) if requested.startswith("/") else None, None)
+    candidate = fields[index]
+    if candidate == "not":
+        raise RuntimeError(f"unresolved native dependency: {line}")
+    return (
+        Path(requested) if requested.startswith("/") else None,
+        Path(candidate) if candidate.startswith("/") else None,
+    )
 
 
 class BubblewrapRunner:
@@ -218,7 +257,7 @@ class BubblewrapRunner:
         runtime_dir: Path,
         *,
         runtime_files: tuple[Path, ...],
-        entrypoint: str = "sandbox_probe.py",
+        entrypoint: str = _SANDBOX_PROBE_ENTRYPOINT,
     ):
         self.bubblewrap = str(Path(bubblewrap).resolve())
         self.python = str(Path(python).resolve())
@@ -226,7 +265,10 @@ class BubblewrapRunner:
         self.state_dir = Path(state_dir).resolve()
         self.runtime_dir = Path(runtime_dir).resolve()
         self.runtime_files = tuple(Path(path).absolute() for path in runtime_files)
-        if entrypoint not in {"sandbox_probe.py", "observation_worker.py"}:
+        if entrypoint not in {
+            _SANDBOX_PROBE_ENTRYPOINT,
+            _OBSERVATION_WORKER_ENTRYPOINT,
+        }:
             raise ValueError("sandbox entrypoint is not approved")
         self.entrypoint = entrypoint
         forbidden_roots = (
