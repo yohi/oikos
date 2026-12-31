@@ -1,4 +1,5 @@
 import hashlib
+import json
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,29 @@ from oikos.public_policy import PublicPolicy, PublicRequest, ResolvedRequest
 
 
 class PublicPolicyTests(unittest.TestCase):
+    def test_https_worker_rejects_expired_absolute_deadline_before_open(self):
+        worker = Path(__file__).parents[1] / "oikos" / "public_https_worker.py"
+        request = {
+            "host": "public.bitbank.cc",
+            "path": "/btc_jpy/ticker",
+            "method": "GET",
+            "timeout_seconds": 5.0,
+            "maximum_response_bytes": 1024,
+            "deadline_monotonic": 0.0,
+        }
+        completed = subprocess.run(
+            [sys.executable, "-I", str(worker)],
+            input=json.dumps(request).encode(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            check=False,
+        )
+
+        self.assertEqual(completed.returncode, 0, completed.stderr.decode())
+        response = json.loads(completed.stdout)
+        self.assertFalse(response["ok"])
+        self.assertEqual(response["code"], "DEADLINE_EXCEEDED")
+
     def test_stalled_dns_connect_tls_and_response_stages_are_process_killable(self):
         class EnabledPolicy(PublicPolicy):
             boundary_verified = True
@@ -138,6 +162,62 @@ class PublicPolicyTests(unittest.TestCase):
             self.assertEqual(result.code, "DEADLINE_EXCEEDED")
             self.assertEqual(budget.attempts, 1)
             self.assertFalse(marker.exists())
+
+    def test_transport_passes_shared_absolute_deadline_to_network_child(self):
+        class EnabledPolicy(PublicPolicy):
+            boundary_verified = True
+
+        class Guard:
+            def allow_https(self, method, host, path):
+                return True
+
+        class Process:
+            returncode = 0
+
+            def __init__(self):
+                self.payload = None
+
+            def poll(self):
+                return self.returncode
+
+            def communicate(self, input=None, timeout=None):
+                if input is not None:
+                    self.payload = json.loads(input)
+                    return (
+                        json.dumps({"ok": True, "body_b64": "e30="}).encode(),
+                        b"",
+                    )
+                return b"", b""
+
+        class ControlledTransport(HTTPSPublicTransport):
+            def _start_network_process(
+                self, request, *, timeout_seconds, max_response_bytes
+            ):
+                self.process = Process()
+                return self.process
+
+        policy = EnabledPolicy()
+        started_at = time.monotonic()
+        budget = ObservationBudget(
+            ObservationLimits(
+                maximum_http_attempts=1,
+                maximum_duration_seconds=10,
+                request_timeout_seconds=5,
+            ),
+            started_at=started_at,
+        )
+        transport = ControlledTransport(policy, Guard(), budget=budget)
+        request = policy.resolve(PublicRequest("ticker", "btc_jpy")).value
+
+        result = transport.get(
+            request,
+            timeout_seconds=5,
+            max_response_bytes=1024,
+        )
+
+        self.assertTrue(result.ok)
+        self.assertEqual(transport.process.payload["deadline_monotonic"], budget.deadline)
+        self.assertEqual(budget.attempts, 1)
 
     def test_https_transport_force_kills_network_process_that_ignores_terminate(self):
         class EnabledPolicy(PublicPolicy):

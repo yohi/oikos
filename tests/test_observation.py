@@ -240,14 +240,15 @@ class ObservationBudgetTests(unittest.TestCase):
             run_id="public-run-1",
             output_dir=Path("observations/public-run-1"),
         )
-        terminal = MagicMock()
-        terminal.__enter__.return_value = terminal
-        terminal.readline.return_value = f"AUTHORIZE {identity.digest[:16]}\n"
-
         with (
             patch("oikos.observation.os.open", return_value=41),
-            patch("oikos.observation.os.fdopen", return_value=terminal),
-            patch("oikos.observation.select.select", return_value=([terminal], [], []))
+            patch("oikos.observation.os.write", return_value=1_000) as write_terminal,
+            patch(
+                "oikos.observation.os.read",
+                return_value=f"AUTHORIZE {identity.digest[:16]}\n".encode(),
+            ) as read_terminal,
+            patch("oikos.observation.os.close"),
+            patch("oikos.observation.select.select", return_value=([41], [], []))
                 as wait_for_input,
             patch.object(RuntimeIdentity, "is_current", return_value=True),
             patch("oikos.observation.time.monotonic", return_value=123.0),
@@ -260,9 +261,10 @@ class ObservationBudgetTests(unittest.TestCase):
             approval.output_dir,
             str(Path("observations/public-run-1").resolve()),
         )
-        self.assertEqual(approval.expires_at, 243.0)
-        wait_for_input.assert_called_once_with([terminal], [], [], 7.0)
-        prompt = terminal.write.call_args.args[0]
+        self.assertEqual(approval.expires_at, 130.0)
+        wait_for_input.assert_called_once_with([41], [], [], 7.0)
+        self.assertEqual(read_terminal.call_args.args, (41, 256))
+        prompt = b"".join(call.args[1] for call in write_terminal.mock_calls).decode()
         self.assertIn("/btc_jpy/ticker", prompt)
         self.assertIn("/btc_jpy/depth", prompt)
         self.assertIn("/btc_jpy/circuit_break_info", prompt)
@@ -278,18 +280,112 @@ class ObservationBudgetTests(unittest.TestCase):
             run_id="public-run-1",
             output_dir=Path("observations/public-run-1"),
         )
-        terminal = MagicMock()
-        terminal.__enter__.return_value = terminal
-
         with (
             patch("oikos.observation.os.open", return_value=41),
-            patch("oikos.observation.os.fdopen", return_value=terminal),
+            patch("oikos.observation.os.write", return_value=1_000),
+            patch("oikos.observation.os.read") as read_terminal,
+            patch("oikos.observation.os.close"),
             patch("oikos.observation.select.select", return_value=([], [], [])),
         ):
             approval = authority.confirm_from_terminal(timeout_seconds=0.01)
 
         self.assertIsNone(approval)
-        terminal.readline.assert_not_called()
+        read_terminal.assert_not_called()
+
+    def test_owner_approval_rejects_oversized_terminal_input(self):
+        authority = OwnerApprovalAuthority(
+            self._unavailable_runtime_identity(),
+            ObservationProfile.initial_public_observation(),
+            run_id="public-run-1",
+            output_dir=Path("observations/public-run-1"),
+        )
+        with (
+            patch("oikos.observation.os.open", return_value=41),
+            patch("oikos.observation.os.write", return_value=1_000),
+            patch(
+                "oikos.observation.os.read",
+                side_effect=(b"A" * 256, b"A"),
+            ) as read_terminal,
+            patch("oikos.observation.os.close"),
+            patch("oikos.observation.select.select", return_value=([41], [], [])),
+            patch.object(RuntimeIdentity, "is_current", return_value=True),
+            patch("oikos.observation.time.monotonic", return_value=123.0),
+        ):
+            approval = authority.confirm_from_terminal(timeout_seconds=7.0)
+
+        self.assertIsNone(approval)
+        self.assertEqual(
+            [call.args[1] for call in read_terminal.call_args_list],
+            [256, 1],
+        )
+
+    def test_owner_approval_rejects_incorrect_terminal_input(self):
+        authority = OwnerApprovalAuthority(
+            self._unavailable_runtime_identity(),
+            ObservationProfile.initial_public_observation(),
+            run_id="public-run-1",
+            output_dir=Path("observations/public-run-1"),
+        )
+        with (
+            patch("oikos.observation.os.open", return_value=41),
+            patch("oikos.observation.os.write", return_value=1_000),
+            patch("oikos.observation.os.read", return_value=b"NO\n"),
+            patch("oikos.observation.os.close"),
+            patch("oikos.observation.select.select", return_value=([41], [], [])),
+            patch.object(RuntimeIdentity, "is_current", return_value=True),
+        ):
+            approval = authority.confirm_from_terminal(timeout_seconds=7.0)
+
+        self.assertIsNone(approval)
+
+    def test_owner_approval_real_pty_partial_input_times_out(self):
+        import os
+        import pty
+        import select
+        import tty
+
+        profile = ObservationProfile.initial_public_observation()
+        identity = self._unavailable_runtime_identity()
+        authority = OwnerApprovalAuthority(
+            identity,
+            profile,
+            run_id="public-run-1",
+            output_dir=Path("observations/public-run-1"),
+        )
+        master_fd, slave_fd = pty.openpty()
+        tty.setraw(slave_fd)
+        result = []
+
+        def request_approval():
+            try:
+                result.append(
+                    authority.confirm_from_terminal(timeout_seconds=0.2)
+                )
+            except BaseException as exc:
+                result.append(exc)
+
+        thread = threading.Thread(
+            target=request_approval
+        )
+        try:
+            with patch(
+                "oikos.observation.os.open",
+                side_effect=lambda *args, **kwargs: os.dup(slave_fd),
+            ), patch.object(RuntimeIdentity, "is_current", return_value=True):
+                thread.start()
+                ready, _, _ = select.select([master_fd], [], [], 1.0)
+                self.assertTrue(ready, "approval prompt was not written to the PTY")
+                os.read(master_fd, 4096)
+                os.write(master_fd, b"AUTH")
+                thread.join(timeout=1.0)
+                self.assertFalse(thread.is_alive(), "partial PTY input exceeded timeout")
+                self.assertEqual(result, [None])
+        finally:
+            if thread.is_alive():
+                os.write(master_fd, b"\n")
+                thread.join(timeout=1.0)
+            os.close(master_fd)
+            os.close(slave_fd)
 
     def test_owner_authority_rejects_wrong_approval_type_without_exception(self):
         authority = OwnerApprovalAuthority(
@@ -438,6 +534,88 @@ class ObservationBudgetTests(unittest.TestCase):
 
             self.assertFalse(output.exists())
 
+    def test_public_startup_failure_after_store_creation_writes_incomplete_manifest(self):
+        from oikos.observation import OwnerApproval, run_public_observation
+
+        identity = self._unavailable_runtime_identity()
+
+        class Worker:
+            def poll(self):
+                return 0
+
+        class Server:
+            runtime_identity = None
+            requests = 0
+
+        class Context:
+            def __init__(self):
+                self.identity = identity
+                self.worker = Worker()
+                self.server = Server()
+
+        class Guard:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def allow_https(self, method, host, path):
+                return True
+
+        def approve(authority, selected_identity, profile):
+            unsigned = OwnerApproval(
+                runtime_digest=selected_identity.digest,
+                run_id="startup-failure",
+                output_dir=authority.output_dir,
+                profile_digest=authority._profile_digest(profile),
+                host=profile.host,
+                port=profile.port,
+                method=profile.method,
+                paths=tuple(
+                    f"/{profile.pair}/{operation}"
+                    for operation in profile.operations
+                ),
+                maximum_attempts=profile.limits.maximum_http_attempts,
+                expires_at=time.monotonic() + 30,
+                maximum_storage_bytes=profile.limits.maximum_storage_bytes,
+                signature="",
+            )
+            signature = hmac.new(
+                authority._key,
+                authority._payload(unsigned),
+                hashlib.sha256,
+            ).hexdigest()
+            return OwnerApproval(**{**unsigned.__dict__, "signature": signature})
+
+        def fail_after_approval(**kwargs):
+            kwargs["before_worker_release"](Context())
+            raise OSError("synthetic launcher-ready failure")
+
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            parent = Path(directory) / "observations"
+            parent.mkdir()
+            output = parent / "startup-failure"
+            with (
+                patch.object(RuntimeIdentity, "is_current", return_value=True),
+                patch("oikos.observation.RuntimeBoundEgressGuard", Guard),
+                patch("oikos.observation._start_mock_runtime", side_effect=fail_after_approval),
+                self.assertRaisesRegex(OSError, "synthetic launcher-ready failure"),
+            ):
+                run_public_observation(
+                    output_dir=output,
+                    run_id="startup-failure",
+                    max_requests=3,
+                    max_duration_seconds=15,
+                    app_root=Path.cwd(),
+                    python=sys.executable,
+                    bubblewrap="unused-in-test",
+                    runtime_files=(Path(sys.executable),),
+                    _controlled_responses={},
+                    _approval_provider=approve,
+                )
+
+            manifest = json.loads((output / "manifest.json").read_text())
+            self.assertEqual(manifest["status"], "INCOMPLETE")
+            self.assertEqual(manifest["termination_reason"], "WORKER_ERROR")
+
     def test_store_persists_raw_payload_provenance_and_completed_manifest(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
             parent = Path(directory) / "observations"
@@ -491,6 +669,31 @@ class ObservationBudgetTests(unittest.TestCase):
             self.assertEqual(manifest["broker_requests"], 1)
             self.assertEqual(manifest["transport_attempts"], 1)
             self.assertTrue((output / "manifest.json").is_file())
+
+    def test_store_rejects_output_path_different_from_approved_path_before_write(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            root = Path(directory)
+            actual_parent = root / "actual"
+            approved_parent = root / "approved"
+            actual_parent.mkdir()
+            approved_parent.mkdir()
+            alias = root / "alias"
+            alias.symlink_to(actual_parent, target_is_directory=True)
+            output = alias / "run-1"
+            approved_output = approved_parent / "run-1"
+
+            with self.assertRaisesRegex(ValueError, "approved output"):
+                ObservationStore(
+                    output,
+                    run_id="run-1",
+                    source="PUBLIC",
+                    policy_digest="sha256:policy",
+                    runtime_identity="sha256:runtime",
+                    expected_output_dir=approved_output,
+                )
+
+            self.assertFalse((actual_parent / "run-1").exists())
+            self.assertFalse(approved_output.exists())
 
     def test_worker_receipt_time_survives_delayed_parent_normalization(self):
         profile = ObservationProfile.initial_public_observation()

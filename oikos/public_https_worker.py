@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import re
 import ssl
 import sys
+import time
 from urllib.error import HTTPError, URLError
 from urllib.request import (
     HTTPRedirectHandler,
@@ -50,6 +52,7 @@ def main() -> int:
             "method",
             "timeout_seconds",
             "maximum_response_bytes",
+            "deadline_monotonic",
         }
         or request["host"] != "public.bitbank.cc"
         or request["method"] != "GET"
@@ -68,9 +71,16 @@ def main() -> int:
         or not isinstance(request["maximum_response_bytes"], int)
         or isinstance(request["maximum_response_bytes"], bool)
         or not 0 < request["maximum_response_bytes"] <= 1_000_000
+        or not isinstance(request["deadline_monotonic"], (int, float))
+        or isinstance(request["deadline_monotonic"], bool)
+        or not math.isfinite(request["deadline_monotonic"])
+        or request["deadline_monotonic"] < 0
     ):
         return _failure("INVALID_INPUT", "HTTPS worker request is outside fixed policy")
 
+    remaining = request["deadline_monotonic"] - time.monotonic()
+    if remaining <= 0:
+        return _failure("DEADLINE_EXCEEDED", "observation deadline reached before send")
     url = f"https://{request['host']}{request['path']}"
     context = ssl.create_default_context()
     opener = build_opener(
@@ -79,9 +89,12 @@ def main() -> int:
         _NoRedirect(),
     )
     try:
+        remaining = request["deadline_monotonic"] - time.monotonic()
+        if remaining <= 0:
+            return _failure("DEADLINE_EXCEEDED", "observation deadline reached before send")
         with opener.open(
             Request(url, method="GET", headers={"Accept": "application/json"}),
-            timeout=float(request["timeout_seconds"]),
+            timeout=min(float(request["timeout_seconds"]), remaining),
         ) as response:
             if response.geturl() != url:
                 return _failure("HTTP_REDIRECT_BLOCKED", "response URL changed")
@@ -93,6 +106,11 @@ def main() -> int:
             body = response.read(request["maximum_response_bytes"] + 1)
             if len(body) > request["maximum_response_bytes"]:
                 return _failure("RESPONSE_TOO_LARGE", "response exceeds configured limit")
+            if time.monotonic() >= request["deadline_monotonic"]:
+                return _failure(
+                    "DEADLINE_EXCEEDED",
+                    "response completed after observation deadline",
+                )
     except HTTPError as exc:
         if exc.code == 429:
             return _failure("RATE_LIMITED", "public endpoint returned HTTP 429")

@@ -302,6 +302,7 @@ class OwnerApprovalAuthority:
         if not self.identity.is_current():
             return None
         expected = f"AUTHORIZE {self.identity.digest[:16]}"
+        deadline = time.monotonic() + float(timeout_seconds)
         try:
             descriptor = os.open("/dev/tty", os.O_RDWR | os.O_NOCTTY)
         except OSError:
@@ -310,28 +311,50 @@ class OwnerApprovalAuthority:
             f"/{self.profile.pair}/{operation}"
             for operation in self.profile.operations
         )
-        with os.fdopen(descriptor, "r+", encoding="utf-8") as terminal:
-            terminal.write(
-                "Public Observation approval request\n"
-                f"Runtime: {self.identity.digest}\n"
-                f"Run ID: {self.run_id}\n"
-                f"Target: {self.profile.method} https://{self.profile.host}:"
-                f"{self.profile.port}\n"
-                f"Pair: {self.profile.pair}; operations: {', '.join(self.profile.operations)}\n"
-                f"Paths: {approved_paths}\n"
-                f"Maximum attempts: {self.profile.limits.maximum_http_attempts}\n"
-                f"Deadline seconds: {self.profile.limits.maximum_duration_seconds:g}\n"
-                f"Storage: {self.output_dir} (maximum "
-                f"{self.profile.limits.maximum_storage_bytes} bytes)\n"
-                f"Minimum free storage: {10 * 1024**3} bytes\n"
-                "No real or virtual orders and no LLM inference will run.\n"
-                f"To approve this exact runtime, type: {expected}\n> "
-            )
-            terminal.flush()
-            ready, _, _ = select.select([terminal], [], [], float(timeout_seconds))
-            if not ready:
+        prompt = (
+            "Public Observation approval request\n"
+            f"Runtime: {self.identity.digest}\n"
+            f"Run ID: {self.run_id}\n"
+            f"Target: {self.profile.method} https://{self.profile.host}:"
+            f"{self.profile.port}\n"
+            f"Pair: {self.profile.pair}; operations: {', '.join(self.profile.operations)}\n"
+            f"Paths: {approved_paths}\n"
+            f"Maximum attempts: {self.profile.limits.maximum_http_attempts}\n"
+            f"Deadline seconds: {self.profile.limits.maximum_duration_seconds:g}\n"
+            f"Storage: {self.output_dir} (maximum "
+            f"{self.profile.limits.maximum_storage_bytes} bytes)\n"
+            f"Minimum free storage: {10 * 1024**3} bytes\n"
+            "No real or virtual orders and no LLM inference will run.\n"
+            f"To approve this exact runtime, type: {expected}\n> "
+        ).encode("utf-8")
+        try:
+            written = 0
+            while written < len(prompt):
+                count = os.write(descriptor, prompt[written:])
+                if count <= 0:
+                    return None
+                written += count
+            response_bytes = bytearray()
+            while len(response_bytes) <= 256:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                ready, _, _ = select.select([descriptor], [], [], remaining)
+                if not ready:
+                    return None
+                chunk = os.read(descriptor, min(257 - len(response_bytes), 256))
+                if not chunk:
+                    return None
+                response_bytes.extend(chunk)
+                if b"\n" in chunk:
+                    break
+            if len(response_bytes) > 256 or b"\n" not in response_bytes:
                 return None
-            response = terminal.readline(257).strip()
+            response = response_bytes.decode("utf-8").strip()
+        except (OSError, UnicodeError, ValueError):
+            return None
+        finally:
+            os.close(descriptor)
         if not self.identity.is_current():
             return None
         if not hmac.compare_digest(response, expected):
@@ -349,7 +372,7 @@ class OwnerApprovalAuthority:
                 for operation in self.profile.operations
             ),
             maximum_attempts=self.profile.limits.maximum_http_attempts,
-            expires_at=time.monotonic() + self.profile.limits.maximum_duration_seconds,
+            expires_at=deadline,
             maximum_storage_bytes=self.profile.limits.maximum_storage_bytes,
             signature="",
         )
@@ -468,6 +491,7 @@ class ObservationStore:
         runtime_identity: str,
         limits: ObservationLimits | None = None,
         storage_guard: StorageGuard | None = None,
+        expected_output_dir: Path | None = None,
     ):
         _validate_store_identity(
             run_id,
@@ -477,6 +501,10 @@ class ObservationStore:
             run_id_pattern=self._RUN_ID,
         )
         self.output_dir = _resolve_observation_output_path(output_dir)
+        if expected_output_dir is not None:
+            expected_output = Path(expected_output_dir)
+            if not expected_output.is_absolute() or self.output_dir != expected_output:
+                raise ValueError("observation output does not match approved output")
         if self.output_dir.exists() or self.output_dir.is_symlink():
             raise FileExistsError("observation output already exists")
         parent = self.output_dir.parent
@@ -927,28 +955,40 @@ def run_public_observation(
             policy_digest=policy.digest,
             runtime_identity=identity.digest,
             limits=limits,
+            expected_output_dir=Path(approval.output_dir),
         )
 
+    expected_operations = tuple(
+        profile.operations[index % len(profile.operations)]
+        for index in range(max_requests)
+    )
     with tempfile.TemporaryDirectory(prefix="oikos-observe-runtime-") as temp_dir:
-        context = _start_mock_runtime(
-            root=Path(temp_dir),
-            app_root=app_root,
-            python=python,
-            bubblewrap=bubblewrap,
-            runtime_files=runtime_files,
-            policy=policy,
-            transport=transport,
-            max_requests=max_requests,
-            limits=limits,
-            startup_deadline=startup_deadline,
-            worker_source="PUBLIC",
-            before_worker_release=authorize_runtime,
-        )
+        try:
+            context = _start_mock_runtime(
+                root=Path(temp_dir),
+                app_root=app_root,
+                python=python,
+                bubblewrap=bubblewrap,
+                runtime_files=runtime_files,
+                policy=policy,
+                transport=transport,
+                max_requests=max_requests,
+                limits=limits,
+                startup_deadline=startup_deadline,
+                worker_source="PUBLIC",
+                before_worker_release=authorize_runtime,
+            )
+        except BaseException as exc:
+            _finish_incomplete_after_error(
+                store_holder[0],
+                attempts=budget.attempts,
+                broker_requests=0,
+                transport_attempts=getattr(transport, "calls", 0),
+                expected_operations=expected_operations,
+                cause=exc,
+            )
+            raise
         store = store_holder[0]
-        expected_operations = tuple(
-            profile.operations[index % len(profile.operations)]
-            for index in range(max_requests)
-        )
         try:
             stdout, stderr, reason = _collect_mock_worker_output(
                 context.worker,

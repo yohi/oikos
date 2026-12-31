@@ -191,6 +191,13 @@ class HTTPSPublicTransport:
         timeout_seconds: float,
         max_response_bytes: int,
     ) -> Result[bytes]:
+        deadline = (
+            self.budget.deadline
+            if self.budget is not None
+            else time.monotonic() + timeout_seconds
+        )
+        if time.monotonic() >= deadline:
+            return Result(None, "DEADLINE_EXCEEDED", "observation deadline reached")
         process = self._start_network_process(
             request,
             timeout_seconds=timeout_seconds,
@@ -209,13 +216,13 @@ class HTTPSPublicTransport:
                 "method": request.method,
                 "timeout_seconds": timeout_seconds,
                 "maximum_response_bytes": max_response_bytes,
+                "deadline_monotonic": deadline,
             },
             sort_keys=True,
             separators=(",", ":"),
         ).encode("utf-8")
         try:
-            if (self.budget is not None
-                    and time.monotonic() >= self.budget.deadline):
+            if time.monotonic() >= deadline:
                 self.stop_active(grace_seconds=0.05, force_seconds=1.0)
                 return Result(None, "DEADLINE_EXCEEDED", "observation deadline reached")
             if (self.boundary is None
