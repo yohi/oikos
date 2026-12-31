@@ -37,6 +37,7 @@ python3 -m oikos backtest \
 - Frozen Dataset出力と、経済結果が一致するREPLAY。
 - 固定された公開Request対応表と公式Response Schemaの正規化。独立Egress証明と完全な取引Ruleがない場合、公開Transportは無効です。
 - 制限付きLength-Framed Unix Socket Brokerと有限回数のBubblewrap Mock E2E。実市場を有効化するCLIはありません。
+- 隔離Workerによる有限回数のMock Observation、Raw Payloadの出所情報、Digest付きManifest。実市場Observationは引き続き無効です。
 
 ## 動作概要
 
@@ -54,7 +55,7 @@ python3 -m oikos backtest \
 
 ## 開発状況
 
-Phase H Historical MVP、Phase PのMock Forward E2E、Bubblewrap隔離下のLocal Mock E2Eを、合成データでオフライン実行できます。bitbank公式公開Schemaを固定していますが、完全なRuntime通信境界の証明、現行取引Rule、Human Ownerの明示承認が未取得のため、実際の公開通信は無効です。AI Strategistと実市場評価は未実装です。
+Phase H Historical MVP、Phase PのMock Forward E2E、Bubblewrap隔離下のMock ForwardおよびMock Observation E2Eをオフライン実行できます。`observe` Commandは`--mock`が必須です。Runtime通信境界の証明とHuman Ownerの明示承認が未取得のため、実市場通信は無効です。Public Paperには現行取引Ruleの確認も必要です。AI Strategistと実市場評価は未実装です。
 
 ## ライセンス
 

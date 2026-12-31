@@ -97,10 +97,12 @@ uses a private Unix socket. Its current HTTPS transport has no egress guard, so
 it returns `PAPER_BLOCKED` before opening a network socket. The `paper` command
 also remains blocked and does not create or open its requested database.
 
-The full test suite includes two host integration checks when Bubblewrap is
+The full test suite includes host integration checks when Bubblewrap is
 available: a local TCP/IPv6/UDP listener check plus the dedicated Unix socket,
-and a finite Mock Forward run inside Bubblewrap followed by Frozen Dataset
-export and REPLAY. These use local test transports only:
+a finite Mock Forward run inside Bubblewrap followed by Frozen Dataset export
+and REPLAY, and a finite Mock Observation run through the real Bubblewrap
+worker, Unix-socket Broker, adapter, storage, and Manifest. These use local
+test transports only:
 
 ```bash
 python3 -m unittest discover -s tests -p test_activation.py -v
@@ -119,6 +121,35 @@ a hard quota for logs or exported datasets; dataset input/output retains its
 existing 4 MiB limit. A guard failure attempts a durable data halt. If that
 SQLite write fails, the process reports the failure and must not be restarted
 automatically or resumed without reconciliation.
+
+## Bounded Mock Observation
+
+The CLI supports only an explicitly offline Mock run. It does not make public
+HTTPS requests:
+
+```bash
+mkdir -m 700 observations
+python3 -m oikos observe \
+  --mock \
+  --run-id mock-observation-example \
+  --output-dir observations/mock-observation-example \
+  --max-requests 3 \
+  --max-duration-seconds 15
+```
+
+The output directory must not already exist, and its parent must already exist.
+The command runs a fixed worker inside Bubblewrap, sends only allowlisted
+operations through the local Unix-socket Broker, and writes raw payloads,
+normalized data, provenance, and a digest-bearing Manifest. `--max-requests`
+is capped at 10 and duration at 120 seconds. Without `--mock`, the command
+fails closed before creating output. A Mock run is not public-network approval
+or evidence of current exchange rules.
+
+Each saved row binds the Broker's UTC receipt time and operation to the raw
+payload digest, and records ingestion time separately. The Manifest is complete
+only when the configured attempt budget, Broker and transport counts, operation
+order, and payload receipts agree. Startup and worker shutdown are bounded; a
+failed terminal Manifest write is reported rather than treated as completion.
 
 Current exchange fees, quantity/price increments, minimum and maximum order
 sizes, and effective dates remain UNKNOWN. The official candle timestamp
