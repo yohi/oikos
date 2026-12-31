@@ -804,7 +804,7 @@ def _handle_observation_failure(
         context.close()
     except BaseException as exc:
         failures.append(("cleanup", exc))
-    if not failures and store is not None and not store._terminal_written:
+    if store is not None and not store._terminal_written:
         try:
             _finish_incomplete_after_error(
                 store,
@@ -896,8 +896,6 @@ class _MockRuntimeContext:
 
     def close(self) -> None:
         if self.closed:
-            if self.cleanup_error is not None:
-                raise self.cleanup_error
             return
         cleanup_errors = []
         try:

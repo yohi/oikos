@@ -876,34 +876,39 @@ class ObservationBudgetTests(unittest.TestCase):
 
         self.assertTrue(context.closed)
 
-    def test_keyboard_interrupt_cleanup_failure_skips_terminal_manifest(self):
-        class Store:
-            _terminal_written = False
-            finish_called = False
-
-            def record_failure(self, operation):
-                pass
-
-            def finish(self, **kwargs):
-                self.finish_called = True
-
+    def test_keyboard_interrupt_cleanup_failure_still_writes_terminal_manifest(self):
         class Context:
+            server = type("Server", (), {"requests": 0})()
+
             def close(self):
                 raise OSError("cleanup failed")
 
-        store = Store()
-        with self.assertRaisesRegex(RuntimeError, "cleanup"):
-            _handle_observation_failure(
-                store,
-                Context(),
-                budget=type("Budget", (), {"attempts": 0})(),
-                transport=type("Transport", (), {"calls": 0})(),
-                expected_operations=("ticker",),
-                cause=KeyboardInterrupt(),
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            output = Path(directory) / "run-1"
+            store = ObservationStore(
+                output,
+                run_id="run-1",
+                source="MOCK",
+                policy_digest="sha256:policy",
+                runtime_identity="sha256:runtime",
+                limits=ObservationLimits(maximum_http_attempts=1),
             )
-        self.assertFalse(store.finish_called)
+            with self.assertRaisesRegex(
+                RuntimeError, "OBSERVATION_FAILURE_UNRESOLVED"
+            ):
+                _handle_observation_failure(
+                    store,
+                    Context(),
+                    budget=type("Budget", (), {"attempts": 0})(),
+                    transport=type("Transport", (), {"calls": 0})(),
+                    expected_operations=("ticker",),
+                    cause=KeyboardInterrupt(),
+                )
 
-    def test_close_failure_on_normal_path_skips_terminal_manifest(self):
+            manifest = json.loads((output / "manifest.json").read_text())
+            self.assertEqual(manifest["status"], "INCOMPLETE")
+
+    def test_repeated_close_after_failure_is_idempotent_and_finishes_manifest(self):
         class Store:
             _terminal_written = False
             finish_called = False
@@ -939,17 +944,16 @@ class ObservationBudgetTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "runtime cleanup failed"):
                 context.close()
 
-            with self.assertRaisesRegex(RuntimeError, "OBSERVATION_FAILURE_UNRESOLVED"):
-                _handle_observation_failure(
-                    store,
-                    context,
-                    budget=type("Budget", (), {"attempts": 1})(),
-                    transport=type("Transport", (), {"calls": 1})(),
-                    expected_operations=("ticker",),
-                    cause=RuntimeError("normal-path cleanup failed"),
-                )
+            _handle_observation_failure(
+                store,
+                context,
+                budget=type("Budget", (), {"attempts": 1})(),
+                transport=type("Transport", (), {"calls": 1})(),
+                expected_operations=("ticker",),
+                cause=RuntimeError("normal-path cleanup failed"),
+            )
 
-        self.assertFalse(store.finish_called)
+        self.assertTrue(store.finish_called)
 
     def test_worker_nonzero_exit_is_not_budget_exhaustion(self):
         class FailedWorker:
