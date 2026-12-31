@@ -16,7 +16,7 @@ import subprocess
 import sysconfig
 import time
 from datetime import datetime, timedelta, timezone
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from oikos.activation import (
     MAX_RESPONSE_BYTES,
@@ -1103,6 +1103,69 @@ class ActivationProtocolTests(unittest.TestCase):
         broker.serve_requests(1)
 
         self.assertEqual(calls, ["accept", "accept"])
+
+    def test_broker_serving_exits_cleanly_when_listener_closes(self):
+        broker = BrokerServer(
+            Path("unused.sock"),
+            PublicPolicy(),
+            object(),
+            allowed_uid=os.getuid(),
+            max_requests=1,
+        )
+        broker._listener = object()
+        calls = []
+
+        def serve_one():
+            if broker._listener is None:
+                raise RuntimeError("broker is not open")
+            calls.append("serve")
+            broker._listener = None
+
+        broker.serve_one = serve_one
+        broker.serve_requests(1)
+
+        self.assertEqual(calls, ["serve"])
+
+    def test_runtime_probe_factory_failures_reply_with_runtime_invalid(self):
+        class TestConnection:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def settimeout(self, _timeout):
+                pass
+
+            def getsockopt(self, *_args):
+                import struct
+
+                return struct.pack("3i", os.getpid(), os.getuid(), os.getgid())
+
+        probe = b'{"id":"probe-1","type":"RUNTIME_PROBE"}'
+        for error in (OSError("failed"), ValueError("failed"),
+                      RuntimeError("failed"), TypeError("failed")):
+            with self.subTest(error=type(error).__name__):
+                connection = TestConnection()
+                broker = BrokerServer(
+                    Path("unused.sock"),
+                    PublicPolicy(),
+                    object(),
+                    allowed_uid=os.getuid(),
+                    runtime_identity_factory=Mock(side_effect=error),
+                    allow_runtime_probe=True,
+                )
+                broker._listener = Mock()
+                broker._listener.accept.return_value = (connection, None)
+
+                with (
+                    patch("oikos.activation._receive_frame", return_value=probe),
+                    patch.object(broker, "_reply") as reply,
+                ):
+                    broker.serve_one()
+
+                reply.assert_called_once()
+                self.assertEqual(reply.call_args.args[3], "RUNTIME_INVALID")
 
     def test_broker_rejects_runtime_identity_not_matching_live_peer(self):
         from oikos.observation import RuntimeIdentity

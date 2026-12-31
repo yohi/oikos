@@ -809,7 +809,14 @@ class BrokerServer:
                             and isinstance(probe.get("id"), str)):
                         request_id = probe["id"]
                         if self.runtime_identity is None and self.runtime_identity_factory is not None:
-                            self.runtime_identity = self.runtime_identity_factory(peer_pid)
+                            try:
+                                self.runtime_identity = self.runtime_identity_factory(peer_pid)
+                            except (OSError, ValueError, RuntimeError, TypeError):
+                                self._reply(
+                                    connection, request_id, False, "RUNTIME_INVALID", None,
+                                    "runtime identity could not be established",
+                                )
+                                return
                         if (self.runtime_identity is None
                                 or peer_pid != self.runtime_identity.sandbox_pid
                                 or not self.runtime_identity.is_current()):
@@ -898,7 +905,7 @@ class BrokerServer:
             raise ValueError("serve count is outside configured request limit")
         if self._listener is None:
             raise RuntimeError("broker is not open")
-        while self.received_requests < count:
+        while self._listener is not None and self.received_requests < count:
             try:
                 self.serve_one()
             except socket.timeout:

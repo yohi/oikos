@@ -372,7 +372,9 @@ class OwnerApprovalAuthority:
                 for operation in self.profile.operations
             ),
             maximum_attempts=self.profile.limits.maximum_http_attempts,
-            expires_at=deadline,
+            expires_at=(
+                time.monotonic() + self.profile.limits.maximum_duration_seconds
+            ),
             maximum_storage_bytes=self.profile.limits.maximum_storage_bytes,
             signature="",
         )

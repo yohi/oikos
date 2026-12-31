@@ -251,7 +251,10 @@ class ObservationBudgetTests(unittest.TestCase):
             patch("oikos.observation.select.select", return_value=([41], [], []))
                 as wait_for_input,
             patch.object(RuntimeIdentity, "is_current", return_value=True),
-            patch("oikos.observation.time.monotonic", return_value=123.0),
+            patch(
+                "oikos.observation.time.monotonic",
+                side_effect=(123.0, 125.0, 125.0),
+            ),
         ):
             approval = authority.confirm_from_terminal(timeout_seconds=7.0)
 
@@ -261,8 +264,8 @@ class ObservationBudgetTests(unittest.TestCase):
             approval.output_dir,
             str(Path("observations/public-run-1").resolve()),
         )
-        self.assertEqual(approval.expires_at, 130.0)
-        wait_for_input.assert_called_once_with([41], [], [], 7.0)
+        self.assertEqual(approval.expires_at, 245.0)
+        wait_for_input.assert_called_once_with([41], [], [], 5.0)
         self.assertEqual(read_terminal.call_args.args, (41, 256))
         prompt = b"".join(call.args[1] for call in write_terminal.mock_calls).decode()
         self.assertIn("/btc_jpy/ticker", prompt)
@@ -270,6 +273,38 @@ class ObservationBudgetTests(unittest.TestCase):
         self.assertIn("/btc_jpy/circuit_break_info", prompt)
         self.assertIn("10737418240", prompt)
         self.assertTrue(authority.verifies(approval))
+
+    def test_owner_approval_lifetime_is_capped_by_profile_duration(self):
+        profile = ObservationProfile.initial_public_observation()
+        identity = self._unavailable_runtime_identity()
+        authority = OwnerApprovalAuthority(
+            identity,
+            profile,
+            run_id="public-run-1",
+            output_dir=Path("observations/public-run-1"),
+        )
+        with (
+            patch("oikos.observation.os.open", return_value=41),
+            patch("oikos.observation.os.write", return_value=1_000),
+            patch(
+                "oikos.observation.os.read",
+                return_value=f"AUTHORIZE {identity.digest[:16]}\n".encode(),
+            ),
+            patch("oikos.observation.os.close"),
+            patch("oikos.observation.select.select", return_value=([41], [], [])),
+            patch.object(RuntimeIdentity, "is_current", return_value=True),
+            patch(
+                "oikos.observation.time.monotonic",
+                side_effect=(100.0, 101.0, 101.0),
+            ),
+        ):
+            approval = authority.confirm_from_terminal(timeout_seconds=240.0)
+
+        self.assertIsNotNone(approval)
+        self.assertEqual(
+            approval.expires_at,
+            101.0 + profile.limits.maximum_duration_seconds,
+        )
 
     def test_owner_approval_timeout_fails_closed_without_reading_tty(self):
         profile = ObservationProfile.initial_public_observation()
