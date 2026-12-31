@@ -90,6 +90,12 @@ class ObservationBudgetTests(unittest.TestCase):
         self.assertEqual(budget.begin_attempt(now=110.0).code, "DEADLINE_EXCEEDED")
         self.assertEqual(budget.attempts, 1)
 
+    def test_budget_rejects_non_finite_start_time(self):
+        for started_at in (float("nan"), float("inf"), float("-inf")):
+            with self.subTest(started_at=started_at):
+                with self.assertRaisesRegex(ValueError, "start time"):
+                    ObservationBudget(ObservationLimits(), started_at=started_at)
+
     def test_initial_profile_has_only_three_approved_operations(self):
         profile = ObservationProfile.initial_public_observation()
 

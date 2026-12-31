@@ -80,11 +80,18 @@ class ObservationBudget:
     """A monotonic, finite HTTP-attempt budget shared by a runtime."""
 
     def __init__(self, limits: ObservationLimits, *, started_at: float):
-        if (isinstance(started_at, bool) or not isinstance(started_at, (int, float))
-                or started_at < 0):
+        if isinstance(started_at, bool) or not isinstance(started_at, (int, float)):
+            raise ValueError("start time must be a nonnegative monotonic value")
+        try:
+            start_time = float(started_at)
+        except (OverflowError, ValueError) as exc:
+            raise ValueError(
+                "start time must be a nonnegative monotonic value"
+            ) from exc
+        if not math.isfinite(start_time) or start_time < 0:
             raise ValueError("start time must be a nonnegative monotonic value")
         self.limits = limits
-        self.started_at = float(started_at)
+        self.started_at = start_time
         self.attempts = 0
         self._last_attempt_at: float | None = None
 

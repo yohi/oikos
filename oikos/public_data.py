@@ -113,7 +113,7 @@ class HTTPSPublicTransport:
                     return Result(None, "HTTP_REDIRECT_BLOCKED", "redirects are not permitted")
                 return Result(None, "HTTP_ERROR", f"public endpoint returned HTTP {exc.code}")
             except (TimeoutError, URLError, OSError, ValueError) as exc:
-                if attempt == 1:
+                if attempt == attempts - 1:
                     return Result(None, "TIMEOUT" if isinstance(exc, TimeoutError) else "UNAVAILABLE",
                                   type(exc).__name__)
         return Result(None, "UNAVAILABLE", "bounded public request attempts exhausted")

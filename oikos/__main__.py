@@ -90,10 +90,14 @@ def _scope_cli_paths(args: argparse.Namespace) -> None:
         setattr(args, name, resolved)
     output_dir = getattr(args, "output_dir", None)
     if output_dir is not None:
-        candidate = output_dir.absolute()
-        resolved = candidate.parent.resolve() / candidate.name
+        try:
+            resolved = output_dir.resolve()
+        except (OSError, RuntimeError) as exc:
+            raise ValueError("--output-dir path cannot be resolved") from exc
         if not resolved.is_relative_to(root):
             raise ValueError("--output-dir must stay within the current working directory")
+        if output_dir.is_symlink():
+            raise ValueError("--output-dir must not be a symlink")
         setattr(args, "output_dir", resolved)
 
 

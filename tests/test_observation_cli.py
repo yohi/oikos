@@ -1,3 +1,4 @@
+import argparse
 import io
 import os
 from pathlib import Path
@@ -5,10 +6,48 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from oikos.__main__ import main
+from oikos.__main__ import _scope_cli_paths, main
 
 
 class ObservationCliTests(unittest.TestCase):
+    def test_scope_cli_paths_rejects_output_parent_traversal(self):
+        for output_dir in (Path(".."), Path("sub/../..")):
+            with self.subTest(output_dir=output_dir):
+                args = argparse.Namespace(
+                    data=None,
+                    policy=None,
+                    db=None,
+                    output_dir=output_dir,
+                )
+
+                with self.assertRaisesRegex(ValueError, "--output-dir"):
+                    _scope_cli_paths(args)
+
+    def test_scope_cli_paths_rejects_output_symlink_outside_working_directory(self):
+        with (
+            tempfile.TemporaryDirectory() as outside,
+            tempfile.TemporaryDirectory(dir=Path.cwd()) as inside,
+        ):
+            link = Path(inside) / "outside-link"
+            link.symlink_to(outside, target_is_directory=True)
+            inside_link = Path(inside) / "inside-link"
+            inside_link.symlink_to(
+                Path(inside) / "future-output",
+                target_is_directory=True,
+            )
+
+            for output_dir in (link, inside_link):
+                with self.subTest(output_dir=output_dir):
+                    args = argparse.Namespace(
+                        data=None,
+                        policy=None,
+                        db=None,
+                        output_dir=output_dir,
+                    )
+
+                    with self.assertRaisesRegex(ValueError, "--output-dir"):
+                        _scope_cli_paths(args)
+
     def test_observe_without_explicit_mock_source_fails_before_creating_output(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
             root = Path(directory)

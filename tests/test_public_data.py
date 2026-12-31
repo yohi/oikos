@@ -115,6 +115,41 @@ class PublicPolicyTests(unittest.TestCase):
         self.assertEqual(opener.calls, 1)
         self.assertEqual(budget.attempts, 1)
 
+    def test_budgeted_transport_preserves_last_attempt_exception_reason(self):
+        class EnabledPolicy(PublicPolicy):
+            boundary_verified = True
+
+        class Guard:
+            def allow_https(self, method, host, path):
+                return True
+
+        for error, expected_code in (
+            (TimeoutError("local timeout"), "TIMEOUT"),
+            (OSError("local socket failure"), "UNAVAILABLE"),
+        ):
+            with self.subTest(error=type(error).__name__):
+                class FailingOpener:
+                    def open(self, *args, **kwargs):
+                        raise error
+
+                limits = ObservationLimits(maximum_http_attempts=1)
+                budget = ObservationBudget(limits, started_at=10.0)
+                policy = EnabledPolicy()
+                transport = HTTPSPublicTransport(policy, Guard(), budget=budget)
+                transport._opener = FailingOpener()
+                request = policy.resolve(PublicRequest("ticker", "btc_jpy")).value
+
+                with patch("oikos.public_data.time.monotonic", return_value=10.0):
+                    result = transport.get(
+                        request,
+                        timeout_seconds=2,
+                        max_response_bytes=1024,
+                    )
+
+                self.assertEqual(result.code, expected_code)
+                self.assertEqual(result.reason, type(error).__name__)
+                self.assertEqual(budget.attempts, 1)
+
     def test_unvalidated_cli_artifact_and_boundary_stay_disabled(self):
         policy = PublicPolicy()
         self.assertTrue(policy.artifact_verified)
