@@ -1128,6 +1128,7 @@ def run_public_observation(
                 context.worker,
                 started_at=started_at,
                 maximum_duration_seconds=limits.maximum_duration_seconds,
+                absolute_deadline=budget.deadline,
                 stop_active_transport=lambda: _stop_active_transport(transport),
                 runtime_is_current=lambda: (
                     context.identity is not None and context.identity.is_current()
@@ -1594,12 +1595,15 @@ def _collect_mock_worker_output(
     *,
     started_at: float,
     maximum_duration_seconds: float,
+    absolute_deadline: float | None = None,
     stop_active_transport=None,
     runtime_is_current=None,
 ):
     import subprocess
 
     deadline = started_at + maximum_duration_seconds
+    if absolute_deadline is not None:
+        deadline = min(deadline, absolute_deadline)
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:

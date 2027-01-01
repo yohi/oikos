@@ -11,6 +11,30 @@ from oikos.__main__ import main
 
 
 class CollectionCliTests(unittest.TestCase):
+    def test_collect_public_invalid_output_directory_returns_invalid_input(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
+            root = Path(temporary)
+            stderr = io.StringIO()
+            original = Path.cwd()
+            os.chdir(root)
+            try:
+                with patch("sys.stderr", stderr):
+                    result = main([
+                        "collect",
+                        "--public",
+                        "--session-id", "invalid-output",
+                        "--output-dir", ".",
+                        "--max-duration-seconds", "3600",
+                        "--max-runs", "60",
+                        "--max-requests", "180",
+                    ])
+            finally:
+                os.chdir(original)
+
+            self.assertEqual(result, 2)
+            error = json.loads(stderr.getvalue())
+            self.assertEqual(error["error"], "INVALID_INPUT")
+
     def test_incomplete_session_manifest_uses_incomplete_exit_status(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
             root = Path(temporary)
