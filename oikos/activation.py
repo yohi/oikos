@@ -911,6 +911,10 @@ class BrokerServer:
             except socket.timeout:
                 if self._listener is None:
                     return
+            except RuntimeError:
+                if self._listener is None:
+                    return
+                raise
 
     @staticmethod
     def _reply(connection, request_id, ok, code, body, reason, receipt=None) -> None:

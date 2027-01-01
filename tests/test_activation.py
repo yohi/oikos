@@ -1126,6 +1126,23 @@ class ActivationProtocolTests(unittest.TestCase):
 
         self.assertEqual(calls, ["serve"])
 
+    def test_broker_serving_exits_cleanly_if_listener_closes_before_serve_one(self):
+        broker = BrokerServer(
+            Path("unused.sock"),
+            PublicPolicy(),
+            object(),
+            allowed_uid=os.getuid(),
+            max_requests=1,
+        )
+        broker._listener = object()
+
+        def serve_one():
+            broker._listener = None
+            raise RuntimeError("broker is not open")
+
+        broker.serve_one = serve_one
+        broker.serve_requests(1)
+
     def test_runtime_probe_factory_failures_reply_with_runtime_invalid(self):
         class TestConnection:
             def __enter__(self):
