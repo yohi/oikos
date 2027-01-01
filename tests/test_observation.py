@@ -1334,7 +1334,7 @@ class ObservationBudgetTests(unittest.TestCase):
         stop.assert_called_once()
         self.assertEqual(events, ["worker", "broker-thread"])
 
-    def test_accepted_worker_row_is_saved_even_after_persistence_deadline(self):
+    def test_accepted_worker_row_is_saved_without_deadline_gate(self):
         profile = ObservationProfile.initial_public_observation()
         policy = PublicPolicy()
         from tests.observation_test_support import ticker_payload_bytes
@@ -1360,23 +1360,21 @@ class ObservationBudgetTests(unittest.TestCase):
                 limits=ObservationLimits(maximum_http_attempts=1),
                 storage_guard=StorageGuard(StorageLimits(minimum_available_bytes=1)),
             )
-            with patch("oikos.observation.time.monotonic", return_value=20.0):
-                _store_worker_row(
-                    row,
-                    store=store,
-                    profile=profile,
-                    policy=policy,
-                    expected_receipt=BrokerReceipt(
-                        "ticker",
-                        received_at,
-                        hashlib.sha256(raw).hexdigest(),
-                    ),
-                    base64_module=base64,
-                    normalize=normalize,
-                    no_duplicate_keys=_no_duplicate_keys,
-                    source="PUBLIC",
-                    deadline=19.0,
-                )
+            _store_worker_row(
+                row,
+                store=store,
+                profile=profile,
+                policy=policy,
+                expected_receipt=BrokerReceipt(
+                    "ticker",
+                    received_at,
+                    hashlib.sha256(raw).hexdigest(),
+                ),
+                base64_module=base64,
+                normalize=normalize,
+                no_duplicate_keys=_no_duplicate_keys,
+                source="PUBLIC",
+            )
             manifest = store.finish(
                 reason="DEADLINE_EXCEEDED",
                 attempts=1,

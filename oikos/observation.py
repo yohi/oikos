@@ -1011,7 +1011,6 @@ def run_public_observation(
                 normalize=normalize,
                 no_duplicate_keys=_no_duplicate_keys,
                 source="PUBLIC",
-                deadline=budget.deadline,
             )
             if context.server_errors:
                 reason = "BROKER_ERROR"
@@ -1527,7 +1526,6 @@ def _store_worker_rows(
     normalize,
     no_duplicate_keys,
     source: str = "MOCK",
-    deadline: float | None = None,
 ) -> None:
     lines = stdout.splitlines()
     for index, line in enumerate(lines):
@@ -1549,7 +1547,6 @@ def _store_worker_rows(
             normalize=normalize,
             no_duplicate_keys=no_duplicate_keys,
             source=source,
-            deadline=deadline,
         )
     if len(lines) != len(expected_receipts):
         for receipt in expected_receipts[len(lines):]:
@@ -1567,7 +1564,6 @@ def _store_worker_row(
     normalize,
     no_duplicate_keys,
     source: str = "MOCK",
-    deadline: float | None = None,
 ) -> None:
     if not isinstance(row, dict):
         store.record_failure("unknown")
