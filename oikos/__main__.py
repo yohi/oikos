@@ -244,17 +244,20 @@ def _run_collection(args: argparse.Namespace) -> int:
             ).encode("utf-8")
         ).hexdigest()
         session_deadline = time.monotonic() + limits.maximum_session_duration_seconds
-        approval_authority = CollectionOwnerApprovalAuthority(
-            session_id=args.session_id,
-            source=source,
-            profile_digest=profile_digest,
-            output_dir=args.output_dir,
-            expires_at=session_deadline,
-            maximum_runs=limits.maximum_observation_runs,
-            maximum_total_attempts=limits.maximum_total_http_attempts,
-            maximum_storage_bytes=limits.maximum_storage_bytes,
-            policy_identity=policy_identity,
-        )
+        try:
+            approval_authority = CollectionOwnerApprovalAuthority(
+                session_id=args.session_id,
+                source=source,
+                profile_digest=profile_digest,
+                output_dir=args.output_dir,
+                expires_at=session_deadline,
+                maximum_runs=limits.maximum_observation_runs,
+                maximum_total_attempts=limits.maximum_total_http_attempts,
+                maximum_storage_bytes=limits.maximum_storage_bytes,
+                policy_identity=policy_identity,
+            )
+        except ValueError as exc:
+            return _error("INVALID_INPUT", str(exc))
         approval = approval_authority.confirm_from_terminal()
         if approval is None:
             return _error(

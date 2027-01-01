@@ -18,6 +18,16 @@ from pathlib import Path
 from typing import Callable
 
 
+_MARKET_OPERATIONS = frozenset({"ticker", "depth", "circuit_break_info"})
+_OPERATION_LABEL = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
+
+
+def _classify_operation(operation: object) -> str | None:
+    if not isinstance(operation, str) or not _OPERATION_LABEL.fullmatch(operation):
+        return None
+    return "market" if operation in _MARKET_OPERATIONS else "failure"
+
+
 @dataclass(frozen=True)
 class SessionApproval:
     session_id: str
@@ -420,7 +430,11 @@ class CollectionSession:
         return manifest
 
     def _verified_run_manifest(
-        self, run_dir: Path, result: dict, run_id: str, expected_attempts: int
+        self,
+        run_dir: Path,
+        result: dict | None,
+        run_id: str,
+        expected_attempts: int,
     ) -> dict | None:
         path = run_dir / "manifest.json"
         try:
@@ -429,8 +443,9 @@ class CollectionSession:
             return None
         if not isinstance(disk_manifest, dict):
             return None
-        reported = result.get("manifest")
-        if (not isinstance(reported, dict) or reported != disk_manifest
+        reported = result.get("manifest") if isinstance(result, dict) else None
+        if ((result is not None
+                and (not isinstance(reported, dict) or reported != disk_manifest))
                 or disk_manifest.get("run_id") != run_id
                 or disk_manifest.get("source") != self.source):
             return None
@@ -452,7 +467,7 @@ class CollectionSession:
         operation_counts = disk_manifest.get("operation_counts")
         if (not isinstance(operation_counts, dict)
                 or any(
-                    operation not in {"ticker", "depth", "circuit_break_info"}
+                    _classify_operation(operation) is None
                     or not isinstance(count, int)
                     or isinstance(count, bool)
                     or count < 0
@@ -568,6 +583,38 @@ class CollectionSession:
                 reason = "SESSION_MANIFEST_WRITE_FAILED"
                 raise
 
+        def record_missed_intervals(
+            scheduled_start: float, observed_at: float
+        ) -> None:
+            latest_eligible_start = deadline - 60
+            schedulable_until = min(observed_at, latest_eligible_start)
+            elapsed_intervals = 0
+            if schedulable_until >= scheduled_start:
+                elapsed_intervals = (
+                    int(
+                        (schedulable_until - scheduled_start)
+                        // self.limits.collection_interval_seconds
+                    )
+                    + 1
+                )
+            available_followup_runs = max(
+                0,
+                min(
+                    self.limits.maximum_observation_runs - manifest["started_runs"],
+                    (
+                        self.limits.maximum_total_http_attempts
+                        - manifest["http_attempts"]
+                        - reserved_total
+                        + self.limits.maximum_attempts_per_run
+                        - 1
+                    )
+                    // self.limits.maximum_attempts_per_run,
+                ),
+            )
+            missed = min(elapsed_intervals, available_followup_runs)
+            manifest["missed_intervals"] += missed
+            manifest["missing_runs"] += missed
+
         try:
             persist_manifest()
             while manifest["started_runs"] < self.limits.maximum_observation_runs:
@@ -586,6 +633,11 @@ class CollectionSession:
                 if manifest["started_runs"] and now < next_start:
                     self.wait(min(next_start - now, deadline - now))
                     now = self.monotonic()
+                    if now > next_start:
+                        record_missed_intervals(next_start, now)
+                        next_start = now + self.limits.collection_interval_seconds
+                        persist_manifest()
+                        continue
                     if now >= deadline:
                         reason, status = "DEADLINE_EXCEEDED", "INCOMPLETE"
                         break
@@ -692,11 +744,58 @@ class CollectionSession:
                     result = self.run_one(**run_kwargs)
                 except BaseException:
                     manifest["failed_runs"] += 1
-                    manifest["missing_runs"] += 1
                     manifest["http_attempts"] += run_attempts
                     reserved_total -= run_attempts
                     manifest["reserved_http_attempts"] = reserved_total
                     reason, status = "RUN_FAILED", "INCOMPLETE"
+                    run_manifest_path = run_dir / "manifest.json"
+                    try:
+                        run_manifest = self._verified_run_manifest(
+                            run_dir, None, run_id, run_attempts
+                        )
+                        if run_manifest is None or not run_manifest_path.is_file():
+                            raise ValueError("terminal run manifest is unavailable")
+                        run_record = {
+                            "run_id": run_id,
+                            "status": run_manifest.get("status"),
+                            "attempts": run_manifest["attempts"],
+                            "broker_requests": run_manifest["broker_requests"],
+                            "transport_attempts": run_manifest["transport_attempts"],
+                            "saved_count": run_manifest["saved_count"],
+                            "failed_count": run_manifest["failed_count"],
+                            "failure_reason": run_manifest.get(
+                                "termination_reason"
+                            ),
+                            "runtime_identity": run_manifest.get("runtime_identity"),
+                            "worker_returncode": None,
+                            "manifest_path": str(
+                                run_manifest_path.relative_to(self.output_dir)
+                            ),
+                            "manifest_sha256": hashlib.sha256(
+                                run_manifest_path.read_bytes()
+                            ).hexdigest(),
+                            "storage_bytes": self._tree_size(run_dir),
+                        }
+                        storage_bytes = self._tree_size(self.output_dir)
+                    except BaseException:
+                        manifest["missing_runs"] += 1
+                    else:
+                        manifest["broker_requests"] += run_manifest["broker_requests"]
+                        manifest["transport_attempts"] += run_manifest[
+                            "transport_attempts"
+                        ]
+                        manifest["saved_count"] += run_manifest["saved_count"]
+                        manifest["failed_observation_count"] += run_manifest[
+                            "failed_count"
+                        ]
+                        for operation, count in run_manifest[
+                            "operation_counts"
+                        ].items():
+                            manifest["operation_counts"][operation] = (
+                                manifest["operation_counts"].get(operation, 0) + count
+                            )
+                        manifest["storage_bytes"] = storage_bytes
+                        manifest["runs"].append(run_record)
                     raise
                 run_manifest_path = run_dir / "manifest.json"
                 run_manifest = self._verified_run_manifest(
@@ -766,7 +865,7 @@ class CollectionSession:
                     reason, status = "RUN_MANIFEST_INVALID", "INCOMPLETE"
                 else:
                     for operation, count in operation_counts.items():
-                        if (operation not in {"ticker", "depth", "circuit_break_info"}
+                        if (_classify_operation(operation) is None
                                 or not isinstance(count, int)
                                 or isinstance(count, bool) or count < 0):
                             reason, status = "RUN_MANIFEST_INVALID", "INCOMPLETE"
@@ -784,39 +883,7 @@ class CollectionSession:
                     run_started_at + self.limits.collection_interval_seconds
                 )
                 if run_ended_at > scheduled_next:
-                    latest_eligible_start = deadline - 60
-                    schedulable_until = min(
-                        run_ended_at, latest_eligible_start
-                    )
-                    elapsed_intervals = 0
-                    if schedulable_until >= scheduled_next:
-                        elapsed_intervals = (
-                            int(
-                                (schedulable_until - scheduled_next)
-                                // self.limits.collection_interval_seconds
-                            )
-                            + 1
-                        )
-                    available_followup_runs = max(
-                        0,
-                        min(
-                            self.limits.maximum_observation_runs
-                            - manifest["started_runs"],
-                            (
-                                self.limits.maximum_total_http_attempts
-                                - manifest["http_attempts"]
-                                - reserved_total
-                                + self.limits.maximum_attempts_per_run
-                                - 1
-                            )
-                            // self.limits.maximum_attempts_per_run,
-                        ),
-                    )
-                    missed_intervals = min(
-                        elapsed_intervals, available_followup_runs
-                    )
-                    manifest["missed_intervals"] += missed_intervals
-                    manifest["missing_runs"] += missed_intervals
+                    record_missed_intervals(scheduled_next, run_ended_at)
                     next_start = (
                         run_ended_at + self.limits.collection_interval_seconds
                     )

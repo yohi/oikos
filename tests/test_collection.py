@@ -333,6 +333,207 @@ class CollectionLimitsTests(unittest.TestCase):
 
 
 class CollectionSessionTests(unittest.TestCase):
+    def test_incomplete_run_aggregates_market_and_failure_operations(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
+            root = Path(temporary) / "failed-operation-run"
+
+            def run_with_failure_operation(output_dir, run_id, max_requests, **_):
+                run_manifest = _write_run_manifest(output_dir, run_id, max_requests)
+                run_manifest.update(
+                    {
+                        "status": "INCOMPLETE",
+                        "saved_count": 2,
+                        "failed_count": 1,
+                        "operation_counts": {"ticker": 2, "broker": 1},
+                        "termination_reason": "BROKER_ERROR",
+                    }
+                )
+                run_manifest.pop("manifest_digest")
+                run_manifest["manifest_digest"] = hashlib.sha256(
+                    json.dumps(
+                        run_manifest, sort_keys=True, separators=(",", ":")
+                    ).encode()
+                ).hexdigest()
+                (output_dir / "manifest.json").write_text(
+                    json.dumps(
+                        run_manifest, sort_keys=True, separators=(",", ":")
+                    ),
+                    encoding="utf-8",
+                )
+                return {
+                    "manifest": run_manifest,
+                    "runtime_identity": "runtime-failed-operation",
+                }
+
+            session = CollectionSession(
+                session_id="failed-operation-run",
+                output_dir=root,
+                source="MOCK",
+                limits=CollectionLimits(
+                    maximum_session_duration_seconds=120,
+                    maximum_observation_runs=1,
+                    maximum_total_http_attempts=3,
+                ),
+                run_one=run_with_failure_operation,
+                minimum_free_storage_bytes=0,
+            )
+
+            manifest = session.run()
+
+            self.assertEqual(manifest["status"], "INCOMPLETE")
+            self.assertEqual(manifest["saved_count"], 2)
+            self.assertEqual(manifest["failed_observation_count"], 1)
+            self.assertEqual(manifest["operation_counts"], {"broker": 1, "ticker": 2})
+            self.assertEqual(len(manifest["runs"]), 1)
+            self.assertEqual(
+                manifest["runs"][0]["manifest_sha256"],
+                hashlib.sha256(
+                    (root / "runs" / "failed-operation-run-run-001" / "manifest.json")
+                    .read_bytes()
+                ).hexdigest(),
+            )
+
+    def test_incomplete_run_rejects_invalid_operation_counts(self):
+        invalid_operation_counts = (
+            {"": 1},
+            {"ticker": True},
+            {"ticker": 1},
+        )
+        for index, operation_counts in enumerate(invalid_operation_counts):
+            with self.subTest(operation_counts=operation_counts):
+                with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
+                    root = Path(temporary) / f"invalid-operation-{index}"
+
+                    def run_with_invalid_counts(
+                        output_dir, run_id, max_requests, **_
+                    ):
+                        run_manifest = _write_run_manifest(
+                            output_dir, run_id, max_requests
+                        )
+                        run_manifest.update(
+                            {
+                                "status": "INCOMPLETE",
+                                "saved_count": 2,
+                                "failed_count": 1,
+                                "operation_counts": operation_counts,
+                                "termination_reason": "BROKER_ERROR",
+                            }
+                        )
+                        run_manifest.pop("manifest_digest")
+                        run_manifest["manifest_digest"] = hashlib.sha256(
+                            json.dumps(
+                                run_manifest,
+                                sort_keys=True,
+                                separators=(",", ":"),
+                            ).encode()
+                        ).hexdigest()
+                        (output_dir / "manifest.json").write_text(
+                            json.dumps(
+                                run_manifest,
+                                sort_keys=True,
+                                separators=(",", ":"),
+                            ),
+                            encoding="utf-8",
+                        )
+                        return {"manifest": run_manifest}
+
+                    session = CollectionSession(
+                        session_id=f"invalid-operation-{index}",
+                        output_dir=root,
+                        source="MOCK",
+                        limits=CollectionLimits(
+                            maximum_session_duration_seconds=120,
+                            maximum_observation_runs=1,
+                            maximum_total_http_attempts=3,
+                        ),
+                        run_one=run_with_invalid_counts,
+                        minimum_free_storage_bytes=0,
+                    )
+
+                    manifest = session.run()
+
+                    self.assertEqual(manifest["runs"], [])
+                    self.assertEqual(manifest["saved_count"], 0)
+                    self.assertEqual(
+                        manifest["termination_reason"], "RUN_MANIFEST_INVALID"
+                    )
+
+    def test_exception_after_terminal_manifest_aggregates_verified_run_evidence(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
+            root = Path(temporary) / "terminal-run-failure"
+            written_manifest = {}
+
+            def fail_after_terminal_manifest(output_dir, run_id, max_requests, **_):
+                run_manifest = _write_run_manifest(output_dir, run_id, max_requests)
+                run_manifest.update(
+                    {
+                        "status": "INCOMPLETE",
+                        "attempts": 1,
+                        "broker_requests": 1,
+                        "transport_attempts": 1,
+                        "saved_count": 1,
+                        "operation_counts": {"ticker": 1},
+                        "termination_reason": "WORKER_ERROR",
+                    }
+                )
+                run_manifest.pop("manifest_digest")
+                run_manifest["manifest_digest"] = hashlib.sha256(
+                    json.dumps(
+                        run_manifest, sort_keys=True, separators=(",", ":")
+                    ).encode()
+                ).hexdigest()
+                (output_dir / "manifest.json").write_text(
+                    json.dumps(
+                        run_manifest, sort_keys=True, separators=(",", ":")
+                    ),
+                    encoding="utf-8",
+                )
+                written_manifest.update(run_manifest)
+                raise RuntimeError("cleanup failed after terminal manifest")
+
+            session = CollectionSession(
+                session_id="terminal-run-failure",
+                output_dir=root,
+                source="MOCK",
+                limits=CollectionLimits(
+                    maximum_session_duration_seconds=120,
+                    maximum_observation_runs=1,
+                    maximum_total_http_attempts=3,
+                ),
+                run_one=fail_after_terminal_manifest,
+                minimum_free_storage_bytes=0,
+            )
+
+            with self.assertRaisesRegex(RuntimeError, "cleanup failed"):
+                session.run()
+
+            manifest = json.loads(
+                (root / "session-manifest.json").read_text(encoding="utf-8")
+            )
+            run_record = manifest["runs"][0]
+            run_manifest_path = root / run_record["manifest_path"]
+            self.assertEqual(manifest["reserved_http_attempts"], 0)
+            self.assertEqual(manifest["http_attempts"], 3)
+            self.assertEqual(manifest["saved_count"], 1)
+            self.assertEqual(manifest["failed_runs"], 1)
+            self.assertEqual(manifest["missing_runs"], 0)
+            self.assertEqual(run_record["run_id"], "terminal-run-failure-run-001")
+            self.assertEqual(run_record["failure_reason"], "WORKER_ERROR")
+            self.assertEqual(
+                run_record["manifest_sha256"],
+                hashlib.sha256(run_manifest_path.read_bytes()).hexdigest(),
+            )
+            self.assertEqual(
+                run_record["manifest_sha256"],
+                hashlib.sha256(
+                    json.dumps(
+                        written_manifest,
+                        sort_keys=True,
+                        separators=(",", ":"),
+                    ).encode()
+                ).hexdigest(),
+            )
+
     def test_ambiguous_run_failure_consumes_reserved_attempts(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
             root = Path(temporary) / "collection-failed"
@@ -808,6 +1009,50 @@ class CollectionSessionTests(unittest.TestCase):
                 manifest["termination_reason"], "DEADLINE_RUN_WINDOW_TOO_SHORT"
             )
             self.assertEqual(manifest["missing_runs"], 0)
+
+    def test_delayed_wakeup_records_missed_intervals_without_catch_up_run(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
+            root = Path(temporary) / "delayed-wakeup"
+            now = [0.0]
+            started_at = []
+            wait_calls = []
+
+            def one_run(output_dir, run_id, max_requests, **_):
+                started_at.append(now[0])
+                run_manifest = _write_run_manifest(output_dir, run_id, max_requests)
+                if len(started_at) == 1:
+                    now[0] += 20
+                return {"manifest": run_manifest, "runtime_identity": run_id}
+
+            def delayed_wait(seconds):
+                wait_calls.append(seconds)
+                now[0] += seconds + (120 if len(wait_calls) == 1 else 0)
+
+            session = CollectionSession(
+                session_id="delayed-wakeup",
+                output_dir=root,
+                source="MOCK",
+                limits=CollectionLimits(
+                    maximum_session_duration_seconds=600,
+                    maximum_observation_runs=3,
+                    maximum_total_http_attempts=9,
+                ),
+                run_one=one_run,
+                monotonic=lambda: now[0],
+                wait=delayed_wait,
+                minimum_free_storage_bytes=0,
+            )
+
+            manifest = session.run()
+
+            self.assertEqual(len(wait_calls), 3)
+            self.assertEqual(started_at, [0.0, 240.0, 300.0])
+            self.assertEqual(manifest["missed_intervals"], 2)
+            self.assertEqual(manifest["missing_runs"], 2)
+            self.assertEqual(manifest["status"], "INCOMPLETE")
+            self.assertEqual(
+                manifest["termination_reason"], "SCHEDULED_RUN_MISSED"
+            )
 
     def test_reservation_persistence_time_cannot_shrink_run_window(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:

@@ -38,6 +38,30 @@ from oikos.public_policy import PublicPolicy, PublicRequest
 
 
 class ObservationBudgetTests(unittest.TestCase):
+    def test_worker_output_wait_uses_earlier_absolute_budget_deadline(self):
+        clock = [10.0]
+        timeouts = []
+
+        class LateWorker:
+            returncode = 0
+
+            def communicate(self, *, timeout):
+                timeouts.append(timeout)
+                clock[0] = 10.06
+                return "late output", ""
+
+        with patch("oikos.observation.time.monotonic", side_effect=lambda: clock[0]):
+            result = _collect_mock_worker_output(
+                LateWorker(),
+                started_at=10.0,
+                maximum_duration_seconds=5.0,
+                absolute_deadline=10.05,
+            )
+
+        self.assertEqual(result, ("late output", "", "DEADLINE_EXCEEDED"))
+        self.assertEqual(len(timeouts), 1)
+        self.assertAlmostEqual(timeouts[0], 0.05)
+
     def test_absolute_deadline_stops_and_reaps_active_https_process_before_worker(self):
         from tests.observation_test_support import (
             ControlledProcessTransport,
