@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, is_dataclass
+from dataclasses import asdict, dataclass, is_dataclass, replace
 from datetime import datetime, timedelta, timezone
 import hashlib
 import hmac
@@ -430,11 +430,16 @@ class OwnerApprovalAuthority:
         reserved_maximum_storage_bytes: int,
     ) -> OwnerApproval | None:
         """Mint a one-runtime approval only under a live in-memory session grant."""
-        from .collection import CollectionOwnerApprovalAuthority
+        from .collection import CollectionOwnerApprovalAuthority, SessionApproval
 
         now = time.monotonic()
         if not isinstance(session_authority, CollectionOwnerApprovalAuthority):
             return None
+        session_profile_digest = (
+            session_approval.profile_digest
+            if isinstance(session_approval, SessionApproval)
+            else ""
+        )
         try:
             expected_run_dir = (
                 Path(session_authority.output_dir) / "runs" / self.run_id
@@ -443,19 +448,32 @@ class OwnerApprovalAuthority:
             reserved_run_dir = Path(reserved_run_output_dir).resolve()
         except (OSError, RuntimeError, TypeError, ValueError):
             return None
+        base_profile = ObservationProfile.initial_public_observation()
+        expected_profile = replace(
+            base_profile,
+            limits=replace(
+                base_profile.limits,
+                maximum_http_attempts=reserved_maximum_attempts,
+                maximum_duration_seconds=self.profile.limits.maximum_duration_seconds,
+                maximum_storage_bytes=reserved_maximum_storage_bytes,
+            ),
+        )
         if (
                 actual_run_dir != expected_run_dir
                 or reserved_run_dir != expected_run_dir
                 or reserved_maximum_attempts != self.profile.limits.maximum_http_attempts
                 or reserved_maximum_storage_bytes
                 != self.profile.limits.maximum_storage_bytes
+                or self.profile.limits.maximum_duration_seconds
+                > base_profile.limits.maximum_duration_seconds
+                or self.profile != expected_profile
                 or not self.identity.is_current()
                 or now >= session_deadline
                 or not session_authority.permits_run(
                     session_approval,
                     run_id=self.run_id,
                     output_dir=Path(session_authority.output_dir) / "runs",
-                    profile_digest=session_approval.profile_digest,
+                    profile_digest=session_profile_digest,
                     run_number=run_number,
                     maximum_attempts=reserved_maximum_attempts,
                     maximum_storage_bytes=reserved_maximum_storage_bytes,

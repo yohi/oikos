@@ -331,6 +331,111 @@ class CollectionLimitsTests(unittest.TestCase):
 
                     self.assertIsNone(approval)
 
+    def test_runtime_approval_rejects_profile_mismatch_with_session_grant(self):
+        import hmac
+        from dataclasses import replace
+        from unittest.mock import patch
+
+        from oikos.observation import (
+            ObservationProfile,
+            OwnerApprovalAuthority,
+            RuntimeIdentity,
+        )
+
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
+            root = Path(temporary) / "session"
+            approved_profile = replace(
+                ObservationProfile.initial_public_observation(),
+                limits=replace(
+                    ObservationProfile.initial_public_observation().limits,
+                    maximum_http_attempts=3,
+                ),
+            )
+            profile_digest = OwnerApprovalAuthority._profile_digest(approved_profile)
+            session_authority = CollectionOwnerApprovalAuthority(
+                session_id="session-profile-mismatch",
+                source="PUBLIC",
+                profile_digest=profile_digest,
+                output_dir=root,
+                expires_at=100.0,
+                maximum_runs=1,
+                maximum_total_attempts=3,
+                maximum_storage_bytes=approved_profile.limits.maximum_storage_bytes,
+            )
+            unsigned = SessionApproval(
+                session_id="session-profile-mismatch",
+                source="PUBLIC",
+                profile_digest=profile_digest,
+                output_dir=str(root.resolve()),
+                expires_at=100.0,
+                maximum_runs=1,
+                maximum_total_attempts=3,
+                maximum_storage_bytes=approved_profile.limits.maximum_storage_bytes,
+                signature="",
+            )
+            session_approval = SessionApproval(
+                **{
+                    **unsigned.__dict__,
+                    "signature": hmac.new(
+                        session_authority._key,
+                        session_authority._payload(unsigned),
+                        hashlib.sha256,
+                    ).hexdigest(),
+                }
+            )
+            identity = RuntimeIdentity(
+                session_id="runtime-session",
+                application_identity="sha256:application",
+                policy_digest="sha256:policy",
+                broker_pid=1,
+                broker_start_time="not-live",
+                sandbox_pid=2,
+                sandbox_start_time="not-live",
+                network_namespace="net:[100]",
+                socket_path="/nonexistent/oikos-test.sock",
+                socket_device=3,
+                socket_inode=4,
+                mount_digest="sha256:mounts",
+            )
+            run_id = "session-profile-mismatch-run-001"
+            runtime_profile = replace(approved_profile, host="unapproved.example")
+            runtime_authority = OwnerApprovalAuthority(
+                identity,
+                runtime_profile,
+                run_id=run_id,
+                output_dir=root / "runs" / run_id,
+            )
+
+            with (
+                patch.object(RuntimeIdentity, "is_current", return_value=True),
+                patch("oikos.observation.time.monotonic", return_value=1.0),
+            ):
+                approval = runtime_authority.approve_from_collection_session(
+                    session_authority,
+                    session_approval,
+                    session_deadline=90.0,
+                    run_number=1,
+                    reserved_run_output_dir=root / "runs" / run_id,
+                    reserved_maximum_attempts=3,
+                    reserved_maximum_storage_bytes=(
+                        runtime_profile.limits.maximum_storage_bytes
+                    ),
+                )
+                missing_approval = runtime_authority.approve_from_collection_session(
+                    session_authority,
+                    None,
+                    session_deadline=90.0,
+                    run_number=1,
+                    reserved_run_output_dir=root / "runs" / run_id,
+                    reserved_maximum_attempts=3,
+                    reserved_maximum_storage_bytes=(
+                        runtime_profile.limits.maximum_storage_bytes
+                    ),
+                )
+
+            self.assertIsNone(approval)
+            self.assertIsNone(missing_approval)
+
 
 class CollectionSessionTests(unittest.TestCase):
     def test_incomplete_run_aggregates_market_and_failure_operations(self):
