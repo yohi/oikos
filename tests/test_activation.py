@@ -32,6 +32,7 @@ from oikos.activation import (
 from oikos import sandbox_probe
 from oikos.domain import Result
 from oikos.data import load_frozen_dataset
+from oikos.public_broker import main as public_broker_main
 from oikos.public_policy import PublicPolicy, PublicRequest
 from tests.observation_test_support import (
     _bubblewrap_namespace_unavailable,
@@ -1006,6 +1007,43 @@ class ActivationProtocolTests(unittest.TestCase):
         broker.serve_requests(1)
 
         self.assertEqual(calls, ["accept", "accept"])
+
+    def test_broker_stops_after_configured_idle_deadline(self):
+        import socket
+
+        broker = BrokerServer(
+            Path("unused.sock"),
+            PublicPolicy(),
+            object(),
+            allowed_uid=os.getuid(),
+            max_requests=1,
+        )
+        broker._listener = object()
+        calls = []
+
+        def serve_one():
+            calls.append("accept")
+            raise socket.timeout()
+
+        broker.serve_one = serve_one
+        with patch("oikos.activation.time.monotonic", side_effect=[10.0, 12.0]):
+            with self.assertRaisesRegex(TimeoutError, "idle deadline"):
+                broker.serve_requests(1, idle_timeout_seconds=2.0)
+
+        self.assertEqual(calls, ["accept"])
+
+    def test_public_broker_uses_a_finite_idle_deadline(self):
+        with patch("oikos.public_broker.BrokerServer") as broker_type:
+            broker = broker_type.return_value
+            self.assertEqual(
+                public_broker_main(["--socket", "broker.sock", "--max-requests", "1"]),
+                0,
+            )
+
+        broker.serve_requests.assert_called_once_with(
+            1, idle_timeout_seconds=60.0
+        )
+        broker.close.assert_called_once_with()
 
     def test_broker_serving_exits_cleanly_when_listener_closes(self):
         broker = BrokerServer(

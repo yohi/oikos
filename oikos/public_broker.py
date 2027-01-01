@@ -15,6 +15,9 @@ from .public_data import HTTPSPublicTransport
 from .public_policy import PublicPolicy
 
 
+_IDLE_TIMEOUT_SECONDS = 60.0
+
+
 def _positive_count(raw: str) -> int:
     try:
         value = int(raw)
@@ -44,7 +47,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     try:
         server.open()
-        server.serve_requests(args.max_requests)
+        server.serve_requests(
+            args.max_requests,
+            idle_timeout_seconds=_IDLE_TIMEOUT_SECONDS,
+        )
     except (OSError, RuntimeError, ValueError):
         return 3
     finally:

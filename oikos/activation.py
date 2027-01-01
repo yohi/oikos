@@ -899,22 +899,42 @@ class BrokerServer:
                 except OSError:
                     pass
 
-    def serve_requests(self, count: int) -> None:
+    def serve_requests(
+        self, count: int, *, idle_timeout_seconds: float | None = None
+    ) -> None:
         if (isinstance(count, bool) or not isinstance(count, int)
                 or count <= 0 or count > self.max_requests):
             raise ValueError("serve count is outside configured request limit")
+        if (idle_timeout_seconds is not None
+                and (isinstance(idle_timeout_seconds, bool)
+                     or not isinstance(idle_timeout_seconds, (int, float))
+                     or not math.isfinite(idle_timeout_seconds)
+                     or idle_timeout_seconds <= 0)):
+            raise ValueError("idle timeout must be a positive finite number")
         if self._listener is None:
             raise RuntimeError("broker is not open")
+        idle_deadline = (
+            None
+            if idle_timeout_seconds is None
+            else time.monotonic() + idle_timeout_seconds
+        )
         while self._listener is not None and self.received_requests < count:
+            received_before = self.received_requests
             try:
                 self.serve_one()
             except socket.timeout:
                 if self._listener is None:
                     return
+                if idle_deadline is not None and time.monotonic() >= idle_deadline:
+                    raise TimeoutError("broker idle deadline exceeded")
             except RuntimeError:
                 if self._listener is None:
                     return
                 raise
+            else:
+                if (idle_deadline is not None
+                        and self.received_requests > received_before):
+                    idle_deadline = time.monotonic() + idle_timeout_seconds
 
     @staticmethod
     def _reply(connection, request_id, ok, code, body, reason, receipt=None) -> None:
