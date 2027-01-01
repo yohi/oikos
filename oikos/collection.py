@@ -174,7 +174,9 @@ class CollectionOwnerApprovalAuthority:
             return None
         finally:
             os.close(descriptor)
-        if not hmac.compare_digest(actual, expected) or monotonic() >= deadline:
+        if not hmac.compare_digest(
+            actual.encode("utf-8"), expected.encode("utf-8")
+        ) or monotonic() >= deadline:
             return None
         unsigned = SessionApproval(
             session_id=self.session_id,
@@ -800,9 +802,14 @@ class CollectionSession:
                         min(
                             self.limits.maximum_observation_runs
                             - manifest["started_runs"],
-                            self.limits.maximum_total_http_attempts
-                            - manifest["http_attempts"]
-                            - reserved_total,
+                            (
+                                self.limits.maximum_total_http_attempts
+                                - manifest["http_attempts"]
+                                - reserved_total
+                                + self.limits.maximum_attempts_per_run
+                                - 1
+                            )
+                            // self.limits.maximum_attempts_per_run,
                         ),
                     )
                     missed_intervals = min(

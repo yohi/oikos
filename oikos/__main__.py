@@ -208,7 +208,6 @@ def _run_collection(args: argparse.Namespace) -> int:
     source = "PUBLIC" if args.public else "MOCK"
     approval_authority = None
     approval = None
-    session_deadline = None
     from .public_policy import PublicPolicy
 
     policy_identity = PublicPolicy().digest

@@ -7,6 +7,7 @@ import tempfile
 import unittest
 import time
 from pathlib import Path
+from unittest.mock import patch
 from oikos.observation import run_mock_observation
 from oikos.public_policy import PublicPolicy
 from oikos.observation import run_public_observation, _mock_public_payloads
@@ -54,6 +55,34 @@ def _write_run_manifest(output_dir, run_id, max_requests):
 
 
 class CollectionLimitsTests(unittest.TestCase):
+    def test_terminal_approval_rejects_non_ascii_input_without_raising(self):
+        authority = CollectionOwnerApprovalAuthority(
+            session_id="session-a",
+            source="PUBLIC",
+            profile_digest="profile-a",
+            output_dir=Path.cwd() / "observations" / "session-a",
+            expires_at=100.0,
+            maximum_runs=2,
+            maximum_total_attempts=6,
+            maximum_storage_bytes=1024,
+        )
+        with (
+            patch("oikos.collection.os.open", return_value=41),
+            patch("oikos.collection.os.write", return_value=1000),
+            patch(
+                "oikos.collection.os.read", return_value="許可\n".encode("utf-8")
+            ),
+            patch("oikos.collection.os.close"),
+            patch(
+                "oikos.collection.select.select", return_value=([41], [], [])
+            ),
+        ):
+            approval = authority.confirm_from_terminal(
+                monotonic=iter((0.0, 1.0, 2.0)).__next__
+            )
+
+        self.assertIsNone(approval)
+
     def test_rejects_limits_above_initial_public_profile(self):
         with self.assertRaises(ValueError):
             CollectionLimits(maximum_session_duration_seconds=3601)
@@ -714,6 +743,36 @@ class CollectionSessionTests(unittest.TestCase):
             )
             self.assertEqual(manifest["missing_runs"], 1)
             self.assertEqual(manifest["missed_intervals"], 1)
+
+    def test_overrun_missed_intervals_respect_partial_followup_run_budget(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
+            root = Path(temporary) / "partial-followup-budget"
+            now = [0.0]
+
+            def one_run(output_dir, run_id, max_requests, **_):
+                run_manifest = _write_run_manifest(output_dir, run_id, max_requests)
+                if run_id.endswith("-001"):
+                    now[0] += 240
+                return {"manifest": run_manifest, "runtime_identity": run_id}
+
+            session = CollectionSession(
+                session_id="partial-followup-budget",
+                output_dir=root,
+                source="MOCK",
+                limits=CollectionLimits(
+                    maximum_session_duration_seconds=360,
+                    maximum_observation_runs=4,
+                    maximum_total_http_attempts=7,
+                ),
+                run_one=one_run,
+                monotonic=lambda: now[0],
+                wait=lambda seconds: now.__setitem__(0, now[0] + seconds),
+            )
+
+            manifest = session.run()
+
+        self.assertEqual(manifest["missed_intervals"], 2)
+        self.assertEqual(manifest["missing_runs"], 2)
 
     def test_wait_that_leaves_less_than_minimum_run_window_does_not_start(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:

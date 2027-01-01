@@ -220,7 +220,7 @@ fallback to Public, and controlled-transport tests never use external HTTPS.
 An offline two-run example is:
 
 ```bash
-mkdir -m 700 observations
+test -d observations || mkdir -m 700 observations
 TMPDIR=/tmp /usr/bin/python3 -m oikos collect \
   --mock \
   --session-id mock-collection-example \
