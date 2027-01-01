@@ -100,19 +100,57 @@ python3 -m oikos observe \
 
 ## Public Observationの状態
 
-PUBLIC Source経路は、実Bubblewrap Worker、専用Unix Socket、Runtime Guard、Budget、Adapter、Storage、Manifestを使い、制御されたTransport Doubleでローカル検証します。外部通信は行わず、DNS、TLS、bitbankへの接続Evidenceでもありません。
+PUBLIC Source経路は、実Bubblewrap Worker、専用Unix Socket、Runtime Guard、Budget、Adapter、Storage、Manifestを使い、制御されたTransport Doubleでローカル検証します。このLocal E2Eは外部通信を行いません。別途Owner承認によるbitbank BTC/JPY Smoke Observationは2027-01-01に成功し、3 Attempt、3件保存、失敗0、Manifest COMPLETEでした。これは有限SmokeのEvidenceであり、長時間の接続継続性や現行取引Ruleを示すものではありません。
 
-PUBLIC Source経路は制御Transportを使ってローカル実行します。HTTPS TransportはDNS、接続、TLS、Response読込みを追跡可能な子Processで行い、Launcherは絶対期限、Runtime失効、Ctrl-Cで通信Processを停止・回収してからWorkerを停止します。通常停止が効かない場合は強制停止します。停止・回収と`INCOMPLETE` Manifest保存は外部通信なしで検証します。外部DNS、TLS、bitbank Responseは未確認です。`paper`は引き続き`PAPER_BLOCKED`です。
+HTTPS TransportはDNS、接続、TLS、Response読込みを追跡可能な子Processで行い、Launcherは絶対期限、Runtime失効、Ctrl-Cで通信Processを停止・回収してからWorkerを停止します。通常停止が効かない場合は強制停止します。停止・回収と`INCOMPLETE` Manifest保存は外部通信なしで検証します。`paper`は引き続き`PAPER_BLOCKED`です。
 
-Human Ownerがローカル検証結果を確認した後、明示承認した場合に限り、次のPublic Observation Smoke Testを実行できます。
+既存の`observations/public-observation-smoke/`は完了済みの証拠です。再利用や上書きはしないでください。将来のSmokeには新しいRun IDと保存先を使い、別途Owner判断と端末承認を得てください。
 
 ```bash
 python3 -m oikos observe \
   --public \
-  --run-id public-observation-smoke \
-  --output-dir observations/public-observation-smoke \
+  --run-id public-observation-followup \
+  --output-dir observations/public-observation-followup \
   --max-requests 3 \
   --max-duration-seconds 120
 ```
 
-通信前に信頼されたLauncherはRuntime Identity、Run ID、保存先、対象`GET https://public.bitbank.cc:443`、Ticker/Depth/Circuit Breakの許可Path、BTC/JPY、Request上限3回、期限120秒、保存上限16 MiBを表示します。Ownerは表示されたRuntimeに対応する端末確認文字列を入力します。このCommandのAttempt上限は3回で、実行時間は120秒、最低空き容量は10 GiBです。注文、仮想注文、LLM推論は行いません。先に`observations`親Directoryを作成してください。既存Run Directoryは上書きしません。Ctrl-Cまたは期限超過時はHTTPS Processを先に停止してWorkerを止め、中断・期限超過時は`INCOMPLETE` Manifestを保存します。外部接続・Responseはまだ検証されていないため、実行するかはHuman Ownerが判断してください。
+通信前に信頼されたLauncherはRuntime Identity、Run ID、保存先、対象`GET https://public.bitbank.cc:443`、Ticker/Depth/Circuit Breakの許可Path、BTC/JPY、Request上限3回、期限120秒、保存上限16 MiBを表示します。Ownerは表示されたRuntimeに対応する端末確認文字列を入力します。このCommandのAttempt上限は3回で、実行時間は120秒、最低空き容量は10 GiBです。注文、仮想注文、LLM推論は行いません。`observations`親Directoryは事前に必要です。既存Run Directoryは上書きしません。Ctrl-Cまたは期限超過時はHTTPS Processを先に停止してWorkerを止め、中断・期限超過時は`INCOMPLETE` Manifestを保存します。以前のSmokeは成功しましたが、本Implementation TaskではCollection Sessionや実市場の再観測を実行していません。
+
+## 有限Collection Session
+
+`collect`は既存の有限Observation Runを順番に実行するForeground Sessionです。通信には`--public`の明示指定と、Ownerによる端末承認が必要です。SupervisorはSession承認をMemory上にだけ保持します。各Runの開始時には既存Launcherが実際のRuntime Identityを確認し、Run専用の短命承認を発行します。Supervisorの再起動後に承認を復元することはありません。`--mock`からPublicへのFallbackはありません。制御TransportのTestも外部HTTPSを使いません。
+
+オフラインで2 Runを試すCommand:
+
+```bash
+mkdir -m 700 observations
+TMPDIR=/tmp /usr/bin/python3 -m oikos collect \
+  --mock \
+  --session-id mock-collection-example \
+  --output-dir observations/mock-collection-example \
+  --interval-seconds 60 \
+  --max-duration-seconds 180 \
+  --max-runs 2 \
+  --max-requests 6
+```
+
+Runごとの上限は3 Attempt、120秒です。Session全体の上限は60秒間隔、3,600秒、60 Run、180 Attempt、管理対象Storage 16 MiB、空き容量10 GiBです。Sessionの残り時間が60秒未満の場合は、新しいRunを開始しません。Runを並行実行せず、遅れを取り戻す連続実行もしません。同じForeground TerminalでCtrl-Cを押すと停止します。実行中Runは既存の通信ProcessとWorkerの停止・回収処理を通り、終端Evidenceを保存します。RunやManifestが不完全な場合、Sessionを停止します。
+
+次の1時間Public Commandは実行手順の例であり、実装Taskでは実行していません。実市場収集を始めるには、別途Human Owner判断が必要です。親Directoryが存在し、保存先がまだないことを確認してください。
+
+```bash
+test -d observations || mkdir -m 700 observations
+TMPDIR=/tmp /usr/bin/python3 -m oikos collect \
+  --public \
+  --session-id public-collection-1h \
+  --output-dir observations/public-collection-1h \
+  --interval-seconds 60 \
+  --max-duration-seconds 3600 \
+  --max-runs 60 \
+  --max-requests 180
+```
+
+通信前に信頼されたSupervisorはSession ID、Application/Policy Identity、保存先、Source、bitbank BTC/JPYの固定GET Path、間隔、期間、Run／Attempt／Storage上限、空き容量、停止方法、注文・推論を行わないことを表示します。Ownerは同じ端末で表示されたSession確認文字列を入力します。端末なし、拒否、入力違い、Timeoutの場合は通信しません。停止するには同じ端末でCtrl-Cを押します。Supervisorを二重起動しないでください。
+
+`observations/public-collection-1h/session-manifest.json`にSession全体のProfile／Policy Digest、Run Manifestの参照とDigest、Attempt数、Operation別保存数、欠測・失敗、Storage量、終了Statusと理由を記録します。開始済みRunは`runs/`の下に既存形式で保存します。予定した収集がすべて成功した場合だけSessionを完了扱いにし、部分収集を完全な時系列データとは扱いません。Public Paperは引き続き`PAPER_BLOCKED`です。

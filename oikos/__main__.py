@@ -79,6 +79,18 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="request a bounded public observation after terminal owner approval",
     )
+    collect = subparsers.add_parser(
+        "collect", help="run a finite series of bounded observation runs"
+    )
+    collect.add_argument("--session-id", required=True)
+    collect.add_argument("--output-dir", required=True, type=Path)
+    collect.add_argument("--max-duration-seconds", required=True, type=_positive_seconds)
+    collect.add_argument("--max-runs", type=_positive_int, default=60)
+    collect.add_argument("--max-requests", required=True, type=_positive_int)
+    collect.add_argument("--interval-seconds", type=_positive_seconds, default=60.0)
+    collection_source = collect.add_mutually_exclusive_group(required=True)
+    collection_source.add_argument("--mock", action="store_true")
+    collection_source.add_argument("--public", action="store_true")
     return parser
 
 
@@ -123,6 +135,8 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.command == "observe":
         return _run_observation(args)
+    if args.command == "collect":
+        return _run_collection(args)
     return _run_control(args)
 
 
@@ -166,6 +180,162 @@ def _run_observation(args: argparse.Namespace) -> int:
         return _error("OBSERVATION_FAILED", f"{type(exc).__name__}: {exc}")
     sys.stdout.write(json.dumps(result, sort_keys=True, separators=(",", ":")) + "\n")
     return 0 if result["manifest"]["status"] == "COMPLETE" else 3
+
+
+def _run_collection(args: argparse.Namespace) -> int:
+    from .collection import (
+        CollectionLimits,
+        CollectionOwnerApprovalAuthority,
+        CollectionSession,
+    )
+    from .observation import (
+        ObservationProfile,
+        OwnerApprovalAuthority,
+        run_mock_observation,
+        run_public_observation,
+    )
+
+    if not isinstance(args.session_id, str) or not re.fullmatch(
+        r"[A-Za-z0-9_-]{1,52}", args.session_id
+    ):
+        return _error("INVALID_INPUT", "collection session id is invalid")
+    try:
+        limits = CollectionLimits(
+            collection_interval_seconds=args.interval_seconds,
+            maximum_session_duration_seconds=args.max_duration_seconds,
+            maximum_observation_runs=args.max_runs,
+            maximum_attempts_per_run=3,
+            maximum_total_http_attempts=args.max_requests,
+        )
+    except ValueError as exc:
+        return _error("INVALID_INPUT", str(exc))
+
+    source = "PUBLIC" if args.public else "MOCK"
+    approval_authority = None
+    approval = None
+    from .public_policy import PublicPolicy
+
+    policy_identity = PublicPolicy().digest
+    if args.public:
+        import hashlib
+        import json as json_module
+        import time
+        from dataclasses import asdict
+
+        profile_digest = hashlib.sha256(
+            json_module.dumps(
+                {
+                    "provider": "bitbank",
+                    "pair": "btc_jpy",
+                    "operations": [
+                        "ticker",
+                        "depth",
+                        "circuit_break_info",
+                    ],
+                    "scheme": "https",
+                    "host": "public.bitbank.cc",
+                    "port": 443,
+                    "method": "GET",
+                    "limits": asdict(limits),
+                    "application_identity": "oikos.collection.v1",
+                    "policy_identity": policy_identity,
+                    "real_orders": False,
+                    "virtual_orders": False,
+                    "llm_inference": False,
+                    "paid_fallback": False,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+        run_profile_digest = OwnerApprovalAuthority._profile_identity_digest(
+            ObservationProfile.initial_public_observation()
+        )
+        session_deadline = time.monotonic() + limits.maximum_session_duration_seconds
+        try:
+            approval_authority = CollectionOwnerApprovalAuthority(
+                session_id=args.session_id,
+                source=source,
+                profile_digest=profile_digest,
+                output_dir=args.output_dir,
+                expires_at=session_deadline,
+                maximum_runs=limits.maximum_observation_runs,
+                maximum_total_attempts=limits.maximum_total_http_attempts,
+                maximum_storage_bytes=limits.maximum_storage_bytes,
+                policy_identity=policy_identity,
+                run_profile_digest=run_profile_digest,
+            )
+        except ValueError as exc:
+            return _error("INVALID_INPUT", str(exc))
+        approval = approval_authority.confirm_from_terminal()
+        if approval is None:
+            return _error(
+                "OWNER_APPROVAL_REQUIRED",
+                "session approval was absent, rejected, or timed out; no request was made",
+            )
+
+    run_observation = run_public_observation if args.public else run_mock_observation
+
+    def run_one(
+        *,
+        output_dir: Path,
+        run_id: str,
+        max_requests: int,
+        max_duration_seconds: float,
+        maximum_storage_bytes: int,
+        session_authority=None,
+        session_approval=None,
+        session_deadline: float | None = None,
+        session_run_number: int | None = None,
+        session_reserved_run_output_dir: Path | None = None,
+        session_reserved_attempts: int | None = None,
+        session_reserved_storage_bytes: int | None = None,
+    ) -> dict:
+        kwargs = {
+            "output_dir": output_dir,
+            "run_id": run_id,
+            "max_requests": max_requests,
+            "max_duration_seconds": max_duration_seconds,
+            "maximum_storage_bytes": maximum_storage_bytes,
+            "app_root": Path.cwd(),
+            "python": sys.executable,
+            "bubblewrap": shutil.which("bwrap") or "",
+            "runtime_files": (),
+        }
+        if args.public:
+            kwargs.update(
+                {
+                    "_session_authority": session_authority,
+                    "_session_approval": session_approval,
+                    "_session_deadline": session_deadline,
+                    "_session_run_number": session_run_number,
+                    "_session_reserved_run_output_dir": (
+                        session_reserved_run_output_dir
+                    ),
+                    "_session_reserved_attempts": session_reserved_attempts,
+                    "_session_reserved_storage_bytes": session_reserved_storage_bytes,
+                }
+            )
+        return run_observation(**kwargs)
+
+    session = CollectionSession(
+        session_id=args.session_id,
+        output_dir=args.output_dir,
+        source=source,
+        limits=limits,
+        run_one=run_one,
+        approval_authority=approval_authority,
+        approval=approval,
+        policy_identity=policy_identity,
+    )
+    try:
+        manifest = session.run()
+    except (OSError, PermissionError, RuntimeError, ValueError) as exc:
+        return _error("COLLECTION_FAILED", f"{type(exc).__name__}: {exc}")
+    sys.stdout.write(
+        json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n"
+    )
+    return 0 if manifest["status"] == "COMPLETE" else 3
 
 
 def _run_simulation(args: argparse.Namespace) -> int:

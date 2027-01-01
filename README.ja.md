@@ -10,7 +10,7 @@ AI支援型の戦略選択と決定論的な基準戦略を比較する、省ト
 Historical MVPは固定された合成の過去データを、オフラインの仮想資産シミュレーターで実行します。Phase PではオフラインMock Forward Loopと、bitbank公式API Schemaに基づくFail-Closedの公開データAdapterを追加しました。起動作業では制限付きUnix Socket Broker、Bubblewrap隔離下のObservation Worker、Runtimeに結び付くOwner承認結線、Storage Guardを追加しました。PUBLIC Source経路は制御TransportによるLocal E2Eで確認します。HTTPS通信はLauncherが追跡・停止・回収できる専用Process内で実行し、絶対期限での停止をローカル検証します。
 
 > [!IMPORTANT]
-> HistoricalシミュレーションとMock Forwardテストはオフラインで動きます。`observe --public`は実行ごとにRuntimeへ結び付いたOwnerの端末承認が必要です。実市場Requestはまだ行っていません。`paper`は引き続き拒否されます。Local Integration Testは制御Transportだけを使用します。実注文、実資金、LLM推論は使用しません。合成データの結果は実市場での収益性を示しません。本ソフトウェアは研究目的であり、投資助言ではありません。
+> HistoricalシミュレーションとMock Forwardテストはオフラインで動きます。Owner承認によるbitbank BTC/JPYの有限Smoke Observationは成功しました。実市場でのCollection Sessionは未実行です。`collect --public`には有限Session承認と、各RunでRuntimeに結び付いた承認が必要です。`paper`は引き続き拒否されます。Local Integration Testは制御Transportだけを使用します。実注文、実資金、LLM推論は使用しません。合成データの結果は実市場での収益性を示しません。本ソフトウェアは研究目的であり、投資助言ではありません。
 
 ## クイックスタート
 
@@ -38,10 +38,11 @@ python3 -m oikos backtest \
 - 固定された公開Request対応表と公式Response Schemaの正規化。Public HTTPSはOwner端末承認が必要で、Public Paperは現行取引Ruleの確認が完了するまで拒否されます。
 - 制限付きLength-Framed Unix Socket Brokerと有限回数のBubblewrap Mock E2E。`observe --public`はFail-Closedであり、実市場通信の承認ではありません。
 - 隔離Workerによる有限回数のMock Observationと制御TransportによるPUBLIC Source Local E2E、Raw Payloadの出所情報、Digest付きManifest。DNS/HTTPS処理Processの停止はローカルで検証し、外部接続は未実施です。
+- 既存の有限Runを順次実行するForeground Collection Session、集約承認・Attempt／期限／容量制約、Digest付きSession Manifest。
 
 ## 動作概要
 
-固定された合成観測データを、因果関係を保つOikosの時計と決定論的シミュレーターに渡します。仮想状態はSQLiteが所有し、比較グループは相互に独立しています。Mock Forwardテストは注入されたオフラインFixtureを使います。Python標準ライブラリーのHTTPS TransportはTLS検証、固定Allowlist、Runtime Guardを備えます。DNS、接続、TLS、Response読込みは個別の子Processで行い、Launcherが停止・回収します。外部DNS、TLS、bitbank Responseは未確認です。
+固定された合成観測データを、因果関係を保つOikosの時計と決定論的シミュレーターに渡します。仮想状態はSQLiteが所有し、比較グループは相互に独立しています。Mock Forwardテストは注入されたオフラインFixtureを使います。Python標準ライブラリーのHTTPS TransportはTLS検証、固定Allowlist、Runtime Guardを備えます。DNS、接続、TLS、Response読込みは個別の子Processで行い、Launcherが停止・回収します。有限Public Smoke Observationは成功しましたが、長時間の接続継続性と現行取引Ruleは未検証です。
 
 ## ドキュメント
 
@@ -55,7 +56,7 @@ python3 -m oikos backtest \
 
 ## 開発状況
 
-Phase H Historical MVP、Phase PのMock Forward E2E、Bubblewrap隔離下のMock ForwardおよびMock Observation E2Eをオフライン実行できます。`observe --mock`はオフラインです。`observe --public`は上限付きで、実行ごとに正確なOwner端末承認が必要です。実市場通信は未実施です。Public Paperは`PAPER_BLOCKED`で、現行取引Ruleの確認も必要です。AI Strategistと実市場評価は未実装です。
+Phase H Historical MVP、Phase PのMock Forward E2E、Bubblewrap隔離下のMock Observation、有限Collection Sessionを実装しています。`observe --mock`と`collect --mock`はオフラインです。Owner承認による有限`observe --public` Smokeは成功しました。`collect --public`による実市場の継続収集は未実施で、別途Session承認が必要です。Public Paperは`PAPER_BLOCKED`で、現行取引Ruleの確認も必要です。AI Strategistと実市場評価は未実装です。
 
 ## ライセンス
 
