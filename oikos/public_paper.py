@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -136,6 +137,8 @@ class MarketGate:
             return Result(None, "NO_TRADE", "depth has no executable quote")
         current = (snapshot.event_at, int(value["sequence_id"]))
         if self._depth is not None:
+            if current[0] < self._depth[0]:
+                return self._integrity("depth source time regressed")
             if current[1] == self._depth[1]:
                 return Result(None, "DUPLICATE", "depth sequence already used")
             if current[1] < self._depth[1] or current[0] <= self._depth[0]:
@@ -341,6 +344,25 @@ def import_recorded(
     return Result((tuple(events), lineage))
 
 
+def _write_lineage(path: Path, lineage: dict, dataset: Path) -> None:
+    """Create the lineage file, or remove what this export created and raise."""
+    created = [(dataset, dataset.stat())]
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("x", encoding="utf-8") as output:
+            created.append((path, os.fstat(output.fileno())))
+            output.write(canonical_json(lineage) + "\n")
+    except (OSError, ValueError):
+        # Only the same inodes: never a file that replaced or preceded ours.
+        for target, identity in created:
+            try:
+                if os.path.samestat(target.stat(), identity):
+                    target.unlink()
+            except FileNotFoundError:
+                pass
+        raise
+
+
 def export_recorded(
     session_dir: Path, config: RunConfig, dataset_path: Path, lineage_path: Path
 ) -> Result[dict]:
@@ -376,9 +398,7 @@ def export_recorded(
         )
         if not saved.ok:
             return Result(None, saved.code, saved.reason)
-        targets[1].parent.mkdir(parents=True, exist_ok=True)
-        with targets[1].open("x", encoding="utf-8") as output:
-            output.write(canonical_json(lineage) + "\n")
+        _write_lineage(targets[1], lineage, targets[0])
         return Result({
             "dataset_digest": saved.value,
             "lineage_digest": lineage_digest,

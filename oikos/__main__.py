@@ -258,6 +258,9 @@ def _run_public_paper(args: argparse.Namespace) -> int:
         )
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", args.run_id):
         return _error("INVALID_INPUT", "paper run id is invalid")
+    if args.max_polls is not None:
+        # Accepting it without applying it would look like an enforced limit.
+        return _error("INVALID_INPUT", "--public paper is bounded by --max-runs, not --max-polls")
     if args.max_requests % 3:
         # A shorter final run has no complete observation set to trade on.
         return _error("INVALID_INPUT", "--max-requests must be a multiple of 3")

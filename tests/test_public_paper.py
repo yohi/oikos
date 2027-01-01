@@ -18,7 +18,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 from oikos.collection import CollectionOwnerApprovalAuthority, CollectionSession
-from oikos.data import load_config, load_frozen_dataset
+from oikos.data import (
+    canonical_json,
+    load_config,
+    load_frozen_dataset,
+    save_frozen_dataset,
+)
 from oikos.domain import Group, Mode, Result, RuntimeState
 from oikos.engine import Engine
 from oikos.ledger import Ledger
@@ -398,6 +403,79 @@ class RecordedSessionTests(_TempCase):
         self.assertEqual(target.read_text(), "keep")
 
 
+class DepthRegressionTests(_TempCase):
+    def _depth_codes(self, second_depth_age: int) -> list[str]:
+        # Receipt moves forward 60s; the age moves only the depth source time.
+        session = _write_session(
+            self.root,
+            [{"sequence": 7}, {"sequence": 7, "depth_age": second_depth_age}],
+            name=f"age{second_depth_age}",
+        )
+        gate = MarketGate()
+        return [
+            gate.accept(row).code
+            for run in load_session(session).value.runs
+            for row in run.rows
+            if row["operation"] == "depth"
+        ]
+
+    def test_repeated_sequence_with_an_earlier_time_is_an_integrity_error(self):
+        self.assertEqual(self._depth_codes(90)[1], "INTEGRITY_ERROR")
+
+    def test_repeated_sequence_without_regression_stays_a_duplicate(self):
+        for name, age in (("same time", 62), ("later time", 2)):
+            with self.subTest(name):
+                self.assertEqual(self._depth_codes(age)[1], "DUPLICATE")
+
+
+class ExportCleanupTests(_TempCase):
+    def setUp(self):
+        super().setUp()
+        self.session = _write_session(self.root, [{}, {}])
+        self.dataset = self.root / "d.json"
+        self.lineage = self.root / "l.json"
+
+    def _export(self, lineage: Path | None = None):
+        return export_recorded(
+            self.session, _config("x"), self.dataset, lineage or self.lineage
+        )
+
+    def test_unusable_lineage_location_leaves_no_dataset_and_allows_retry(self):
+        blocker = self.root / "blocker"
+        blocker.write_text("keep")
+        before = _tree(self.session)
+        self.assertEqual(self._export(blocker / "l.json").code, "INVALID_INPUT")
+        self.assertFalse(self.dataset.exists())
+        self.assertEqual(blocker.read_text(), "keep")
+        self.assertEqual(_tree(self.session), before)
+        self.assertTrue(self._export().ok)
+
+    def test_failed_lineage_write_removes_both_new_files(self):
+        calls = []
+
+        def fail_on_write(value):
+            calls.append(value)
+            if len(calls) == 2:  # 1: digest, 2: writing the opened file
+                raise OSError("no space left")
+            return canonical_json(value)
+
+        with patch("oikos.public_paper.canonical_json", fail_on_write):
+            self.assertEqual(self._export().code, "INVALID_INPUT")
+        self.assertFalse(self.dataset.exists())
+        self.assertFalse(self.lineage.exists())
+
+    def test_a_lineage_file_created_by_someone_else_is_kept(self):
+        def save_then_collide(*args, **kwargs):
+            saved = save_frozen_dataset(*args, **kwargs)
+            self.lineage.write_text("theirs")
+            return saved
+
+        with patch("oikos.public_paper.save_frozen_dataset", save_then_collide):
+            self.assertEqual(self._export().code, "INVALID_INPUT")
+        self.assertEqual(self.lineage.read_text(), "theirs")
+        self.assertFalse(self.dataset.exists())
+
+
 class PaperStartTests(_TempCase):
     now = datetime(2027, 1, 2, tzinfo=timezone.utc)
 
@@ -466,7 +544,7 @@ class ApprovalBoundaryTests(_TempCase):
             connection.close()
 
     def _paper(self, database: Path, run_id: str, approve, *, rules=None,
-               max_requests: str = "6"):
+               max_requests: str = "6", extra: tuple[str, ...] = ()):
         """Run the CLI with a stubbed approval; collection never really starts."""
         from oikos.__main__ import main
 
@@ -488,7 +566,7 @@ class ApprovalBoundaryTests(_TempCase):
                 "paper", "--public", "--policy", str(POLICY), "--db", str(database),
                 "--run-id", run_id, "--session-id", "s", "--output-dir",
                 str(self.root / "obs"), "--max-duration-seconds", "180",
-                "--max-runs", "2", "--max-requests", max_requests,
+                "--max-runs", "2", "--max-requests", max_requests, *extra,
             ])
         return json.loads(stderr.getvalue())["error"], bool(started)
 
@@ -560,6 +638,17 @@ class ApprovalBoundaryTests(_TempCase):
         self.assertEqual(
             self._paper(database, "normal", object), ("COLLECTION_FAILED", True)
         )
+
+    def test_max_polls_is_rejected_before_approval(self):
+        def approve():
+            self.fail("approval must not be requested")
+
+        database = self.root / "polls.sqlite3"
+        self.assertEqual(
+            self._paper(database, "polls", approve, extra=("--max-polls", "1")),
+            ("INVALID_INPUT", False),
+        )
+        self.assertFalse(database.exists())
 
     def test_request_budget_must_fill_whole_runs(self):
         def approve():
