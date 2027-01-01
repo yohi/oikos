@@ -61,6 +61,7 @@ class CollectionOwnerApprovalAuthority:
         application_identity: str = "oikos.collection.v1",
         policy_identity: str = "oikos.public-policy.v1",
         run_profile_digest: str = "",
+        virtual_order_notice: str | None = None,
     ):
         if not isinstance(session_id, str) or not re.fullmatch(
             r"[A-Za-z0-9_-]{1,52}", session_id
@@ -106,6 +107,7 @@ class CollectionOwnerApprovalAuthority:
         self.maximum_storage_bytes = maximum_storage_bytes
         self.application_identity = application_identity
         self.policy_identity = policy_identity
+        self.virtual_order_notice = virtual_order_notice
         self._key = secrets.token_bytes(32)
 
     @staticmethod
@@ -164,7 +166,13 @@ class CollectionOwnerApprovalAuthority:
             f"Maximum storage: {self.maximum_storage_bytes} bytes\n"
             "Minimum free storage: 10737418240 bytes\n"
             "Stop: press Ctrl-C in this foreground terminal.\n"
-            "No real orders, virtual orders, or LLM inference.\n"
+            + (
+                "No real orders, virtual orders, or LLM inference.\n"
+                if self.virtual_order_notice is None else
+                "No real orders or LLM inference.\n"
+                f"VIRTUAL orders will be simulated: {self.virtual_order_notice}\n"
+            )
+            +
             f"To approve this exact session, type: {expected}\n> "
         ).encode("utf-8")
         try:
@@ -321,6 +329,33 @@ class CollectionLimits:
             raise ValueError("total attempts exceed run reservations")
 
 
+def collection_profile(
+    limits: CollectionLimits, policy_identity: str, extension: dict | None = None
+) -> tuple[dict, str]:
+    """The fixed session profile and the digest the owner approves.
+
+    ``extension`` is only present for virtual paper trading.
+    """
+    profile = {
+        "provider": "bitbank",
+        "pair": "btc_jpy",
+        "operations": ["ticker", "depth", "circuit_break_info"],
+        "scheme": "https",
+        "host": "public.bitbank.cc",
+        "port": 443,
+        "method": "GET",
+        "limits": asdict(limits),
+        "application_identity": "oikos.collection.v1",
+        "policy_identity": policy_identity,
+        "real_orders": False,
+        "virtual_orders": extension is not None,
+        "llm_inference": False,
+        "paid_fallback": False,
+        **(extension or {}),
+    }
+    return profile, hashlib.sha256(CollectionSession._canonical(profile)).hexdigest()
+
+
 class CollectionSession:
     """Runs one observation at a time under monotonic aggregate limits."""
 
@@ -339,6 +374,8 @@ class CollectionSession:
         approval_authority: CollectionOwnerApprovalAuthority | None = None,
         approval: SessionApproval | None = None,
         policy_identity: str = "oikos.public-policy.v1",
+        profile_extension: dict | None = None,
+        after_run: Callable[[Path], str | None] | None = None,
     ):
         if not isinstance(session_id, str) or not re.fullmatch(
             r"[A-Za-z0-9_-]{1,52}", session_id
@@ -364,6 +401,8 @@ class CollectionSession:
         self.approval_authority = approval_authority
         self.approval = approval
         self.policy_identity = policy_identity
+        self.profile_extension = profile_extension
+        self.after_run = after_run
 
     @staticmethod
     def _canonical(value: object) -> bytes:
@@ -517,23 +556,9 @@ class CollectionSession:
 
     def run(self) -> dict:
         configured = asdict(self.limits)
-        profile = {
-            "provider": "bitbank",
-            "pair": "btc_jpy",
-            "operations": ["ticker", "depth", "circuit_break_info"],
-            "scheme": "https",
-            "host": "public.bitbank.cc",
-            "port": 443,
-            "method": "GET",
-            "limits": configured,
-            "application_identity": "oikos.collection.v1",
-            "policy_identity": self.policy_identity,
-            "real_orders": False,
-            "virtual_orders": False,
-            "llm_inference": False,
-            "paid_fallback": False,
-        }
-        profile_digest = hashlib.sha256(self._canonical(profile)).hexdigest()
+        _, profile_digest = collection_profile(
+            self.limits, self.policy_identity, self.profile_extension
+        )
         if self.source == "PUBLIC" and (
             self.approval_authority is None
             or self.approval is None
@@ -578,7 +603,7 @@ class CollectionSession:
             "status": "RUNNING",
             "termination_reason": None,
             "real_orders": False,
-            "virtual_orders": False,
+            "virtual_orders": self.profile_extension is not None,
             "llm_inference": False,
             "paid_fallback": False,
         }
@@ -902,6 +927,11 @@ class CollectionSession:
                 persist_manifest()
                 if status != "COMPLETE":
                     break
+                if self.after_run is not None:
+                    stop = self.after_run(run_dir)
+                    if stop is not None:
+                        reason, status = stop, "INCOMPLETE"
+                        break
                 run_ended_at = self.monotonic()
                 scheduled_next = (
                     run_started_at + self.limits.collection_interval_seconds

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from typing import Any, Mapping
 
 from .broker import modeled_price
+from .data import canonical_json
 from .domain import Fill, Group, Portfolio, Side
 from .ledger import Ledger
 
@@ -154,6 +156,39 @@ def _execution_status(status: str, fills: tuple[Fill, ...]) -> str:
     return "NO_TRADE" if not fills else "EXECUTED"
 
 
+def _not_evaluated_report(portfolio: Portfolio) -> dict[str, Any]:
+    """No closed candle closes exist, so no zero result is reported for FIXED."""
+    unavailable = dict.fromkeys((
+        "inventory_qty", "nav_jpy", "trading_pnl_jpy", "realized_pnl_jpy",
+        "unrealized_pnl_jpy", "economic_pnl_jpy", "max_drawdown_pct",
+        "turnover_jpy", "fees_jpy",
+    ))
+    reason = ("NO_VERIFIED_CLOSED_CANDLES",)
+    return {
+        **unavailable,
+        "initial_virtual_cash_jpy": Decimal("10000"),
+        "cash_jpy": portfolio.cash,
+        "economic_pnl_unavailable": {"reason": "FIXED_V1 could not be evaluated"},
+        "fill_count": 0,
+        "order_count": 0,
+        "reserved_cash_jpy": portfolio.reserved_cash,
+        "reserved_inventory_qty": portfolio.reserved_qty,
+        "execution_status": "NOT_EVALUATED",
+        "feasibility": "NOT_EVALUATED",
+        "no_trade_reasons": reason,
+        "decision_reasons": reason,
+        "subscription_funding_jpy": Decimal("0"),
+        "cost_assumptions": None,
+    }
+
+
+def _order_count(ledger: Ledger, run_id: str, group: Group) -> int:
+    return ledger.connection.execute(
+        "SELECT COUNT(*) AS n FROM order_intent WHERE run_id=? AND group_id=?",
+        (run_id, group.value),
+    ).fetchone()["n"]
+
+
 def _group_report(
     ledger: Ledger,
     run_id: str,
@@ -170,8 +205,17 @@ def _group_report(
     status = ledger.state(run_id).value
     reasons = tuple(sorted({item["reason"] for item in decisions if item["reason"]}))
     ai_unrun = group is Group.AI_SELECT and not fills
+    public = rules["source_id"].startswith("bitbank-")
     if ai_unrun:
-        return _not_run_report(portfolio, rules, policy, reasons)
+        not_run = _not_run_report(portfolio, rules, policy, reasons)
+        if public:
+            not_run["cost_assumptions"]["liquidity"] = "not evaluated"
+        return {**not_run, "order_count": 0}
+    if group is Group.FIXED and public and not fills and sum(
+        item.closed and item.close is not None
+        for item in ledger.snapshots(run_id, group)
+    ) < 3:
+        return _not_evaluated_report(portfolio)
     _, exit_value = _exit_mark(ledger, run_id, group, rules, policy, portfolio)
     nav = None if exit_value is None else portfolio.cash + exit_value
     trading_pnl = None if nav is None else nav - Decimal("10000")
@@ -196,6 +240,7 @@ def _group_report(
         "max_drawdown_pct": max_drawdown,
         "turnover_jpy": turnover,
         "fill_count": len(fills),
+        "order_count": _order_count(ledger, run_id, group),
         "fees_jpy": fees,
         "reserved_cash_jpy": portfolio.reserved_cash,
         "reserved_inventory_qty": portfolio.reserved_qty,
@@ -208,15 +253,64 @@ def _group_report(
             "fee_rate": Decimal(rules["taker_rate"]),
             "slippage_bps": Decimal(policy["max_slippage_bps"]),
             "candle_spread_bps": Decimal(policy["candle_spread_bps"]),
-            "liquidity": "per-group synthetic quote/candle capacity",
+            "liquidity": (
+                "per-group top-of-book quantity of each observation"
+                if public else "per-group synthetic quote/candle capacity"
+            ),
             "rounding": "buy notional and positive fees round up to JPY 1; sells round down",
         },
     }
 
 
-def build(ledger: Ledger, run_id: str, costs: Mapping[str, Decimal | None]) -> dict[str, Any]:
+_SYNTHETIC_LIMITATIONS = (
+    "Synthetic fixture and instrument rules only; not sourced from a live exchange.",
+    "Candle spread/liquidity and quote slippage are deterministic approximations.",
+    "Historical synthetic outcomes do not establish real-market profitability.",
+    "AI_SELECT has no proposal and is NOT_RUN.",
+)
+_PUBLIC_LIMITATIONS = (
+    "Virtual fills only: queue position, book changes between observations and real "
+    "executability are not reproduced; about one observation per minute.",
+    "Minimum notional and exchange rounding are unpublished; Oikos rounds against "
+    "the virtual portfolio.",
+    "Candle timestamp semantics are unverified, so FIXED_V1 has no closed candles.",
+    "A short sample establishes neither profitability nor statistical significance.",
+    "AI_SELECT has no proposal and is NOT_RUN.",
+)
+
+
+def _data_quality(provenance: Any, lineage: dict[str, Any]) -> dict[str, Any]:
+    digest = hashlib.sha256(canonical_json(lineage).encode("utf-8")).hexdigest()
+    identity = (provenance or {}).get("source_identity", "")
+    if not identity.endswith(f";lineage:{digest}"):
+        raise ValueError("lineage does not belong to this run's dataset")
+    excluded = lineage["excluded"]
+    codes = [item["code"] for item in excluded]
+    return {
+        "session_status": lineage["session_status"],
+        "session_gaps": lineage["session_gaps"],
+        "rules_applicability": lineage["rules_applicability"],
+        "unresolved_rule_fields": lineage["unresolved_rule_fields"],
+        "accepted_count": len(lineage["accepted"]),
+        "excluded_count": len(excluded),
+        "excluded_by_reason": {code: codes.count(code) for code in sorted(set(codes))},
+        "market_state_rejections": sum(code.startswith("MARKET_STATE") for code in codes),
+        "rejected_runs": lineage["rejected_runs"],
+    }
+
+
+def build(
+    ledger: Ledger,
+    run_id: str,
+    costs: Mapping[str, Decimal | None],
+    *,
+    lineage: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     with ledger.read_snapshot() as snapshot:
-        return _build_snapshot(snapshot, run_id, costs)
+        report = _build_snapshot(snapshot, run_id, costs)
+    if lineage is not None:
+        report["data_quality"] = _data_quality(report["dataset_provenance"], lineage)
+    return report
 
 
 def _build_snapshot(
@@ -244,8 +338,21 @@ def _build_snapshot(
         "AI_SELECT_status": "NOT_RUN",
         "AI_SELECT_comparison_unavailable": "No recorded proposal; AI_SELECT was not evaluated.",
     }
+    public = config["rules"]["source_id"].startswith("bitbank-")
+    mode = identity["mode"]
+    evaluation_mode = (
+        "SYNTHETIC" if not public
+        else "LIVE_PUBLIC_PAPER" if mode == "PAPER" else "RECORDED_PUBLIC_DATA"
+    )
+    observed = ledger.snapshots(run_id, Group.CASH)
     return {
         "schema_version": 1,
+        "evaluation_mode": evaluation_mode,
+        "evaluation_window": None if not observed else {
+            "first_available_at": observed[0].available_at.isoformat(),
+            "last_available_at": observed[-1].available_at.isoformat(),
+            "observations": len(observed),
+        },
         "run_id": run_id,
         "mode": identity["mode"],
         "dataset_id": config["dataset_id"],
@@ -263,17 +370,12 @@ def _build_snapshot(
         "simulator_version": config["simulator_version"],
         "runtime_state": ledger.state(run_id).value,
         "halt_reason": ledger.state_reason(run_id),
-        "external_network_calls": 0,
+        "external_network_calls": None if evaluation_mode == "LIVE_PUBLIC_PAPER" else 0,
         "llm_calls": 0,
         "groups": groups,
         "comparisons": comparisons,
         "actual_subscription_funding_jpy": Decimal("0"),
-        "limitations": [
-            "Synthetic fixture and instrument rules only; not sourced from a live exchange.",
-            "Candle spread/liquidity and quote slippage are deterministic approximations.",
-            "Historical synthetic outcomes do not establish real-market profitability.",
-            "AI_SELECT has no proposal and is NOT_RUN.",
-        ],
+        "limitations": list(_PUBLIC_LIMITATIONS if public else _SYNTHETIC_LIMITATIONS),
     }
 
 

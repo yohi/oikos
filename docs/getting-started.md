@@ -18,7 +18,8 @@ python3 -m oikos backtest \
 
 The command writes a JSON report to stdout. Errors go to stderr. The fixture,
 rules, fees, liquidity and slippage are synthetic scenarios, not bitbank market
-rules or evidence of real-market profitability.
+rules or evidence of real-market profitability. For recorded public data and
+Public Paper see [below](#recorded-public-data-and-public-paper).
 
 ## Run chronological replay
 
@@ -55,8 +56,8 @@ frozen dataset safely reopens the existing SQLite ledger.
 - Each of CASH, HOLD, FIXED and AI_SELECT has its own initial virtual JPY 10,000.
 - CASH, HOLD and FIXED_V1 are evaluated offline. AI_SELECT is `NOT_RUN` because
   no proposal was provided; it has no fabricated performance metrics.
-- No exchange adapter, public/private API, real order, external dependency or
-  LLM inference is used.
+- The Historical MVP uses no exchange adapter, public/private API, real order,
+  external dependency or LLM inference.
 - Fee, rounding, spread, slippage and liquidity are explicit synthetic
   assumptions. Actual exchange rules and real-market profitability are
   unverified.
@@ -64,38 +65,91 @@ frozen dataset safely reopens the existing SQLite ledger.
 
 See [SPEC.md](../SPEC.md) for the normative technical requirements.
 
-## Forward paper status
+## Recorded public data and Public Paper
 
-The `paper` CLI is present only as a fail-closed gate. It currently exits with
-`PAPER_BLOCKED` before opening a database or making a request:
+Recorded evaluation replays observations that were already collected. It is not
+a forward paper result. Public Paper trades virtually while an approved, finite
+session collects. Neither places real orders or uses funds.
+
+The reviewed bitbank BTC/JPY rules and their unresolved fields are listed in
+[SPEC.md](../SPEC.md#recorded-public-evaluation-and-public-paper). The policy is
+`policies/bitbank-btc_jpy-public.json`. The rule confirmation expires seven days
+after 2027-01-01T18:30Z for live starts; re-verify the sources and update the
+record and policy together.
+
+Offline evaluation of a recorded session (no network). Output files must be new;
+the source directory is never modified:
 
 ```bash
-python3 -m oikos paper \
-  --policy tests/fixtures/policy.json \
-  --db oikos-paper.sqlite3 \
-  --run-id paper-example \
-  --max-polls 1
+P=policies/bitbank-btc_jpy-public.json
+S=observations/public-collection-1h
+E=evaluation/public-collection-1h
+
+# Verify only
+python3 -m oikos recorded --session $S --policy $P
+
+# Export, then evaluate offline
+python3 -m oikos recorded --session $S --policy $P \
+  --output $E/dataset.json --lineage $E/lineage.json
+python3 -m oikos replay --data $E/dataset.json --policy $P \
+  --db $E/eval.sqlite3 --run-id recorded-1h
+
+# Regenerate the report
+python3 -m oikos report --db $E/eval.sqlite3 --run-id recorded-1h \
+  --lineage $E/lineage.json
+
+# Reconcile the ledger
+python3 -m oikos reconcile --db $E/eval.sqlite3 --run-id recorded-1h
 ```
 
-This is expected. The Python standard-library HTTPS transport and official
-response-schema normalizer exist, but no independent egress boundary was proven.
-The `PaperLoop` can be exercised with an offline Mock Transport in the test
-suite; this is not a live market-data connection. Do not treat the CLI as a
-verified public forward-paper run. No current exchange fees, minimums, or
-precision are asserted.
+Data collected before the rules were confirmed is labelled
+`CONDITIONAL_SIMULATION`. The first depth of a session is excluded because no
+earlier market state exists. CASH and HOLD are evaluated, FIXED_V1 is
+`NOT_EVALUATED` (no verified candles) and AI_SELECT is `NOT_RUN`.
 
-The public policy maps only fixed BTC/JPY paths documented at the pinned
-official API-spec commit. A mock response is not evidence of live connectivity
-or network isolation. Historical BACKTEST and REPLAY remain available offline;
-their synthetic rules are not current or historical bitbank rules.
+### Public Paper run (requires a separate Owner decision)
+
+This command has **not** been run against a market. It shows the session limits,
+rules and ledger, states that virtual orders will be simulated, and requires the
+exact confirmation in the controlling terminal. Use new IDs and paths each time.
+
+```bash
+test -d observations || mkdir -m 700 observations
+TMPDIR=/tmp /usr/bin/python3 -m oikos paper --public \
+  --policy policies/bitbank-btc_jpy-public.json \
+  --db evaluation/public-paper-001/paper.sqlite3 \
+  --run-id public-paper-001 \
+  --session-id public-paper-001 \
+  --output-dir observations/public-paper-001 \
+  --max-duration-seconds 600 \
+  --max-runs 5 \
+  --max-requests 15
+```
+
+Without `--public`, `paper` still exits with `PAPER_BLOCKED`. To stop, press
+Ctrl-C in the same terminal. The running process owns the ledger, so pause only
+after it has exited; a paused or halted run cannot start:
+
+```bash
+python3 -m oikos pause --db evaluation/public-paper-001/paper.sqlite3 \
+  --run-id public-paper-001
+python3 -m oikos reconcile --db evaluation/public-paper-001/paper.sqlite3 \
+  --run-id public-paper-001
+python3 -m oikos report --db evaluation/public-paper-001/paper.sqlite3 \
+  --run-id public-paper-001
+```
+
+A market-state hiccup or missed run can open a gap above 120 seconds, which halts
+the run durably. Do not delete or reset the database; start a new run ID after
+reviewing the halt reason.
 
 ## Activation boundary and local E2E
 
 The activation runtime is deliberately not a public-market runner. The bounded
 `oikos.public_broker` process independently validates typed operations and
 uses a private Unix socket. Its current HTTPS transport has no egress guard, so
-it returns `PAPER_BLOCKED` before opening a network socket. The `paper` command
-also remains blocked and does not create or open its requested database.
+it returns `PAPER_BLOCKED` before opening a network socket. `paper` without
+`--public` also remains blocked and does not create or open its database.
 
 The full test suite includes host integration checks when Bubblewrap is
 available: a local TCP/IPv6/UDP listener check plus the dedicated Unix socket,
@@ -161,8 +215,8 @@ returns `NO_TRADE`; it does not infer that a candle is confirmed. Public
 Observation requires runtime-matched boundary evidence and exact terminal owner
 authorization for the host/path/method and finite limits before any market
 request. Public Observation does not require trading rules. Public Paper
-remains blocked and additionally requires verified current rules, confirmed
-market state, fresh data, and a healthy reconciled ledger.
+additionally requires reviewed current rules, confirmed market state, fresh
+data, and a healthy reconciled ledger.
 
 ## Public Observation status
 
@@ -179,7 +233,7 @@ One owner-approved smoke observation was completed on 2027-01-01 for bitbank
 BTC/JPY: ticker, depth and circuit-break information; 3 attempts, 3 saved,
 0 failed, COMPLETE. This is bounded evidence only, not a sustained-availability
 or current trading-rules claim. Do not start another live run without a separate
-Human Owner decision and exact terminal approval. `paper` remains `PAPER_BLOCKED`.
+Human Owner decision and exact terminal approval.
 
 For a future, separately approved smoke, use a new run ID and output directory;
 the original `observations/public-observation-smoke/` is existing evidence and
@@ -203,9 +257,7 @@ orders, virtual orders, or LLM inference. Create the `observations` parent
 directory first; an existing run directory is never overwritten. The limits
 are at most 10 HTTP attempts, 120 seconds, and 16 MiB of run storage, with a
 minimum 10 GiB free-space check. Ctrl-C or deadline expiry stops the active
-HTTPS process before the worker and persists an `INCOMPLETE` manifest. The
-original smoke passed; no Collection Session or repeated real-market observation
-was run for this implementation.
+HTTPS process before the worker and persists an `INCOMPLETE` manifest.
 
 ## Finite Collection Session
 
@@ -239,9 +291,10 @@ remaining in the session. Ctrl-C stops the foreground session; the active run
 uses the existing network-process/worker cleanup and records terminal evidence.
 An incomplete run or failed manifest stops the session.
 
-The future one-hour Public command below is a procedure only. It was **not**
-executed as part of implementation; run it only after a separate Human Owner
-decision to approve real-market collection. Ensure the parent directory exists
+A one-hour session was run with this command on 2027-01-02 JST (59 complete
+runs; `observations/public-collection-1h/` is existing evidence and must not be
+reused). Run another only after a separate Human Owner decision, with a new
+session ID and output directory. Ensure the parent directory exists
 and the destination does not already exist:
 
 ```bash
@@ -269,5 +322,5 @@ one existing-format run directory per started run under `runs/`. The session
 manifest records profile and policy digests, run references/digests, actual
 attempt and operation counts, gaps/failures, measured storage, terminal status
 and reason. Only a session with all scheduled runs successful is complete; a
-partial session is not a complete time series. Public Paper remains
-`PAPER_BLOCKED` regardless of observation results.
+partial session is not a complete time series. `collect` never places virtual
+orders.

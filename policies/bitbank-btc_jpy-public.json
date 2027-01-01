@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "policy_id": "bitbank-btc_jpy-public-v1",
+  "pair": "btc_jpy",
+  "max_age_seconds": 120,
+  "max_order_jpy": "10000",
+  "max_exposure_jpy": "10000",
+  "max_slippage_bps": "20",
+  "candle_spread_bps": "0",
+  "candle_liquidity_qty": "0",
+  "cancel_on_pause": true,
+  "rules": {
+    "source_id": "bitbank-btc_jpy-spot@sha256:c2d499bbf793dd75",
+    "effective_at": "2026-02-02T03:00:00Z",
+    "min_qty": "0.0001",
+    "qty_step": "0.0001",
+    "price_step": "1",
+    "min_notional": "1",
+    "max_qty": "10",
+    "maker_rate": "0",
+    "taker_rate": "0.001",
+    "enabled": true,
+    "order_types": [
+      "market"
+    ]
+  }
+}

@@ -50,15 +50,34 @@ def _parser() -> argparse.ArgumentParser:
         child.add_argument("--policy", required=True, type=Path)
         child.add_argument("--db", required=True, type=Path)
         child.add_argument("--run-id", required=True)
-    for name in ("report", "pause", "resume"):
+    for name in ("report", "pause", "resume", "reconcile"):
         child = subparsers.add_parser(name)
         child.add_argument("--db", required=True, type=Path)
         child.add_argument("--run-id", required=True)
+        if name == "report":
+            child.add_argument("--lineage", type=Path)
+    recorded = subparsers.add_parser(
+        "recorded", help="verify a recorded public session and export it offline"
+    )
+    recorded.add_argument("--session", required=True, type=Path)
+    recorded.add_argument("--policy", required=True, type=Path)
+    recorded.add_argument("--output", type=Path)
+    recorded.add_argument("--lineage", type=Path)
     paper = subparsers.add_parser("paper")
     paper.add_argument("--policy", required=True, type=Path)
     paper.add_argument("--db", required=True, type=Path)
     paper.add_argument("--run-id", required=True)
-    paper.add_argument("--max-polls", required=True, type=_positive_int)
+    paper.add_argument("--max-polls", type=_positive_int)
+    paper.add_argument(
+        "--public", action="store_true",
+        help="virtual trading on a finite, owner-approved public collection session",
+    )
+    paper.add_argument("--session-id")
+    paper.add_argument("--output-dir", type=Path)
+    paper.add_argument("--max-duration-seconds", type=_positive_seconds)
+    paper.add_argument("--max-runs", type=_positive_int)
+    paper.add_argument("--max-requests", type=_positive_int)
+    paper.set_defaults(interval_seconds=60.0, mock=False)
     observe = subparsers.add_parser(
         "observe", help="collect bounded observations (Mock-only in this build)"
     )
@@ -96,7 +115,7 @@ def _parser() -> argparse.ArgumentParser:
 
 def _scope_cli_paths(args: argparse.Namespace) -> None:
     root = Path.cwd().resolve()
-    for name in ("data", "policy", "db"):
+    for name in ("data", "policy", "db", "session", "output", "lineage"):
         path = getattr(args, name, None)
         if path is None:
             continue
@@ -129,10 +148,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.command in {"backtest", "replay"}:
         return _run_simulation(args)
     if args.command == "paper":
+        if args.public:
+            return _run_public_paper(args)
         return _error(
             "PAPER_BLOCKED",
-            "public adapter identity and independent network boundary are not verified",
+            "only the explicit --public paper path with owner approval is available",
         )
+    if args.command == "recorded":
+        return _run_recorded(args)
     if args.command == "observe":
         return _run_observation(args)
     if args.command == "collect":
@@ -182,11 +205,74 @@ def _run_observation(args: argparse.Namespace) -> int:
     return 0 if result["manifest"]["status"] == "COMPLETE" else 3
 
 
-def _run_collection(args: argparse.Namespace) -> int:
+def _run_recorded(args: argparse.Namespace) -> int:
+    from .public_paper import export_recorded, import_recorded
+
+    config = load_config(args.policy, Mode.REPLAY, "recorded-check", "recorded-public")
+    if not config.ok or config.value is None:
+        return _error("INVALID_INPUT", config.reason or "invalid policy")
+    if (args.output is None) != (args.lineage is None):
+        return _error("INVALID_INPUT", "--output and --lineage must be given together")
+    from .public_rules import verified_rules
+
+    if config.value.rules != verified_rules():
+        return _error("RULES_UNVERIFIED", "rules differ from the reviewed record")
+    if args.output is None:
+        imported = import_recorded(args.session, config.value)
+        if not imported.ok or imported.value is None:
+            return _error(imported.code, imported.reason or "recorded session is unusable")
+        lineage, digests = imported.value[1], {}
+    else:
+        exported = export_recorded(args.session, config.value, args.output, args.lineage)
+        if not exported.ok or exported.value is None:
+            return _error(exported.code, exported.reason or "export failed")
+        lineage = exported.value.pop("lineage")
+        digests = exported.value
+    sys.stdout.write(json.dumps({
+        "session_id": lineage["session_id"],
+        "session_status": lineage["session_status"],
+        "accepted_runs": lineage["accepted_run_count"],
+        "rejected_runs": lineage["rejected_runs"],
+        "accepted_observations": len(lineage["accepted"]),
+        "excluded_observations": lineage["excluded"],
+        "rules_applicability": lineage["rules_applicability"],
+        **digests,
+    }, sort_keys=True) + "\n")
+    return 0
+
+
+def _run_public_paper(args: argparse.Namespace) -> int:
+    from datetime import datetime, timezone
+
+    from .public_paper import check_paper_start
+
+    required = ("session_id", "output_dir", "max_duration_seconds", "max_runs",
+                "max_requests")
+    missing = [name for name in required if getattr(args, name) is None]
+    if missing:
+        return _error(
+            "INVALID_INPUT",
+            "--public paper requires " + ", ".join(
+                "--" + name.replace("_", "-") for name in missing
+            ),
+        )
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", args.run_id):
+        return _error("INVALID_INPUT", "paper run id is invalid")
+    config = load_config(args.policy, Mode.PAPER, args.run_id, "live-public-paper-v1")
+    if not config.ok or config.value is None:
+        return _error("INVALID_INPUT", config.reason or "invalid policy")
+    checked = check_paper_start(config.value, args.db, now=datetime.now(timezone.utc))
+    if not checked.ok:
+        return _error(checked.code, checked.reason or "paper start refused")
+    return _run_collection(args, paper=config.value)
+
+
+def _run_collection(args: argparse.Namespace, paper=None) -> int:
     from .collection import (
         CollectionLimits,
         CollectionOwnerApprovalAuthority,
         CollectionSession,
+        collection_profile,
     )
     from .observation import (
         ObservationProfile,
@@ -216,38 +302,28 @@ def _run_collection(args: argparse.Namespace) -> int:
     from .public_policy import PublicPolicy
 
     policy_identity = PublicPolicy().digest
-    if args.public:
+    extension = None
+    notice = None
+    if paper is not None:
         import hashlib
-        import json as json_module
-        import time
-        from dataclasses import asdict
 
-        profile_digest = hashlib.sha256(
-            json_module.dumps(
-                {
-                    "provider": "bitbank",
-                    "pair": "btc_jpy",
-                    "operations": [
-                        "ticker",
-                        "depth",
-                        "circuit_break_info",
-                    ],
-                    "scheme": "https",
-                    "host": "public.bitbank.cc",
-                    "port": 443,
-                    "method": "GET",
-                    "limits": asdict(limits),
-                    "application_identity": "oikos.collection.v1",
-                    "policy_identity": policy_identity,
-                    "real_orders": False,
-                    "virtual_orders": False,
-                    "llm_inference": False,
-                    "paid_fallback": False,
-                },
-                sort_keys=True,
-                separators=(",", ":"),
-            ).encode("utf-8")
-        ).hexdigest()
+        from .data import canonical_json
+
+        extension = {"paper": {
+            "run_id": paper.run_id,
+            "config_digest": hashlib.sha256(
+                canonical_json(paper).encode("utf-8")
+            ).hexdigest(),
+            "database": str(args.db),
+        }}
+        notice = (
+            f"run {paper.run_id}, rules {paper.rules.source_id}, ledger {args.db}, "
+            "JPY 10,000 per group, no real funds"
+        )
+    if args.public:
+        import time
+
+        profile_digest = collection_profile(limits, policy_identity, extension)[1]
         run_profile_digest = OwnerApprovalAuthority._profile_identity_digest(
             ObservationProfile.initial_public_observation()
         )
@@ -264,6 +340,7 @@ def _run_collection(args: argparse.Namespace) -> int:
                 maximum_storage_bytes=limits.maximum_storage_bytes,
                 policy_identity=policy_identity,
                 run_profile_digest=run_profile_digest,
+                virtual_order_notice=notice,
             )
         except ValueError as exc:
             return _error("INVALID_INPUT", str(exc))
@@ -318,24 +395,50 @@ def _run_collection(args: argparse.Namespace) -> int:
             )
         return run_observation(**kwargs)
 
-    session = CollectionSession(
-        session_id=args.session_id,
-        output_dir=args.output_dir,
-        source=source,
-        limits=limits,
-        run_one=run_one,
-        approval_authority=approval_authority,
-        approval=approval,
-        policy_identity=policy_identity,
-    )
+    ledger = None
+    consumer = None
+    if paper is not None:
+        # Created only after owner approval, so a refusal leaves no state behind.
+        from .public_paper import PublicPaperConsumer
+
+        try:
+            ledger = Ledger(args.db)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            return _error("UNAVAILABLE", str(exc))
+        initialized = ledger.initialize(paper, tuple(Group))
+        if not initialized.ok:
+            ledger.close()
+            return _error(initialized.code, initialized.reason or "cannot initialize run")
+        consumer = PublicPaperConsumer(
+            Engine(paper, ledger), max_polls=limits.maximum_observation_runs
+        )
     try:
-        manifest = session.run()
-    except (OSError, PermissionError, RuntimeError, ValueError) as exc:
-        return _error("COLLECTION_FAILED", f"{type(exc).__name__}: {exc}")
-    sys.stdout.write(
-        json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n"
-    )
-    return 0 if manifest["status"] == "COMPLETE" else 3
+        session = CollectionSession(
+            session_id=args.session_id,
+            output_dir=args.output_dir,
+            source=source,
+            limits=limits,
+            run_one=run_one,
+            approval_authority=approval_authority,
+            approval=approval,
+            policy_identity=policy_identity,
+            profile_extension=extension,
+            after_run=None if consumer is None else consumer.after_run,
+        )
+        try:
+            manifest = session.run()
+        except (OSError, PermissionError, RuntimeError, ValueError, sqlite3.Error) as exc:
+            return _error("COLLECTION_FAILED", f"{type(exc).__name__}: {exc}")
+        output = manifest if consumer is None else {
+            "session": manifest, "paper": consumer.summary
+        }
+        sys.stdout.write(
+            json.dumps(output, sort_keys=True, separators=(",", ":")) + "\n"
+        )
+        return 0 if manifest["status"] == "COMPLETE" else 3
+    finally:
+        if ledger is not None:
+            ledger.close()
 
 
 def _run_simulation(args: argparse.Namespace) -> int:
@@ -389,11 +492,33 @@ def _run_control(args: argparse.Namespace) -> int:
         except KeyError:
             return _error("UNAVAILABLE", f"unknown run: {args.run_id}")
         if args.command == "report":
-            sys.stdout.write(render_json(build(ledger, args.run_id, {})))
+            lineage = None
+            if args.lineage is not None:
+                from .public_paper import decode_lineage
+
+                try:
+                    with args.lineage.open("rb") as stream:
+                        lineage = decode_lineage(stream.read(4_000_001))
+                    report = build(ledger, args.run_id, {}, lineage=lineage)
+                except (OSError, ValueError) as exc:
+                    return _error("INVALID_INPUT", str(exc))
+            else:
+                report = build(ledger, args.run_id, {})
+            sys.stdout.write(render_json(report))
             return 3 if state in {RuntimeState.HALTED_DATA, RuntimeState.HALTED_RECONCILIATION} else 0
         writer = ledger.claim_writer(args.run_id)
         if not writer.ok:
             return _error(writer.code, writer.reason or "cannot acquire run writer")
+        if args.command == "reconcile":
+            for check in (ledger.reconcile, ledger.verify_event_completion):
+                checked = check(args.run_id)
+                if not checked.ok:
+                    return _error(checked.code, checked.reason or "reconciliation failed")
+            sys.stdout.write(json.dumps({
+                "run_id": args.run_id, "reconciled": True,
+                "state": ledger.state(args.run_id).value,
+            }, sort_keys=True) + "\n")
+            return 0
         new_state = RuntimeState.PAPER_PAUSED if args.command == "pause" else RuntimeState.PAPER_ACTIVE
         result = ledger.set_state(args.run_id, new_state, f"CLI {args.command}")
         if not result.ok:
