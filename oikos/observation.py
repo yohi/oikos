@@ -289,6 +289,19 @@ class OwnerApprovalAuthority:
         ).encode()).hexdigest()
 
     @staticmethod
+    def _profile_identity_digest(profile: ObservationProfile) -> str:
+        payload = asdict(profile)
+        for key in (
+            "maximum_http_attempts",
+            "maximum_duration_seconds",
+            "maximum_storage_bytes",
+        ):
+            payload["limits"].pop(key)
+        return hashlib.sha256(json.dumps(
+            payload, sort_keys=True, separators=(",", ":")
+        ).encode()).hexdigest()
+
+    @staticmethod
     def _payload(approval: OwnerApproval) -> bytes:
         return json.dumps(
             {
@@ -440,6 +453,11 @@ class OwnerApprovalAuthority:
             if isinstance(session_approval, SessionApproval)
             else ""
         )
+        session_run_profile_digest = (
+            session_approval.run_profile_digest
+            if isinstance(session_approval, SessionApproval)
+            else ""
+        )
         try:
             expected_run_dir = (
                 Path(session_authority.output_dir) / "runs" / self.run_id
@@ -467,6 +485,9 @@ class OwnerApprovalAuthority:
                 or self.profile.limits.maximum_duration_seconds
                 > base_profile.limits.maximum_duration_seconds
                 or self.profile != expected_profile
+                or self._profile_identity_digest(self.profile)
+                != session_authority.run_profile_digest
+                or session_run_profile_digest != session_authority.run_profile_digest
                 or not self.identity.is_current()
                 or now >= session_deadline
                 or not session_authority.permits_run(

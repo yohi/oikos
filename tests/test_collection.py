@@ -331,7 +331,7 @@ class CollectionLimitsTests(unittest.TestCase):
 
                     self.assertIsNone(approval)
 
-    def test_runtime_approval_rejects_profile_mismatch_with_session_grant(self):
+    def test_runtime_approval_rejects_session_grant_bound_to_other_run_profile(self):
         import hmac
         from dataclasses import replace
         from unittest.mock import patch
@@ -361,6 +361,7 @@ class CollectionLimitsTests(unittest.TestCase):
                 maximum_runs=1,
                 maximum_total_attempts=3,
                 maximum_storage_bytes=approved_profile.limits.maximum_storage_bytes,
+                run_profile_digest="0" * 64,
             )
             unsigned = SessionApproval(
                 session_id="session-profile-mismatch",
@@ -372,6 +373,7 @@ class CollectionLimitsTests(unittest.TestCase):
                 maximum_total_attempts=3,
                 maximum_storage_bytes=approved_profile.limits.maximum_storage_bytes,
                 signature="",
+                run_profile_digest="0" * 64,
             )
             session_approval = SessionApproval(
                 **{
@@ -398,7 +400,7 @@ class CollectionLimitsTests(unittest.TestCase):
                 mount_digest="sha256:mounts",
             )
             run_id = "session-profile-mismatch-run-001"
-            runtime_profile = replace(approved_profile, host="unapproved.example")
+            runtime_profile = approved_profile
             runtime_authority = OwnerApprovalAuthority(
                 identity,
                 runtime_profile,
@@ -1305,6 +1307,11 @@ class CollectionSessionTests(unittest.TestCase):
             )
 
     def test_two_public_source_runs_are_controlled_and_runtime_bound(self):
+        from oikos.observation import (
+            ObservationProfile,
+            OwnerApprovalAuthority,
+        )
+
         bubblewrap = shutil.which("bwrap")
         if bubblewrap is None:
             self.skipTest("Bubblewrap is unavailable")
@@ -1364,6 +1371,9 @@ class CollectionSessionTests(unittest.TestCase):
                 maximum_total_attempts=6,
                 maximum_storage_bytes=limits.maximum_storage_bytes,
                 policy_identity=policy_identity,
+                run_profile_digest=OwnerApprovalAuthority._profile_identity_digest(
+                    ObservationProfile.initial_public_observation()
+                ),
             )
             unsigned = SessionApproval(
                 session_id="public-control-e2e",
@@ -1375,6 +1385,7 @@ class CollectionSessionTests(unittest.TestCase):
                 maximum_total_attempts=6,
                 maximum_storage_bytes=limits.maximum_storage_bytes,
                 signature="",
+                run_profile_digest=authority.run_profile_digest,
             )
             approval = SessionApproval(
                 **{

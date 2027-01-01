@@ -188,7 +188,12 @@ def _run_collection(args: argparse.Namespace) -> int:
         CollectionOwnerApprovalAuthority,
         CollectionSession,
     )
-    from .observation import run_mock_observation, run_public_observation
+    from .observation import (
+        ObservationProfile,
+        OwnerApprovalAuthority,
+        run_mock_observation,
+        run_public_observation,
+    )
 
     if not isinstance(args.session_id, str) or not re.fullmatch(
         r"[A-Za-z0-9_-]{1,52}", args.session_id
@@ -243,6 +248,9 @@ def _run_collection(args: argparse.Namespace) -> int:
                 separators=(",", ":"),
             ).encode("utf-8")
         ).hexdigest()
+        run_profile_digest = OwnerApprovalAuthority._profile_identity_digest(
+            ObservationProfile.initial_public_observation()
+        )
         session_deadline = time.monotonic() + limits.maximum_session_duration_seconds
         try:
             approval_authority = CollectionOwnerApprovalAuthority(
@@ -255,6 +263,7 @@ def _run_collection(args: argparse.Namespace) -> int:
                 maximum_total_attempts=limits.maximum_total_http_attempts,
                 maximum_storage_bytes=limits.maximum_storage_bytes,
                 policy_identity=policy_identity,
+                run_profile_digest=run_profile_digest,
             )
         except ValueError as exc:
             return _error("INVALID_INPUT", str(exc))

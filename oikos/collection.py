@@ -41,6 +41,7 @@ class SessionApproval:
     maximum_total_attempts: int
     maximum_storage_bytes: int
     signature: str
+    run_profile_digest: str = ""
 
 
 class CollectionOwnerApprovalAuthority:
@@ -59,6 +60,7 @@ class CollectionOwnerApprovalAuthority:
         maximum_storage_bytes: int,
         application_identity: str = "oikos.collection.v1",
         policy_identity: str = "oikos.public-policy.v1",
+        run_profile_digest: str = "",
     ):
         if not isinstance(session_id, str) or not re.fullmatch(
             r"[A-Za-z0-9_-]{1,52}", session_id
@@ -68,6 +70,11 @@ class CollectionOwnerApprovalAuthority:
             raise ValueError("collection owner approval is only for PUBLIC source")
         if not isinstance(profile_digest, str) or not profile_digest:
             raise ValueError("collection profile digest is required")
+        if not isinstance(run_profile_digest, str) or (
+            run_profile_digest
+            and not re.fullmatch(r"[0-9a-f]{64}", run_profile_digest)
+        ):
+            raise ValueError("run profile digest is invalid")
         if (isinstance(expires_at, bool) or not isinstance(expires_at, (int, float))
                 or not math.isfinite(expires_at) or expires_at <= 0):
             raise ValueError("collection approval deadline is invalid")
@@ -91,6 +98,7 @@ class CollectionOwnerApprovalAuthority:
         self.session_id = session_id
         self.source = source
         self.profile_digest = profile_digest
+        self.run_profile_digest = run_profile_digest
         self.output_dir = str(resolved_output)
         self.expires_at = expires_at
         self.maximum_runs = maximum_runs
@@ -112,6 +120,7 @@ class CollectionOwnerApprovalAuthority:
                 "maximum_runs": approval.maximum_runs,
                 "maximum_total_attempts": approval.maximum_total_attempts,
                 "maximum_storage_bytes": approval.maximum_storage_bytes,
+                "run_profile_digest": approval.run_profile_digest,
             },
             sort_keys=True,
             separators=(",", ":"),
@@ -200,6 +209,7 @@ class CollectionOwnerApprovalAuthority:
             maximum_total_attempts=self.maximum_total_attempts,
             maximum_storage_bytes=self.maximum_storage_bytes,
             signature="",
+            run_profile_digest=self.run_profile_digest,
         )
         return SessionApproval(
             **{
@@ -265,6 +275,7 @@ class CollectionOwnerApprovalAuthority:
             and approval.maximum_runs == self.maximum_runs
             and approval.maximum_total_attempts == self.maximum_total_attempts
             and approval.maximum_storage_bytes == self.maximum_storage_bytes
+            and approval.run_profile_digest == self.run_profile_digest
         )
 
 
