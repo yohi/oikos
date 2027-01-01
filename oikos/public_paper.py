@@ -209,7 +209,10 @@ def load_run(run_dir: Path, run_id: str, policy_digest: str) -> Result[RecordedR
             raise ValueError("observation file digest mismatch")
         rows = tuple(json.loads(line) for line in data.decode("utf-8").splitlines())
         counts = ("attempts", "broker_requests", "transport_attempts", "saved_count")
-        if (any(manifest[name] != len(_OPERATIONS) for name in counts)
+        # type(), not isinstance(): 3.0 and False compare equal to the counts.
+        if (any(type(manifest[name]) is not int
+                for name in (*counts, "failed_count"))
+                or any(manifest[name] != len(_OPERATIONS) for name in counts)
                 or manifest["failed_count"] != 0
                 or tuple(row["operation"] for row in rows) != _OPERATIONS
                 or any(row["run_id"] != run_id for row in rows)):
@@ -393,32 +396,13 @@ def _stopped(state: RuntimeState) -> Result[None]:
     return Result(None, "HALTED", "run is durably halted")
 
 
-def _stored_state(database: Path, run_id: str) -> RuntimeState | None:
-    """Read the durable run state without creating or changing any file."""
-    # Without a WAL file everything is in the main file, and immutable mode
-    # also keeps SQLite from creating sidecar files.
-    wal = database.with_name(database.name + "-wal")
-    option = "mode=ro" if wal.exists() else "mode=ro&immutable=1"
-    connection = sqlite3.connect(f"{database.resolve().as_uri()}?{option}", uri=True)
-    try:
-        if connection.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='run'"
-        ).fetchone() is None:
-            return None
-        row = connection.execute(
-            "SELECT runtime_state FROM run WHERE run_id=?", (run_id,)
-        ).fetchone()
-        return None if row is None else RuntimeState(row[0])
-    finally:
-        connection.close()
-
-
 def check_paper_start(
     config: RunConfig, database: Path, *, now: datetime
 ) -> Result[None]:
     """Refuse an obviously impossible start before asking for approval.
 
-    Writes nothing. ``open_paper_ledger`` is the authoritative check.
+    SQLite is not opened here: even a read-only connection writes the WAL
+    sidecars. ``open_paper_ledger`` checks the ledger after approval.
     """
     rules = check_public_rules(config.rules, now=now)
     if not rules.ok:
@@ -427,12 +411,9 @@ def check_paper_start(
     try:
         if database.parent.is_dir():
             StorageGuard().check_ledger(database)
-        if not database.exists():
-            return Result(None)
-        state = _stored_state(database, config.run_id)
-    except (OSError, ValueError, sqlite3.Error) as exc:
+    except (OSError, ValueError) as exc:
         return Result(None, "UNAVAILABLE", str(exc))
-    return Result(None) if state is None else _stopped(state)
+    return Result(None)
 
 
 def open_paper_ledger(

@@ -406,23 +406,43 @@ class PaperStartTests(_TempCase):
         config = _config("start")
         self.assertTrue(check_paper_start(config, database, now=self.now).ok)
         self.assertFalse(database.exists())
+
+        def refusal() -> str:
+            opened = open_paper_ledger(config, database, now=self.now)
+            if opened.ok:
+                opened.value.close()
+            return opened.code
+
         ledger = Ledger(database)
         self.assertTrue(ledger.initialize(config, tuple(Group)).ok)
         ledger.set_state("start", RuntimeState.PAPER_PAUSED, "test")
         ledger.close()
-        self.assertEqual(
-            check_paper_start(config, database, now=self.now).code, "PAPER_PAUSED"
-        )
+        self.assertEqual(refusal(), "PAPER_PAUSED")
         ledger = Ledger(database)
         self.assertTrue(ledger.claim_writer("start").ok)
         self.assertTrue(ledger.set_state("start", RuntimeState.PAPER_ACTIVE, "test").ok)
-        # Writer ownership needs a lock file, so it is checked after approval.
-        self.assertEqual(
-            open_paper_ledger(config, database, now=self.now).code, "CONFLICT"
-        )
+        self.assertEqual(refusal(), "CONFLICT")
         ledger.set_state("start", RuntimeState.HALTED_DATA, "test")
         ledger.close()
-        self.assertEqual(check_paper_start(config, database, now=self.now).code, "HALTED")
+        self.assertEqual(refusal(), "HALTED")
+
+    def test_preflight_leaves_wal_sidecars_untouched(self):
+        live = self.root / "live"
+        live.mkdir()
+        writer = Ledger(live / "paper.sqlite3")
+        self.addCleanup(writer.close)
+        self.assertTrue(writer.initialize(_config("start"), tuple(Group)).ok)
+        orphan = self.root / "orphan"
+        orphan.mkdir()
+        for name in ("paper.sqlite3", "paper.sqlite3-wal"):
+            (orphan / name).write_bytes((live / name).read_bytes())
+        for directory in (live, orphan):
+            with self.subTest(directory.name):
+                before = _tree(directory)
+                self.assertTrue(check_paper_start(
+                    _config("start"), directory / "paper.sqlite3", now=self.now
+                ).ok)
+                self.assertEqual(_tree(directory), before)
 
 
 class ApprovalBoundaryTests(_TempCase):
@@ -505,6 +525,27 @@ class ApprovalBoundaryTests(_TempCase):
             [("HALTED_RECONCILIATION",)],
         )
 
+    def test_stopped_conflicting_or_incomplete_ledgers_send_no_request(self):
+        halted = self._ledger("halted", "UPDATE run SET runtime_state='HALTED_DATA'")
+        incomplete = self._ledger(
+            "partial",
+            "INSERT INTO event_checkpoint VALUES"
+            "('partial','CASH','e1','2027-01-01T17:00:00+00:00')",
+        )
+        busy = self._ledger("busy")
+        writer = Ledger(busy)
+        self.addCleanup(writer.close)
+        self.assertTrue(writer.claim_writer("busy").ok)
+        for database, run_id, code in (
+            (halted, "halted", "HALTED"),
+            (incomplete, "partial", "HALTED"),
+            (busy, "busy", "CONFLICT"),
+        ):
+            with self.subTest(run_id):
+                self.assertEqual(
+                    self._paper(database, run_id, object), (code, False)
+                )
+
     def test_rules_that_expire_during_approval_create_nothing(self):
         database = self.root / "expired.sqlite3"
         checks = [Result(None), Result(None, "RULES_EXPIRED", "expired while waiting")]
@@ -574,7 +615,7 @@ class CompleteRunTests(_TempCase):
         )
         (run_dir / "observations.jsonl").write_bytes(data)
         manifest = json.loads((run_dir / "manifest.json").read_bytes())
-        manifest.update(saved_count=rows, **counts)
+        manifest.update({"saved_count": rows, **counts})
         manifest["files"]["observations.jsonl"] = {
             "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)
         }
@@ -593,6 +634,13 @@ class CompleteRunTests(_TempCase):
             ("broker", 3, {"broker_requests": 0}),
             ("transport", 3, {"transport_attempts": 2}),
             ("failed", 3, {"failed_count": 1}),
+            ("float", 3, {"attempts": 3.0}),
+            ("float-broker", 3, {"broker_requests": 3.0}),
+            ("float-transport", 3, {"transport_attempts": 3.0}),
+            ("float-saved", 3, {"saved_count": 3.0}),
+            ("float-failed", 3, {"failed_count": 0.0}),
+            ("bool-failed", 3, {"failed_count": False}),
+            ("bool-attempts", 3, {"attempts": True}),
         ):
             with self.subTest(name):
                 session = _write_session(self.root, [{}, {}], name=name)
