@@ -81,21 +81,22 @@ class HTTPSPublicTransport:
         self, *, grace_seconds: float = 0.25, force_seconds: float = 1.0
     ) -> bool:
         """Stop only this transport's active direct child and confirm its exit."""
-        process = self.active_process
-        if process is None:
-            return True
-        if process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=grace_seconds)
-            except subprocess.TimeoutExpired:
-                if process.poll() is None:
-                    process.kill()
+        with self._active_lock:
+            process = self._active_process
+            if process is None:
+                return True
+            if process.poll() is None:
+                process.terminate()
                 try:
-                    process.wait(timeout=force_seconds)
+                    process.wait(timeout=grace_seconds)
                 except subprocess.TimeoutExpired:
-                    return False
-        return process.poll() is not None
+                    if process.poll() is None:
+                        process.kill()
+                    try:
+                        process.wait(timeout=force_seconds)
+                    except subprocess.TimeoutExpired:
+                        return False
+            return process.poll() is not None
 
     @staticmethod
     def _build_opener():
@@ -147,11 +148,15 @@ class HTTPSPublicTransport:
                 self.calls += 1
             try:
                 if self._opener is self._safe_opener:
-                    return self._get_in_network_process(
+                    result = self._get_in_network_process(
                         request,
                         timeout_seconds=attempt_timeout,
                         max_response_bytes=max_response_bytes,
                     )
+                    if (result.ok or result.code not in {"TIMEOUT", "UNAVAILABLE"}
+                            or attempt == attempts - 1):
+                        return result
+                    continue
                 http_request = Request(url, method="GET", headers={"Accept": "application/json"})
                 with self._opener.open(http_request, timeout=attempt_timeout) as response:
                     if response.geturl() != url:
@@ -198,16 +203,14 @@ class HTTPSPublicTransport:
         )
         if time.monotonic() >= deadline:
             return Result(None, "DEADLINE_EXCEEDED", "observation deadline reached")
-        process = self._start_network_process(
-            request,
-            timeout_seconds=timeout_seconds,
-            max_response_bytes=max_response_bytes,
-        )
         with self._active_lock:
             if self._active_process is not None:
-                process.kill()
-                process.wait()
                 return Result(None, "BROKER_BUSY", "network process is already active")
+            process = self._start_network_process(
+                request,
+                timeout_seconds=timeout_seconds,
+                max_response_bytes=max_response_bytes,
+            )
             self._active_process = process
         payload = json.dumps(
             {
@@ -231,10 +234,14 @@ class HTTPSPublicTransport:
                     )):
                 self.stop_active(grace_seconds=0.05, force_seconds=1.0)
                 return Result(None, "RUNTIME_INVALID", "runtime guard rejected request")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self.stop_active(grace_seconds=0.05, force_seconds=1.0)
+                return Result(None, "DEADLINE_EXCEEDED", "observation deadline reached")
             try:
                 stdout, _ = process.communicate(
                     input=payload,
-                    timeout=timeout_seconds,
+                    timeout=min(timeout_seconds, remaining),
                 )
             except subprocess.TimeoutExpired:
                 deadline_expired = (

@@ -122,10 +122,13 @@ existing 4 MiB limit. A guard failure attempts a durable data halt. If that
 SQLite write fails, the process reports the failure and must not be restarted
 automatically or resumed without reconciliation.
 
-## Bounded Mock Observation
+## Bounded Observation
 
-The CLI supports only an explicitly offline Mock run. It does not make public
-HTTPS requests:
+The Observation CLI requires an explicit source: `--mock` for the offline Mock
+path or `--public` for the guarded Public path. Public Observation additionally
+requires exact terminal owner approval for the runtime and bounded request
+profile; selecting `--public` alone does not authorize network access. This Mock
+example does not make public HTTPS requests:
 
 ```bash
 mkdir -m 700 observations
@@ -141,9 +144,9 @@ The output directory must not already exist, and its parent must already exist.
 The command runs a fixed worker inside Bubblewrap, sends only allowlisted
 operations through the local Unix-socket Broker, and writes raw payloads,
 normalized data, provenance, and a digest-bearing Manifest. `--max-requests`
-is capped at 10 and duration at 120 seconds. Without `--mock`, the command
-fails closed before creating output. A Mock run is not public-network approval
-or evidence of current exchange rules.
+is capped at 10 and duration at 120 seconds. Without either `--mock` or
+`--public`, the command fails closed before creating output. A Mock run is not
+public-network approval or evidence of current exchange rules.
 
 Each saved row binds the Broker's UTC receipt time and operation to the raw
 payload digest, and records ingestion time separately. The Manifest is complete

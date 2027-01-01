@@ -33,6 +33,12 @@ from oikos import sandbox_probe
 from oikos.domain import Result
 from oikos.data import load_frozen_dataset
 from oikos.public_policy import PublicPolicy, PublicRequest
+from tests.observation_test_support import (
+    _bubblewrap_namespace_unavailable,
+    _bubblewrap_preflight_command,
+    _native_dependency_files,
+    require_bubblewrap,
+)
 
 
 _PROBE_APP_MODULES = (
@@ -53,39 +59,6 @@ _PROBE_APP_MODULES = (
     "sandbox_probe.py",
     "strategy.py",
 )
-
-
-def _native_dependency_files(executable):
-    ldd = shutil.which("ldd")
-    if ldd is None:
-        raise FileNotFoundError("ldd is required to resolve the native runtime closure")
-    completed = subprocess.run(
-        [ldd, str(executable)],
-        check=True,
-        close_fds=True,
-        capture_output=True,
-        text=True,
-    )
-    paths = set()
-    for line in completed.stdout.splitlines():
-        fields = line.split()
-        if "=>" in fields:
-            requested = fields[0]
-            target_index = fields.index("=>") + 1
-            if target_index >= len(fields):
-                continue
-            candidate = fields[target_index]
-            if requested.startswith("/") and Path(requested).is_file():
-                paths.add(Path(requested).absolute())
-        elif fields:
-            candidate = fields[0]
-        else:
-            continue
-        if candidate.startswith("/") and Path(candidate).is_file():
-            paths.add(Path(candidate).absolute())
-        elif candidate == "not":
-            raise RuntimeError(f"unresolved native dependency: {line}")
-    return tuple(sorted(paths, key=str))
 
 
 def _bubblewrap_runtime_files(app_root, python=sys.executable):
@@ -155,49 +128,6 @@ def _bubblewrap_runtime_files(app_root, python=sys.executable):
             if ".so" in dependency.name and dependency not in resolved_native:
                 pending.append(dependency)
     return tuple(sorted({path.absolute() for path in runtime_files}, key=str))
-
-
-def _bubblewrap_preflight_command(bubblewrap, executable):
-    executable = Path(executable).resolve(strict=True)
-    dependencies = _native_dependency_files(executable)
-    files = tuple(dict.fromkeys((executable, *dependencies)))
-    command = [
-        str(bubblewrap),
-        "--die-with-parent",
-        "--new-session",
-        "--unshare-user",
-        "--unshare-net",
-        "--unshare-pid",
-        "--clearenv",
-    ]
-    parents = dict.fromkeys(
-        parent
-        for path in files
-        for parent in BubblewrapRunner._ensure_parent_directories(str(path))
-    )
-    for parent in parents:
-        command.extend(("--dir", parent))
-    for path in files:
-        command.extend(("--ro-bind", str(path), str(path)))
-    command.extend(("--", str(executable)))
-    return command
-
-
-def _bubblewrap_namespace_unavailable(stderr):
-    normalized = stderr.casefold()
-    namespace_failure = any(
-        marker in normalized
-        for marker in (
-            "setting up uid map: operation not permitted",
-            "creating new namespace: operation not permitted",
-            "unshare: operation not permitted",
-            "setting up uid map: permission denied",
-            "creating new namespace: permission denied",
-        )
-    )
-    if namespace_failure:
-        return stderr.strip()
-    return None
 
 
 def _create_positive_outside_fixture(root):
@@ -297,34 +227,7 @@ class ActivationProtocolTests(unittest.TestCase):
         return root, app, state, runtime, dependency, make_runner
 
     def _require_bubblewrap(self):
-        bubblewrap = shutil.which("bwrap")
-        if bubblewrap is None:
-            self.skipTest("NOT_RUN: Bubblewrap executable is unavailable")
-        if shutil.which("ldd") is None:
-            self.fail("ldd is required to validate the Bubblewrap executable")
-        binary = Path("/bin/true").resolve()
-        command = _bubblewrap_preflight_command(bubblewrap, binary)
-        try:
-            capability = subprocess.run(
-                command,
-                check=False,
-                close_fds=True,
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-        except OSError as exc:
-            self.fail(f"Bubblewrap preflight could not execute: {type(exc).__name__}: {exc}")
-        except subprocess.TimeoutExpired:
-            self.fail("Bubblewrap preflight timed out")
-        if capability.returncode != 0:
-            unavailable = _bubblewrap_namespace_unavailable(capability.stderr)
-            if unavailable is not None:
-                self.skipTest(f"NOT_RUN: namespace creation denied: {unavailable}")
-            self.fail(
-                "Bubblewrap preflight failed outside namespace creation: "
-                f"exit {capability.returncode}: {capability.stderr.strip()}"
-            )
+        return require_bubblewrap(self)
 
     def test_runtime_file_manifest_excludes_unrelated_socket_and_marker(self):
         import socket

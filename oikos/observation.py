@@ -1345,11 +1345,11 @@ def _start_mock_runtime(
     worker = None
     context = None
     try:
-        server_thread.start()
-        thread_started = True
         _remaining_seconds(startup_deadline)
         worker = runner.start_probe()
         worker_holder[0] = worker
+        server_thread.start()
+        thread_started = True
         context = _MockRuntimeContext(
             server,
             worker,
@@ -1596,9 +1596,6 @@ def _store_worker_row(
             provider="mock" if source == "MOCK" else "bitbank",
         )
         if normalized.value is None or normalized.code not in {"OK", "NO_TRADE"}:
-            store.record_failure(operation)
-            return
-        if deadline is not None and time.monotonic() >= deadline:
             store.record_failure(operation)
             return
         normalized_payload = _observation_jsonable(dict(normalized.value))

@@ -80,7 +80,7 @@ Bubblewrap ChildにはRead-OnlyのApplication Tree、分離されたPrivate Stat
 
 ## 有限回数のMock Observation
 
-`--mock`は明示的に指定するオフラインMock経路です。この経路では実市場へのHTTPS Requestは行いません。Owner承認を伴う`--public`経路は後述します。
+Observation CLIでは`--mock`または`--public`によるSourceの明示が必要です。`--mock`はオフライン経路で、実市場へのHTTPS Requestは行いません。`--public`で公開観測を行うには、Runtimeと有限Request Profileに対する端末でのOwner承認が別途必要です。`--public`の指定だけでは通信は許可されません。
 
 ```bash
 mkdir -m 700 observations
@@ -92,7 +92,7 @@ python3 -m oikos observe \
   --max-duration-seconds 15
 ```
 
-このMock手順では、出力先は未作成で、親Directoryは作成済みである必要があります。固定WorkerをBubblewrap内で起動し、許可されたOperationだけをLocal Unix Socket Broker経由で実行します。Raw Payload、正規化データ、出所情報、Digest付きManifestを保存します。Request上限は10回、実行時間上限は120秒です。Mock実行は公開通信の承認や現行取引Ruleの証拠ではありません。
+このMock手順では、出力先は未作成で、親Directoryは作成済みである必要があります。固定WorkerをBubblewrap内で起動し、許可されたOperationだけをLocal Unix Socket Broker経由で実行します。Raw Payload、正規化データ、出所情報、Digest付きManifestを保存します。Request上限は10回、実行時間上限は120秒です。`--mock`と`--public`のどちらも指定しない場合、出力先を作成せず失敗します。Mock実行は公開通信の承認や現行取引Ruleの証拠ではありません。
 
 保存した各行では、Brokerが確認したUTC受信時刻とOperationをRaw Payload Digestに結び付け、保存時刻は別に記録します。Manifestを完了扱いにするには、設定したAttempt上限、BrokerとTransportの件数、Operation順序、Payload Receiptが一致する必要があります。起動とWorker停止には期限を設け、終端Manifestの保存失敗は完了扱いにせず明示します。
 

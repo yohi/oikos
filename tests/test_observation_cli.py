@@ -2,11 +2,14 @@ import argparse
 import io
 import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from oikos.__main__ import _scope_cli_paths, main
+from oikos.observation import RuntimeIdentity
 
 
 class ObservationCliTests(unittest.TestCase):
@@ -103,37 +106,68 @@ class ObservationCliTests(unittest.TestCase):
             finally:
                 os.chdir(original)
 
-        self.assertEqual(exit_code, 3)
-        run_public.assert_called_once()
-        run_mock.assert_not_called()
-        self.assertEqual(run_public.call_args.kwargs["run_id"], "run-public")
-        self.assertEqual(run_public.call_args.kwargs["max_requests"], 3)
-        self.assertFalse(output.exists())
+            self.assertEqual(exit_code, 3)
+            run_public.assert_called_once()
+            run_mock.assert_not_called()
+            self.assertEqual(run_public.call_args.kwargs["run_id"], "run-public")
+            self.assertEqual(run_public.call_args.kwargs["max_requests"], 3)
+            self.assertFalse(output.exists())
 
     def test_observe_public_without_terminal_approval_never_starts_market_transport(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
             root = Path(directory)
             (root / "observations").mkdir()
             output = root / "observations" / "blocked-public"
-            stderr = io.StringIO()
-            original = Path.cwd()
-            os.chdir(root)
-            try:
-                with patch("sys.stderr", stderr):
-                    exit_code = main([
-                        "observe",
-                        "--public",
-                        "--run-id", "blocked-public",
-                        "--output-dir", "observations/blocked-public",
-                        "--max-requests", "3",
-                        "--max-duration-seconds", "120",
-                    ])
-            finally:
-                os.chdir(original)
+            identity = RuntimeIdentity(
+                session_id="approval-test",
+                application_identity="sha256:application",
+                policy_digest="sha256:policy",
+                broker_pid=1,
+                broker_start_time="test-broker",
+                sandbox_pid=2,
+                sandbox_start_time="test-worker",
+                network_namespace="net:[test]",
+                socket_path="/run/oikos-test.sock",
+                socket_device=3,
+                socket_inode=4,
+                mount_digest="sha256:mounts",
+            )
+            context = SimpleNamespace(
+                identity=identity,
+                worker=Mock(),
+            )
+            context.worker.poll.return_value = None
+            transports = []
 
-        self.assertEqual(exit_code, 3)
-        self.assertIn("OBSERVATION_FAILED", stderr.getvalue())
-        self.assertFalse(output.exists())
+            def start_runtime(**kwargs):
+                transports.append(kwargs["transport"])
+                kwargs["before_worker_release"](context)
+
+            from oikos.observation import run_public_observation
+
+            with (
+                patch.object(RuntimeIdentity, "is_current", return_value=True),
+                patch("oikos.observation._start_mock_runtime", side_effect=start_runtime),
+            ):
+                with self.assertRaisesRegex(
+                    PermissionError, "OWNER_APPROVAL_REQUIRED"
+                ):
+                    run_public_observation(
+                        output_dir=output,
+                        run_id="blocked-public",
+                        max_requests=3,
+                        max_duration_seconds=120,
+                        app_root=Path.cwd(),
+                        python=sys.executable,
+                        bubblewrap="unused-in-test",
+                        runtime_files=(),
+                        _controlled_responses={},
+                        _approval_provider=lambda authority, runtime, profile: None,
+                    )
+
+            self.assertEqual(len(transports), 1)
+            self.assertEqual(transports[0].calls, 0)
+            self.assertFalse(output.exists())
 
     def test_observe_mock_rejects_limits_above_initial_profile(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:

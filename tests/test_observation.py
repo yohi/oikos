@@ -320,11 +320,14 @@ class ObservationBudgetTests(unittest.TestCase):
             patch("oikos.observation.os.write", return_value=1_000),
             patch("oikos.observation.os.read") as read_terminal,
             patch("oikos.observation.os.close"),
-            patch("oikos.observation.select.select", return_value=([], [], [])),
+            patch("oikos.observation.select.select", return_value=([], [], []))
+            as wait_for_terminal,
+            patch.object(RuntimeIdentity, "is_current", return_value=True),
         ):
             approval = authority.confirm_from_terminal(timeout_seconds=0.01)
 
         self.assertIsNone(approval)
+        wait_for_terminal.assert_called_once()
         read_terminal.assert_not_called()
 
     def test_owner_approval_rejects_oversized_terminal_input(self):
@@ -474,9 +477,9 @@ class ObservationBudgetTests(unittest.TestCase):
         )
 
     def test_public_mode_bubblewrap_e2e_uses_local_transport_and_bound_approval(self):
-        bubblewrap = shutil.which("bwrap")
-        if bubblewrap is None:
-            self.skipTest("Bubblewrap is unavailable")
+        from tests.observation_test_support import require_bubblewrap
+
+        bubblewrap = require_bubblewrap(self)
 
         from oikos.observation import _mock_public_payloads, run_public_observation
 
@@ -1260,6 +1263,8 @@ class ObservationBudgetTests(unittest.TestCase):
     def test_startup_launch_finishing_after_deadline_is_cleaned_up(self):
         from oikos.observation import _start_mock_runtime
 
+        events = []
+
         class FakeServer:
             def __init__(self, *args, **kwargs):
                 self.runtime_identity_factory = None
@@ -1276,6 +1281,7 @@ class ObservationBudgetTests(unittest.TestCase):
                 self.started = False
 
             def start(self):
+                events.append("broker-thread")
                 self.started = True
 
             def join(self, timeout=None):
@@ -1298,6 +1304,7 @@ class ObservationBudgetTests(unittest.TestCase):
                 pass
 
             def start_probe(self):
+                events.append("worker")
                 clock[0] = 2.0
                 return FakeWorker()
 
@@ -1325,6 +1332,65 @@ class ObservationBudgetTests(unittest.TestCase):
                 )
 
         stop.assert_called_once()
+        self.assertEqual(events, ["worker", "broker-thread"])
+
+    def test_accepted_worker_row_is_saved_even_after_persistence_deadline(self):
+        profile = ObservationProfile.initial_public_observation()
+        policy = PublicPolicy()
+        from tests.observation_test_support import ticker_payload_bytes
+
+        received_at = datetime.now(timezone.utc).replace(microsecond=0)
+        raw = ticker_payload_bytes()
+        row = {
+            "operation": "ticker",
+            "receipt_operation": "ticker",
+            "raw_payload_b64": base64.b64encode(raw).decode("ascii"),
+            "raw_payload_digest": hashlib.sha256(raw).hexdigest(),
+            "received_at": received_at.isoformat().replace("+00:00", "Z"),
+        }
+
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            output = Path(directory) / "run-1"
+            store = ObservationStore(
+                output,
+                run_id="run-1",
+                source="PUBLIC",
+                policy_digest="sha256:policy",
+                runtime_identity="sha256:runtime",
+                limits=ObservationLimits(maximum_http_attempts=1),
+                storage_guard=StorageGuard(StorageLimits(minimum_available_bytes=1)),
+            )
+            with patch("oikos.observation.time.monotonic", return_value=20.0):
+                _store_worker_row(
+                    row,
+                    store=store,
+                    profile=profile,
+                    policy=policy,
+                    expected_receipt=BrokerReceipt(
+                        "ticker",
+                        received_at,
+                        hashlib.sha256(raw).hexdigest(),
+                    ),
+                    base64_module=base64,
+                    normalize=normalize,
+                    no_duplicate_keys=_no_duplicate_keys,
+                    source="PUBLIC",
+                    deadline=19.0,
+                )
+            manifest = store.finish(
+                reason="DEADLINE_EXCEEDED",
+                attempts=1,
+                broker_requests=1,
+                transport_attempts=1,
+                expected_operations=("ticker",),
+            )
+            saved = json.loads((output / "observations.jsonl").read_text().strip())
+
+        self.assertEqual(saved["raw_payload"], raw.decode("utf-8"))
+        self.assertEqual(saved["raw_payload_digest"], hashlib.sha256(raw).hexdigest())
+        self.assertEqual(saved["provider"], "bitbank")
+        self.assertEqual(manifest["saved_count"], 1)
+        self.assertEqual(manifest["status"], "INCOMPLETE")
 
     def test_keyboard_interrupt_failure_records_incomplete_and_cleans_runtime(self):
         events = []
