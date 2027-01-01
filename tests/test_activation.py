@@ -16,7 +16,7 @@ import subprocess
 import sysconfig
 import time
 from datetime import datetime, timedelta, timezone
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from oikos.activation import (
     MAX_RESPONSE_BYTES,
@@ -32,7 +32,14 @@ from oikos.activation import (
 from oikos import sandbox_probe
 from oikos.domain import Result
 from oikos.data import load_frozen_dataset
+from oikos.public_broker import main as public_broker_main
 from oikos.public_policy import PublicPolicy, PublicRequest
+from tests.observation_test_support import (
+    _bubblewrap_namespace_unavailable,
+    _bubblewrap_preflight_command,
+    _native_dependency_files,
+    require_bubblewrap,
+)
 
 
 _PROBE_APP_MODULES = (
@@ -53,39 +60,6 @@ _PROBE_APP_MODULES = (
     "sandbox_probe.py",
     "strategy.py",
 )
-
-
-def _native_dependency_files(executable):
-    ldd = shutil.which("ldd")
-    if ldd is None:
-        raise FileNotFoundError("ldd is required to resolve the native runtime closure")
-    completed = subprocess.run(
-        [ldd, str(executable)],
-        check=True,
-        close_fds=True,
-        capture_output=True,
-        text=True,
-    )
-    paths = set()
-    for line in completed.stdout.splitlines():
-        fields = line.split()
-        if "=>" in fields:
-            requested = fields[0]
-            target_index = fields.index("=>") + 1
-            if target_index >= len(fields):
-                continue
-            candidate = fields[target_index]
-            if requested.startswith("/") and Path(requested).is_file():
-                paths.add(Path(requested).absolute())
-        elif fields:
-            candidate = fields[0]
-        else:
-            continue
-        if candidate.startswith("/") and Path(candidate).is_file():
-            paths.add(Path(candidate).absolute())
-        elif candidate == "not":
-            raise RuntimeError(f"unresolved native dependency: {line}")
-    return tuple(sorted(paths, key=str))
 
 
 def _bubblewrap_runtime_files(app_root, python=sys.executable):
@@ -155,49 +129,6 @@ def _bubblewrap_runtime_files(app_root, python=sys.executable):
             if ".so" in dependency.name and dependency not in resolved_native:
                 pending.append(dependency)
     return tuple(sorted({path.absolute() for path in runtime_files}, key=str))
-
-
-def _bubblewrap_preflight_command(bubblewrap, executable):
-    executable = Path(executable).resolve(strict=True)
-    dependencies = _native_dependency_files(executable)
-    files = tuple(dict.fromkeys((executable, *dependencies)))
-    command = [
-        str(bubblewrap),
-        "--die-with-parent",
-        "--new-session",
-        "--unshare-user",
-        "--unshare-net",
-        "--unshare-pid",
-        "--clearenv",
-    ]
-    parents = dict.fromkeys(
-        parent
-        for path in files
-        for parent in BubblewrapRunner._ensure_parent_directories(str(path))
-    )
-    for parent in parents:
-        command.extend(("--dir", parent))
-    for path in files:
-        command.extend(("--ro-bind", str(path), str(path)))
-    command.extend(("--", str(executable)))
-    return command
-
-
-def _bubblewrap_namespace_unavailable(stderr):
-    normalized = stderr.casefold()
-    namespace_failure = any(
-        marker in normalized
-        for marker in (
-            "setting up uid map: operation not permitted",
-            "creating new namespace: operation not permitted",
-            "unshare: operation not permitted",
-            "setting up uid map: permission denied",
-            "creating new namespace: permission denied",
-        )
-    )
-    if namespace_failure:
-        return stderr.strip()
-    return None
 
 
 def _create_positive_outside_fixture(root):
@@ -297,34 +228,7 @@ class ActivationProtocolTests(unittest.TestCase):
         return root, app, state, runtime, dependency, make_runner
 
     def _require_bubblewrap(self):
-        bubblewrap = shutil.which("bwrap")
-        if bubblewrap is None:
-            self.skipTest("NOT_RUN: Bubblewrap executable is unavailable")
-        if shutil.which("ldd") is None:
-            self.fail("ldd is required to validate the Bubblewrap executable")
-        binary = Path("/bin/true").resolve()
-        command = _bubblewrap_preflight_command(bubblewrap, binary)
-        try:
-            capability = subprocess.run(
-                command,
-                check=False,
-                close_fds=True,
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-        except OSError as exc:
-            self.fail(f"Bubblewrap preflight could not execute: {type(exc).__name__}: {exc}")
-        except subprocess.TimeoutExpired:
-            self.fail("Bubblewrap preflight timed out")
-        if capability.returncode != 0:
-            unavailable = _bubblewrap_namespace_unavailable(capability.stderr)
-            if unavailable is not None:
-                self.skipTest(f"NOT_RUN: namespace creation denied: {unavailable}")
-            self.fail(
-                "Bubblewrap preflight failed outside namespace creation: "
-                f"exit {capability.returncode}: {capability.stderr.strip()}"
-            )
+        return require_bubblewrap(self)
 
     def test_runtime_file_manifest_excludes_unrelated_socket_and_marker(self):
         import socket
@@ -1078,6 +982,201 @@ class ActivationProtocolTests(unittest.TestCase):
 
             self.assertFalse(thread.is_alive())
             self.assertEqual(upstream.calls, 2)
+
+    def test_broker_continues_after_temporary_accept_timeout(self):
+        import socket
+
+        broker = BrokerServer(
+            Path("unused.sock"),
+            PublicPolicy(),
+            object(),
+            allowed_uid=os.getuid(),
+            max_requests=1,
+        )
+        broker._listener = Mock()
+        calls = []
+
+        def serve_one():
+            calls.append("accept")
+            if len(calls) == 1:
+                raise socket.timeout()
+            broker.received_requests = 1
+            broker.requests = 1
+
+        broker.serve_one = serve_one
+        broker.serve_requests(1)
+
+        self.assertEqual(calls, ["accept", "accept"])
+
+    def test_broker_stops_after_configured_idle_deadline(self):
+        import socket
+
+        broker = BrokerServer(
+            Path("unused.sock"),
+            PublicPolicy(),
+            object(),
+            allowed_uid=os.getuid(),
+            max_requests=1,
+        )
+        broker._listener = Mock()
+        calls = []
+
+        def serve_one():
+            calls.append("accept")
+            raise socket.timeout()
+
+        broker.serve_one = serve_one
+        with patch(
+            "oikos.activation.time.monotonic",
+            side_effect=[10.0, 10.0, 12.0],
+        ):
+            with self.assertRaisesRegex(TimeoutError, "idle deadline"):
+                broker.serve_requests(1, idle_timeout_seconds=2.0)
+
+        self.assertEqual(calls, ["accept"])
+        broker._listener.settimeout.assert_called_once_with(2.0)
+
+    def test_broker_idle_deadline_applies_after_non_request_activity(self):
+        import socket
+
+        broker = BrokerServer(
+            Path("unused.sock"),
+            PublicPolicy(),
+            object(),
+            allowed_uid=os.getuid(),
+            max_requests=1,
+        )
+        broker._listener = Mock()
+        calls = []
+
+        def serve_one():
+            calls.append("accept")
+            if len(calls) == 2:
+                raise socket.timeout()
+
+        broker.serve_one = serve_one
+        with patch(
+            "oikos.activation.time.monotonic",
+            side_effect=[10.0, 10.0, 12.0],
+        ):
+            with self.assertRaisesRegex(TimeoutError, "idle deadline"):
+                broker.serve_requests(1, idle_timeout_seconds=2.0)
+
+        self.assertEqual(calls, ["accept"])
+
+    def test_broker_serve_requests_counts_per_call(self):
+        broker = BrokerServer(
+            Path("unused.sock"),
+            PublicPolicy(),
+            object(),
+            allowed_uid=os.getuid(),
+            max_requests=2,
+        )
+        broker._listener = Mock()
+        calls = []
+
+        def serve_one():
+            calls.append("accept")
+            broker.received_requests += 1
+
+        broker.serve_one = serve_one
+        broker.serve_requests(1)
+        broker.serve_requests(1)
+
+        self.assertEqual(calls, ["accept", "accept"])
+
+    def test_public_broker_uses_a_finite_idle_deadline(self):
+        with patch("oikos.public_broker.BrokerServer") as broker_type:
+            broker = broker_type.return_value
+            self.assertEqual(
+                public_broker_main(["--socket", "broker.sock", "--max-requests", "1"]),
+                0,
+            )
+
+        broker.serve_requests.assert_called_once_with(
+            1, idle_timeout_seconds=60.0
+        )
+        broker.close.assert_called_once_with()
+
+    def test_broker_serving_exits_cleanly_when_listener_closes(self):
+        broker = BrokerServer(
+            Path("unused.sock"),
+            PublicPolicy(),
+            object(),
+            allowed_uid=os.getuid(),
+            max_requests=1,
+        )
+        broker._listener = Mock()
+        calls = []
+
+        def serve_one():
+            if broker._listener is None:
+                raise RuntimeError("broker is not open")
+            calls.append("serve")
+            broker._listener = None
+
+        broker.serve_one = serve_one
+        broker.serve_requests(1)
+
+        self.assertEqual(calls, ["serve"])
+
+    def test_broker_serving_exits_cleanly_if_listener_closes_before_serve_one(self):
+        broker = BrokerServer(
+            Path("unused.sock"),
+            PublicPolicy(),
+            object(),
+            allowed_uid=os.getuid(),
+            max_requests=1,
+        )
+        broker._listener = Mock()
+
+        def serve_one():
+            broker._listener = None
+            raise RuntimeError("broker is not open")
+
+        broker.serve_one = serve_one
+        broker.serve_requests(1)
+
+    def test_runtime_probe_factory_failures_reply_with_runtime_invalid(self):
+        class TestConnection:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def settimeout(self, _timeout):
+                pass
+
+            def getsockopt(self, *_args):
+                import struct
+
+                return struct.pack("3i", os.getpid(), os.getuid(), os.getgid())
+
+        probe = b'{"id":"probe-1","type":"RUNTIME_PROBE"}'
+        for error in (OSError("failed"), ValueError("failed"),
+                      RuntimeError("failed"), TypeError("failed")):
+            with self.subTest(error=type(error).__name__):
+                connection = TestConnection()
+                broker = BrokerServer(
+                    Path("unused.sock"),
+                    PublicPolicy(),
+                    object(),
+                    allowed_uid=os.getuid(),
+                    runtime_identity_factory=Mock(side_effect=error),
+                    allow_runtime_probe=True,
+                )
+                broker._listener = Mock()
+                broker._listener.accept.return_value = (connection, None)
+
+                with (
+                    patch("oikos.activation._receive_frame", return_value=probe),
+                    patch.object(broker, "_reply") as reply,
+                ):
+                    broker.serve_one()
+
+                reply.assert_called_once()
+                self.assertEqual(reply.call_args.args[3], "RUNTIME_INVALID")
 
     def test_broker_rejects_runtime_identity_not_matching_live_peer(self):
         from oikos.observation import RuntimeIdentity

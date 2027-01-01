@@ -657,6 +657,33 @@ class SocketPublicTransport:
         self.last_receipt = decoded.value.receipt
         return Result(decoded.value.payload)
 
+    def probe_runtime(self, *, timeout_seconds: float = 5.0) -> Result[None]:
+        """Ask the host broker to capture peer identity without an operation."""
+        self._request_number += 1
+        request_id = f"p{os.getpid()}_{self._request_number}"
+        payload = json.dumps(
+            {"id": request_id, "type": "RUNTIME_PROBE"},
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
+                connection.settimeout(timeout_seconds)
+                connection.connect(str(self.socket_path))
+                _send_frame(connection, payload, MAX_REQUEST_BYTES)
+                response = json.loads(
+                    _receive_frame(connection, 4096).decode("utf-8"),
+                    object_pairs_hook=_no_duplicate_keys,
+                )
+        except (OSError, TimeoutError, ValueError, UnicodeError) as exc:
+            return Result(None, "BROKER_UNAVAILABLE", type(exc).__name__)
+        if (not isinstance(response, dict)
+                or response.get("id") != request_id
+                or response.get("code") != "RUNTIME_READY"
+                or response.get("ok") is not False):
+            return Result(None, "RUNTIME_INVALID", "broker rejected runtime probe")
+        return Result(None)
+
 
 def _typed_request(resolved, policy) -> PublicRequest | None:
     from .public_policy import ResolvedRequest
@@ -695,6 +722,7 @@ class BrokerServer:
         minimum_interval_seconds: float = 0.0,
         runtime_identity=None,
         runtime_identity_factory=None,
+        allow_runtime_probe: bool = False,
     ):
         if (isinstance(max_requests, bool) or not isinstance(max_requests, int)
                 or max_requests <= 0):
@@ -716,7 +744,9 @@ class BrokerServer:
         self.minimum_interval_seconds = minimum_interval_seconds
         self.runtime_identity = runtime_identity
         self.runtime_identity_factory = runtime_identity_factory
+        self.allow_runtime_probe = allow_runtime_probe
         self.requests = 0
+        self.received_requests = 0
         self.response_receipts: list[BrokerReceipt] = []
         self._last_request_at: float | None = None
         self._listener: socket.socket | None = None
@@ -764,9 +794,44 @@ class BrokerServer:
                 peer_pid, uid, _ = struct.unpack("3i", peer)
                 if uid != self.allowed_uid:
                     raise PermissionError("peer uid is not approved")
-                request_id, request = decode_operation(
-                    _receive_frame(connection, MAX_REQUEST_BYTES)
-                )
+                request_payload = _receive_frame(connection, MAX_REQUEST_BYTES)
+                if self.allow_runtime_probe:
+                    try:
+                        probe = json.loads(
+                            request_payload.decode("utf-8"),
+                            object_pairs_hook=_no_duplicate_keys,
+                        )
+                    except (UnicodeError, json.JSONDecodeError, ValueError):
+                        probe = None
+                    if (isinstance(probe, dict)
+                            and set(probe) == {"id", "type"}
+                            and probe.get("type") == "RUNTIME_PROBE"
+                            and isinstance(probe.get("id"), str)):
+                        request_id = probe["id"]
+                        if self.runtime_identity is None and self.runtime_identity_factory is not None:
+                            try:
+                                self.runtime_identity = self.runtime_identity_factory(peer_pid)
+                            except (OSError, ValueError, RuntimeError, TypeError):
+                                self._reply(
+                                    connection, request_id, False, "RUNTIME_INVALID", None,
+                                    "runtime identity could not be established",
+                                )
+                                return
+                        if (self.runtime_identity is None
+                                or peer_pid != self.runtime_identity.sandbox_pid
+                                or not self.runtime_identity.is_current()):
+                            self._reply(
+                                connection, request_id, False, "RUNTIME_INVALID", None,
+                                "runtime identity could not be established",
+                            )
+                        else:
+                            self._reply(
+                                connection, request_id, False, "RUNTIME_READY", None,
+                                "runtime identity captured; no operation was executed",
+                            )
+                        return
+                request_id, request = decode_operation(request_payload)
+                self.received_requests += 1
                 if self.runtime_identity is None and self.runtime_identity_factory is not None:
                     try:
                         self.runtime_identity = self.runtime_identity_factory(peer_pid)
@@ -834,14 +899,55 @@ class BrokerServer:
                 except OSError:
                     pass
 
-    def serve_requests(self, count: int) -> None:
+    def serve_requests(
+        self, count: int, *, idle_timeout_seconds: float | None = None
+    ) -> None:
         if (isinstance(count, bool) or not isinstance(count, int)
                 or count <= 0 or count > self.max_requests):
             raise ValueError("serve count is outside configured request limit")
+        if (idle_timeout_seconds is not None
+                and (isinstance(idle_timeout_seconds, bool)
+                     or not isinstance(idle_timeout_seconds, (int, float))
+                     or not math.isfinite(idle_timeout_seconds)
+                     or idle_timeout_seconds <= 0)):
+            raise ValueError("idle timeout must be a positive finite number")
         if self._listener is None:
             raise RuntimeError("broker is not open")
-        for _ in range(count):
-            self.serve_one()
+        idle_deadline = (
+            None
+            if idle_timeout_seconds is None
+            else time.monotonic() + idle_timeout_seconds
+        )
+        received_at_start = self.received_requests
+        while (
+            self._listener is not None
+            and self.received_requests - received_at_start < count
+        ):
+            accept_timeout = self.timeout_seconds
+            if idle_deadline is not None:
+                remaining = idle_deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("broker idle deadline exceeded")
+                accept_timeout = min(accept_timeout, remaining)
+            self._listener.settimeout(accept_timeout)
+            received_before = self.received_requests
+            try:
+                self.serve_one()
+            except socket.timeout:
+                if self._listener is None:
+                    return
+                if idle_deadline is not None and time.monotonic() >= idle_deadline:
+                    raise TimeoutError("broker idle deadline exceeded")
+            except RuntimeError:
+                if self._listener is None:
+                    return
+                raise
+            else:
+                if idle_deadline is not None:
+                    if self.received_requests > received_before:
+                        idle_deadline = time.monotonic() + idle_timeout_seconds
+                    elif time.monotonic() >= idle_deadline:
+                        raise TimeoutError("broker idle deadline exceeded")
 
     @staticmethod
     def _reply(connection, request_id, ok, code, body, reason, receipt=None) -> None:

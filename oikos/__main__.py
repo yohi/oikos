@@ -68,10 +68,16 @@ def _parser() -> argparse.ArgumentParser:
     observe.add_argument(
         "--max-duration-seconds", type=_positive_seconds, default=120.0
     )
-    observe.add_argument(
+    observation_source = observe.add_mutually_exclusive_group()
+    observation_source.add_argument(
         "--mock",
         action="store_true",
         help="use the offline local Mock transport (no public HTTPS)",
+    )
+    observation_source.add_argument(
+        "--public",
+        action="store_true",
+        help="request a bounded public observation after terminal owner approval",
     )
     return parser
 
@@ -121,10 +127,10 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def _run_observation(args: argparse.Namespace) -> int:
-    if not args.mock:
+    if not args.mock and not args.public:
         return _error(
             "PUBLIC_OBSERVATION_BLOCKED",
-            "this command only runs with --mock; no public approval is available",
+            "select --mock or --public explicitly; public mode still requires terminal approval",
         )
     if not isinstance(args.run_id, str) or not re.fullmatch(
         r"[A-Za-z0-9_-]{1,64}", args.run_id
@@ -133,12 +139,13 @@ def _run_observation(args: argparse.Namespace) -> int:
     if args.max_requests > 10 or args.max_duration_seconds > 120:
         return _error(
             "INVALID_INPUT",
-            "Mock Observation limits cannot exceed 10 requests or 120 seconds",
+            "Observation limits cannot exceed 10 requests or 120 seconds",
         )
     try:
-        from .observation import run_mock_observation
+        from .observation import run_mock_observation, run_public_observation
 
-        result = run_mock_observation(
+        run_observation = run_public_observation if args.public else run_mock_observation
+        result = run_observation(
             output_dir=args.output_dir,
             run_id=args.run_id,
             max_requests=args.max_requests,
@@ -149,6 +156,13 @@ def _run_observation(args: argparse.Namespace) -> int:
             runtime_files=(),
         )
     except (OSError, RuntimeError, ValueError) as exc:
+        if isinstance(exc, RuntimeError) and str(exc).startswith(
+            "PUBLIC_OBSERVATION_BLOCKED:"
+        ):
+            return _error(
+                "PUBLIC_OBSERVATION_BLOCKED",
+                str(exc).removeprefix("PUBLIC_OBSERVATION_BLOCKED:").lstrip(),
+            )
         return _error("OBSERVATION_FAILED", f"{type(exc).__name__}: {exc}")
     sys.stdout.write(json.dumps(result, sort_keys=True, separators=(",", ":")) + "\n")
     return 0 if result["manifest"]["status"] == "COMPLETE" else 3
