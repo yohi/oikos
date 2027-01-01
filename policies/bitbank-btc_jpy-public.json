@@ -10,7 +10,7 @@
   "candle_liquidity_qty": "0",
   "cancel_on_pause": true,
   "rules": {
-    "source_id": "bitbank-btc_jpy-spot@sha256:c2d499bbf793dd75",
+    "source_id": "bitbank-btc_jpy-spot@sha256:de61fd68a9682724",
     "effective_at": "2026-02-02T03:00:00Z",
     "min_qty": "0.0001",
     "qty_step": "0.0001",

@@ -47,9 +47,23 @@ RULE_RECORD: dict[str, object] = {
         "Oikos assumption: buy notional and positive fees round up to JPY 1, "
         "sell proceeds round down"
     ),
-    "unresolved_fields": [
+    # Backed by the official sources above.
+    "verified_fields": [
+        "min_qty",
+        "qty_step",
+        "price_step",
+        "max_qty",
+        "maker_rate",
+        "taker_rate",
+        "fee_formula",
+    ],
+    # Human Owner approved simulation assumptions, not exchange rules.
+    "assumed_fields": [
         "min_notional",
         "fee_and_notional_rounding",
+    ],
+    # UNKNOWN.
+    "unresolved_fields": [
         "pair_unit_effective_date",
         "historical_applicability_before_confirmed_at",
         "candlestick_timestamp_boundary_and_confirmation",
@@ -58,6 +72,14 @@ RULE_RECORD: dict[str, object] = {
 }
 
 MAXIMUM_CONFIRMATION_AGE = timedelta(days=7)
+
+# The Owner approved exactly these two assumptions; adding one needs a new approval.
+_APPROVED_ASSUMPTIONS = frozenset({"min_notional", "fee_and_notional_rounding"})
+# Every value the simulator applies to an order.
+_TRADED_FIELDS = (
+    "min_qty", "qty_step", "price_step", "max_qty", "maker_rate", "taker_rate",
+    "min_notional", "fee_and_notional_rounding",
+)
 
 
 def _utc(value: str) -> datetime:
@@ -94,10 +116,26 @@ def verified_rules() -> InstrumentRules:
     )
 
 
+def rule_field_status() -> dict[str, list[str]]:
+    """Classify the record; EXPIRED is a time check, see check_public_rules."""
+    return {
+        "VERIFIED": list(RULE_RECORD["verified_fields"]),
+        "ASSUMED": list(RULE_RECORD["assumed_fields"]),
+        "UNKNOWN": list(RULE_RECORD["unresolved_fields"]),
+    }
+
+
 def check_public_rules(rules: InstrumentRules, *, now: datetime) -> Result[None]:
     """Fail closed unless ``rules`` are the reviewed record and still current."""
     if rules != verified_rules():
         return Result(None, "RULES_UNVERIFIED", "rules differ from the reviewed record")
+    verified = set(RULE_RECORD["verified_fields"])
+    assumed = set(RULE_RECORD["assumed_fields"]) & _APPROVED_ASSUMPTIONS
+    if any(name not in verified | assumed for name in _TRADED_FIELDS):
+        return Result(
+            None, "RULES_UNVERIFIED",
+            "a traded rule value is neither verified nor an approved assumption",
+        )
     if now < rules.effective_at or now > confirmed_at() + MAXIMUM_CONFIRMATION_AGE:
         return Result(
             None,

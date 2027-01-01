@@ -43,7 +43,7 @@ python3 -m oikos backtest \
 
 ## 動作概要
 
-固定された合成観測データを、因果関係を保つOikosの時計と決定論的シミュレーターに渡します。仮想状態はSQLiteが所有し、比較グループは相互に独立しています。Mock Forwardテストは注入されたオフラインFixtureを使います。Python標準ライブラリーのHTTPS TransportはTLS検証、固定Allowlist、Runtime Guardを備えます。DNS、接続、TLS、Response読込みは個別の子Processで行い、Launcherが停止・回収します。有限Public Smoke Observationと1時間の収集は成功しましたが、長時間の接続継続性と一部の取引Rule（最小注文金額、丸め）は未検証です。
+固定された合成観測データを、因果関係を保つOikosの時計と決定論的シミュレーターに渡します。仮想状態はSQLiteが所有し、比較グループは相互に独立しています。Mock Forwardテストは注入されたオフラインFixtureを使います。Python標準ライブラリーのHTTPS TransportはTLS検証、固定Allowlist、Runtime Guardを備えます。DNS、接続、TLS、Response読込みは個別の子Processで行い、Launcherが停止・回収します。有限Public Smoke Observationと1時間の収集は成功しましたが、長時間の接続継続性と取引所の実際の最小注文金額と丸め規則は未検証です（Public Paperでは承認済みの仮定を使います）。
 
 ## ドキュメント
 

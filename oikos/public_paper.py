@@ -325,6 +325,7 @@ def import_recorded(
             if events[0].available_at < confirmed_at()
             else "CONFIRMED_BEFORE_OBSERVATION"
         ),
+        "assumed_rule_fields": RULE_RECORD["assumed_fields"],
         "unresolved_rule_fields": RULE_RECORD["unresolved_fields"],
         "gate_bounds": GATE_BOUNDS,
         "accepted_run_count": len(session.runs),

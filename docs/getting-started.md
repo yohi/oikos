@@ -71,8 +71,10 @@ Recorded evaluation replays observations that were already collected. It is not
 a forward paper result. Public Paper trades virtually while an approved, finite
 session collects. Neither places real orders or uses funds.
 
-The reviewed bitbank BTC/JPY rules and their unresolved fields are listed in
-[SPEC.md](../SPEC.md#recorded-public-evaluation-and-public-paper). The policy is
+The bitbank BTC/JPY rules are listed by status in
+[SPEC.md](../SPEC.md#recorded-public-evaluation-and-public-paper). A minimum
+notional of JPY 1 and rounding to JPY 1 against the virtual portfolio are
+Owner-approved assumptions, not confirmed exchange rules. The policy is
 `policies/bitbank-btc_jpy-public.json`. The rule confirmation expires seven days
 after 2027-01-01T18:30Z for live starts; re-verify the sources and update the
 record and policy together.
@@ -208,14 +210,15 @@ only when the configured attempt budget, Broker and transport counts, operation
 order, and payload receipts agree. Startup and worker shutdown are bounded; a
 failed terminal Manifest write is reported rather than treated as completion.
 
-Current exchange fees, quantity/price increments, minimum and maximum order
-sizes, and effective dates remain UNKNOWN. The official candle timestamp
+Rule status is recorded in
+[SPEC.md](../SPEC.md#recorded-public-evaluation-and-public-paper). The official candle timestamp
 boundary is not established by the pinned schema, so candlestick normalization
 returns `NO_TRADE`; it does not infer that a candle is confirmed. Public
 Observation requires runtime-matched boundary evidence and exact terminal owner
 authorization for the host/path/method and finite limits before any market
 request. Public Observation does not require trading rules. Public Paper
-additionally requires reviewed current rules, confirmed market state, fresh
+additionally requires current verified rules (plus the two approved
+assumptions), confirmed market state, fresh
 data, and a healthy reconciled ledger.
 
 ## Public Observation status

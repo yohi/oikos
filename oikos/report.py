@@ -9,6 +9,7 @@ from .broker import modeled_price
 from .data import canonical_json
 from .domain import Fill, Group, Portfolio, Side
 from .ledger import Ledger
+from .public_rules import rule_field_status, source_id
 
 
 def _ceil(value: Decimal) -> Decimal:
@@ -290,6 +291,7 @@ def _data_quality(provenance: Any, lineage: dict[str, Any]) -> dict[str, Any]:
         "session_status": lineage["session_status"],
         "session_gaps": lineage["session_gaps"],
         "rules_applicability": lineage["rules_applicability"],
+        "assumed_rule_fields": lineage["assumed_rule_fields"],
         "unresolved_rule_fields": lineage["unresolved_rule_fields"],
         "accepted_count": len(lineage["accepted"]),
         "excluded_count": len(excluded),
@@ -345,6 +347,12 @@ def _build_snapshot(
         else "LIVE_PUBLIC_PAPER" if mode == "PAPER" else "RECORDED_PUBLIC_DATA"
     )
     observed = ledger.snapshots(run_id, Group.CASH)
+    rule_status = {} if not public else {
+        # None: the run used a rule record other than the current one.
+        "field_status": (
+            rule_field_status() if config["rules"]["source_id"] == source_id() else None
+        )
+    }
     return {
         "schema_version": 1,
         "evaluation_mode": evaluation_mode,
@@ -365,6 +373,7 @@ def _build_snapshot(
             "source_id": config["rules"]["source_id"],
             "effective_at": config["rules"]["effective_at"],
             "synthetic": config["rules"]["source_id"].startswith("synthetic-"),
+            **rule_status,
         },
         "catalog_version": config["catalog_version"],
         "simulator_version": config["simulator_version"],

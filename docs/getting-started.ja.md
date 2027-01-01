@@ -52,7 +52,7 @@ Pause状態はSQLiteに保存されます。未約定注文の取消しと未使
 
 記録済みデータ評価は、取得済みの観測を再生するものです。Forward Paperの実績ではありません。Public Paperは、承認した有限Sessionの収集に合わせて仮想取引します。どちらも実注文や実資金は使いません。
 
-確認済みのbitbank BTC/JPY Ruleと未確認項目は[仕様書](../SPEC.md#recorded-public-evaluation-and-public-paper)に記載しています。Policyは`policies/bitbank-btc_jpy-public.json`です。Live開始に使えるRule確認は2027-01-01T18:30Zから7日で失効します。出典を再確認し、RecordとPolicyを同時に更新してください。
+bitbank BTC/JPY Ruleは状態ごとに[仕様書](../SPEC.md#recorded-public-evaluation-and-public-paper)へ記載しています。最小注文金額1 JPYと、仮想ポートフォリオに不利な方向への1 JPY単位の丸めは、Ownerが承認した仮定であり、確認済みの取引所Ruleではありません。Policyは`policies/bitbank-btc_jpy-public.json`です。Live開始に使えるRule確認は2027-01-01T18:30Zから7日で失効します。出典を再確認し、RecordとPolicyを同時に更新してください。
 
 記録済みSessionのオフライン評価（通信なし）。出力先は新規ファイルにしてください。元のDirectoryは変更しません。
 
@@ -142,7 +142,7 @@ python3 -m oikos observe \
 
 保存した各行では、Brokerが確認したUTC受信時刻とOperationをRaw Payload Digestに結び付け、保存時刻は別に記録します。Manifestを完了扱いにするには、設定したAttempt上限、BrokerとTransportの件数、Operation順序、Payload Receiptが一致する必要があります。起動とWorker停止には期限を設け、終端Manifestの保存失敗は完了扱いにせず明示します。
 
-現行取引所Fee、数量・価格Increment、最小・最大注文数量、適用日はUNKNOWNです。固定版Schemaでは公式CandlestickのTimestamp境界が確認できないため、正規化は`NO_TRADE`を返します。確定足と推測しません。Public Observationは、Runtimeに結び付いた通信境界Evidenceと、Host/Path/Methodおよび有限上限へのOwner端末承認が実行ごとに必要です。Public Observationには現行Ruleの確認は必要ありません。Public Paperにはさらに、確認済みの現行Rule、市場状態、Data鮮度、Ledger Reconciliationの確認が必要です。
+Ruleの状態は[仕様書](../SPEC.md#recorded-public-evaluation-and-public-paper)に記録しています。固定版Schemaでは公式CandlestickのTimestamp境界が確認できないため、正規化は`NO_TRADE`を返します。確定足と推測しません。Public Observationは、Runtimeに結び付いた通信境界Evidenceと、Host/Path/Methodおよび有限上限へのOwner端末承認が実行ごとに必要です。Public Observationには現行Ruleの確認は必要ありません。Public Paperにはさらに、確認済みの現行Rule（承認済みの仮定2項目を含む）、市場状態、Data鮮度、Ledger Reconciliationの確認が必要です。
 
 ## Public Observationの状態
 

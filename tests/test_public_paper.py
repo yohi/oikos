@@ -14,6 +14,7 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+from unittest.mock import patch
 
 from oikos.data import load_config, load_frozen_dataset
 from oikos.domain import Group, Mode, RuntimeState
@@ -171,8 +172,27 @@ class PublicRuleTests(unittest.TestCase):
         self.assertEqual(rules.maker_rate, Decimal("0"))
         self.assertEqual(rules.max_qty, Decimal("10"))
         self.assertEqual(rules.order_types, ("market",))
-        self.assertIn("min_notional", RULE_RECORD["unresolved_fields"])
         self.assertTrue(check_public_rules(rules, now=self.now).ok)
+
+    def test_only_the_owner_approved_values_are_assumed(self):
+        verified = set(RULE_RECORD["verified_fields"])
+        assumed = set(RULE_RECORD["assumed_fields"])
+        unknown = set(RULE_RECORD["unresolved_fields"])
+        self.assertEqual(assumed, {"min_notional", "fee_and_notional_rounding"})
+        self.assertFalse(verified & assumed or verified & unknown or assumed & unknown)
+        self.assertIn("candlestick_timestamp_boundary_and_confirmation", unknown)
+
+    def test_traded_value_neither_verified_nor_approved_fails_closed(self):
+        verified = [name for name in RULE_RECORD["verified_fields"] if name != "taker_rate"]
+        for assumed in (
+            RULE_RECORD["assumed_fields"],
+            [*RULE_RECORD["assumed_fields"], "taker_rate"],
+        ):
+            with patch.dict(RULE_RECORD, verified_fields=verified, assumed_fields=assumed):
+                self.assertEqual(
+                    check_public_rules(verified_rules(), now=self.now).code,
+                    "RULES_UNVERIFIED",
+                )
 
     def test_altered_or_synthetic_rules_fail_closed(self):
         for altered in (
@@ -323,6 +343,14 @@ class RecordedSessionTests(_TempCase):
         self.assertEqual(report["actual_subscription_funding_jpy"], Decimal("0"))
         self.assertFalse(any("Synthetic" in item for item in report["limitations"]))
         self.assertEqual(report["data_quality"]["excluded_count"], 1)
+        self.assertEqual(
+            report["data_quality"]["assumed_rule_fields"], RULE_RECORD["assumed_fields"]
+        )
+        status = report["instrument_rules"]["field_status"]
+        self.assertEqual(status["ASSUMED"], RULE_RECORD["assumed_fields"])
+        self.assertEqual(status["UNKNOWN"], RULE_RECORD["unresolved_fields"])
+        self.assertNotIn("min_notional", status["VERIFIED"])
+        self.assertNotIn("fee_and_notional_rounding", status["VERIFIED"])
 
         # The order is never executed on the observation that created it.
         fill = ledger.fills("replay", Group.HOLD)[0]

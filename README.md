@@ -33,14 +33,14 @@ See [Getting started](docs/getting-started.md) for replay, reporting, pause and 
 - Mock forward processing through the same Engine, Broker, SQLite ledger and checkpoints.
 - Frozen Dataset export and REPLAY with matching economic results.
 - Fixed public-request mapping and official response-schema normalization; public HTTPS is owner-approval-gated with a killable request process.
-- Offline evaluation of recorded public observations and owner-gated Public Paper behind reviewed bitbank rules and a market-state gate; FIXED_V1 is not evaluated for lack of verified candles.
+- Offline evaluation of recorded public observations and owner-gated Public Paper behind verified bitbank rules, two Owner-approved simulation assumptions (minimum notional, rounding) and a market-state gate; FIXED_V1 is not evaluated for lack of verified candles.
 - Restricted length-framed Unix-socket broker and finite Bubblewrap Mock E2E; `observe --public` is a fail-closed command, not a live-network authorization.
 - Bounded Mock Observation and a controlled PUBLIC-mode local E2E through the isolated worker, with raw-payload provenance and a digested run manifest; DNS/HTTPS process termination is tested locally, without external connectivity claims.
 - Finite foreground Collection Sessions composed from existing bounded runs, with aggregate approval, attempt/deadline/storage limits, and a digested session manifest.
 
 ## How it works
 
-Frozen, labelled synthetic observations feed Oikos's causal clock and deterministic simulator. SQLite owns virtual state. Each comparison group is isolated. Mock forward tests use injected offline fixtures. A Python standard-library HTTPS transport uses verified TLS, fixed requests, no proxies or redirects, and a tracked child process so DNS, connection, handshake and body-read work can be stopped by the launcher. One bounded public smoke observation and one one-hour collection succeeded; sustained availability and some trading-rule details (minimum notional, rounding) remain unverified.
+Frozen, labelled synthetic observations feed Oikos's causal clock and deterministic simulator. SQLite owns virtual state. Each comparison group is isolated. Mock forward tests use injected offline fixtures. A Python standard-library HTTPS transport uses verified TLS, fixed requests, no proxies or redirects, and a tracked child process so DNS, connection, handshake and body-read work can be stopped by the launcher. One bounded public smoke observation and one one-hour collection succeeded; sustained availability and the exchange's actual minimum notional and rounding remain unverified (Public Paper uses approved assumptions for them).
 
 ## Documentation
 
