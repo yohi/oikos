@@ -635,9 +635,7 @@ class CollectionSession:
                     now = self.monotonic()
                     if now > next_start:
                         record_missed_intervals(next_start, now)
-                        next_start = now + self.limits.collection_interval_seconds
                         persist_manifest()
-                        continue
                     if now >= deadline:
                         reason, status = "DEADLINE_EXCEEDED", "INCOMPLETE"
                         break

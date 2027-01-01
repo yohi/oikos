@@ -1010,7 +1010,7 @@ class CollectionSessionTests(unittest.TestCase):
             )
             self.assertEqual(manifest["missing_runs"], 0)
 
-    def test_delayed_wakeup_records_missed_intervals_without_catch_up_run(self):
+    def test_delayed_wakeup_records_misses_and_starts_one_late_run(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
             root = Path(temporary) / "delayed-wakeup"
             now = [0.0]
@@ -1045,8 +1045,8 @@ class CollectionSessionTests(unittest.TestCase):
 
             manifest = session.run()
 
-            self.assertEqual(len(wait_calls), 3)
-            self.assertEqual(started_at, [0.0, 240.0, 300.0])
+            self.assertEqual(len(wait_calls), 2)
+            self.assertEqual(started_at, [0.0, 180.0, 240.0])
             self.assertEqual(manifest["missed_intervals"], 2)
             self.assertEqual(manifest["missing_runs"], 2)
             self.assertEqual(manifest["status"], "INCOMPLETE")
@@ -1432,6 +1432,44 @@ class CollectionSessionTests(unittest.TestCase):
             self.assertEqual(saved_manifest["missing_runs"], 1)
             self.assertEqual(manifest["status"], "INCOMPLETE")
             self.assertEqual(saved_manifest["status"], "INCOMPLETE")
+            self.assertEqual(manifest["termination_reason"], "SCHEDULED_RUN_MISSED")
+
+    def test_repeated_slight_wait_delays_still_start_runs_and_record_misses(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
+            root = Path(temporary) / "repeated-wait-delay"
+            now = [0.0]
+            started = []
+
+            def run_one(output_dir, run_id, max_requests, **_):
+                started.append(now[0])
+                run_manifest = _write_run_manifest(output_dir, run_id, max_requests)
+                return {"manifest": run_manifest, "runtime_identity": run_id}
+
+            def delayed_wait(seconds):
+                now[0] += seconds + 0.25
+
+            session = CollectionSession(
+                session_id="repeated-wait-delay",
+                output_dir=root,
+                source="MOCK",
+                limits=CollectionLimits(
+                    maximum_session_duration_seconds=240,
+                    maximum_observation_runs=3,
+                    maximum_total_http_attempts=9,
+                ),
+                run_one=run_one,
+                monotonic=lambda: now[0],
+                wait=delayed_wait,
+            )
+
+            manifest = session.run()
+
+            self.assertEqual(len(started), 3)
+            self.assertAlmostEqual(started[1] - started[0], 60.25)
+            self.assertAlmostEqual(started[2] - started[1], 60.25)
+            self.assertEqual(manifest["missed_intervals"], 2)
+            self.assertEqual(manifest["missing_runs"], 2)
+            self.assertEqual(manifest["status"], "INCOMPLETE")
             self.assertEqual(manifest["termination_reason"], "SCHEDULED_RUN_MISSED")
 
     def test_slow_final_run_does_not_create_an_unplanned_missing_slot(self):
