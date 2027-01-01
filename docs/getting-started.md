@@ -131,7 +131,7 @@ profile; selecting `--public` alone does not authorize network access. This Mock
 example does not make public HTTPS requests:
 
 ```bash
-mkdir -m 700 observations
+test -d observations || mkdir -m 700 observations
 python3 -m oikos observe \
   --mock \
   --run-id mock-observation-example \
@@ -175,18 +175,21 @@ reaps that process at the absolute deadline, on runtime invalidation, or during
 interrupt cleanup; if graceful termination does not work it sends a forced
 kill. Deadline time and cleanup/manifest persistence time are separate.
 
-No external DNS, TLS, or exchange response has been checked. Do not run a live
-smoke test until the Human Owner has reviewed the local evidence and explicitly
-chooses to issue the exact terminal approval. `paper` remains `PAPER_BLOCKED`.
+One owner-approved smoke observation was completed on 2027-01-01 for bitbank
+BTC/JPY: ticker, depth and circuit-break information; 3 attempts, 3 saved,
+0 failed, COMPLETE. This is bounded evidence only, not a sustained-availability
+or current trading-rules claim. Do not start another live run without a separate
+Human Owner decision and exact terminal approval. `paper` remains `PAPER_BLOCKED`.
 
-The bounded Public Observation command for a later, explicitly approved smoke
-test is:
+For a future, separately approved smoke, use a new run ID and output directory;
+the original `observations/public-observation-smoke/` is existing evidence and
+must not be reused or overwritten:
 
 ```bash
 python3 -m oikos observe \
   --public \
-  --run-id public-observation-smoke \
-  --output-dir observations/public-observation-smoke \
+  --run-id public-observation-followup \
+  --output-dir observations/public-observation-followup \
   --max-requests 3 \
   --max-duration-seconds 120
 ```
@@ -200,6 +203,71 @@ orders, virtual orders, or LLM inference. Create the `observations` parent
 directory first; an existing run directory is never overwritten. The limits
 are at most 10 HTTP attempts, 120 seconds, and 16 MiB of run storage, with a
 minimum 10 GiB free-space check. Ctrl-C or deadline expiry stops the active
-HTTPS process before the worker and persists an `INCOMPLETE` manifest. External
-connectivity and response correctness remain unverified until an owner-approved
-run.
+HTTPS process before the worker and persists an `INCOMPLETE` manifest. The
+original smoke passed; no Collection Session or repeated real-market observation
+was run for this implementation.
+
+## Finite Collection Session
+
+`collect` starts existing bounded Observation Runs sequentially in one finite
+foreground session. It does not make any request unless `--public` is selected
+and the Human Owner approves the exact session at the controlling terminal.
+The supervisor keeps that session approval in memory only. Before each run, the
+existing launcher binds a shorter approval to that run's actual Runtime
+Identity. Restarting the supervisor never restores approval. `--mock` has no
+fallback to Public, and controlled-transport tests never use external HTTPS.
+
+An offline two-run example is:
+
+```bash
+mkdir -m 700 observations
+TMPDIR=/tmp /usr/bin/python3 -m oikos collect \
+  --mock \
+  --session-id mock-collection-example \
+  --output-dir observations/mock-collection-example \
+  --interval-seconds 60 \
+  --max-duration-seconds 180 \
+  --max-runs 2 \
+  --max-requests 6
+```
+
+Each run is limited to 3 HTTP attempts and 120 seconds. The session is limited
+to 60-second spacing, 3,600 seconds, 60 runs, 180 attempts, 16 MiB of managed
+storage, and 10 GiB minimum free space. The scheduler never overlaps runs or
+starts catch-up bursts. A new run is not launched with less than 60 seconds
+remaining in the session. Ctrl-C stops the foreground session; the active run
+uses the existing network-process/worker cleanup and records terminal evidence.
+An incomplete run or failed manifest stops the session.
+
+The future one-hour Public command below is a procedure only. It was **not**
+executed as part of implementation; run it only after a separate Human Owner
+decision to approve real-market collection. Ensure the parent directory exists
+and the destination does not already exist:
+
+```bash
+test -d observations || mkdir -m 700 observations
+TMPDIR=/tmp /usr/bin/python3 -m oikos collect \
+  --public \
+  --session-id public-collection-1h \
+  --output-dir observations/public-collection-1h \
+  --interval-seconds 60 \
+  --max-duration-seconds 3600 \
+  --max-runs 60 \
+  --max-requests 180
+```
+
+Before any network request, the trusted supervisor displays the session ID,
+application/policy identities, destination, source, exact bitbank BTC/JPY GET
+paths, interval, duration, run/attempt/storage limits, free-space requirement,
+stop method, and absence of orders/inference. The Human Owner must type the
+displayed session confirmation into that terminal. No terminal, refusal, typo,
+or timeout means no request. During collection, press Ctrl-C in the same
+foreground terminal to stop; do not start a second supervisor.
+
+The output is `observations/public-collection-1h/session-manifest.json` plus
+one existing-format run directory per started run under `runs/`. The session
+manifest records profile and policy digests, run references/digests, actual
+attempt and operation counts, gaps/failures, measured storage, terminal status
+and reason. Only a session with all scheduled runs successful is complete; a
+partial session is not a complete time series. Public Paper remains
+`PAPER_BLOCKED` regardless of observation results.

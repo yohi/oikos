@@ -399,6 +399,58 @@ class OwnerApprovalAuthority:
         expected = hmac.new(self._key, self._payload(approval), hashlib.sha256).hexdigest()
         return hmac.compare_digest(approval.signature, expected)
 
+    def approve_from_collection_session(
+        self,
+        session_authority,
+        session_approval,
+        *,
+        session_deadline: float,
+        run_number: int,
+    ) -> OwnerApproval | None:
+        """Mint a one-runtime approval only under a live in-memory session grant."""
+        from .collection import CollectionOwnerApprovalAuthority
+
+        now = time.monotonic()
+        if (not isinstance(session_authority, CollectionOwnerApprovalAuthority)
+                or not self.identity.is_current()
+                or now >= session_deadline
+                or not session_authority.permits_run(
+                    session_approval,
+                    run_id=self.run_id,
+                    output_dir=Path(session_authority.output_dir) / "runs",
+                    profile_digest=session_approval.profile_digest,
+                    run_number=run_number,
+                    maximum_attempts=self.profile.limits.maximum_http_attempts,
+                    maximum_storage_bytes=self.profile.limits.maximum_storage_bytes,
+                    now=now,
+                )):
+            return None
+        unsigned = OwnerApproval(
+            runtime_digest=self.identity.digest,
+            run_id=self.run_id,
+            output_dir=self.output_dir,
+            profile_digest=self._profile_digest(self.profile),
+            host=self.profile.host,
+            port=self.profile.port,
+            method=self.profile.method,
+            paths=tuple(
+                f"/{self.profile.pair}/{operation}"
+                for operation in self.profile.operations
+            ),
+            maximum_attempts=self.profile.limits.maximum_http_attempts,
+            expires_at=min(
+                now + self.profile.limits.maximum_duration_seconds,
+                session_deadline,
+                session_approval.expires_at,
+            ),
+            maximum_storage_bytes=self.profile.limits.maximum_storage_bytes,
+            signature="",
+        )
+        signature = hmac.new(
+            self._key, self._payload(unsigned), hashlib.sha256
+        ).hexdigest()
+        return OwnerApproval(**{**unsigned.__dict__, "signature": signature})
+
 
 class RuntimeBoundEgressGuard:
     """Requires an exact live runtime identity and an in-memory owner grant."""
@@ -746,6 +798,7 @@ def run_mock_observation(
     python: str,
     bubblewrap: str,
     runtime_files: tuple[Path, ...],
+    maximum_storage_bytes: int | None = None,
 ) -> dict:
     """Run the fixed Mock Observation Worker inside an actual Bubblewrap runtime."""
     import base64
@@ -761,6 +814,7 @@ def run_mock_observation(
         base_profile,
         max_requests=max_requests,
         max_duration_seconds=max_duration_seconds,
+        maximum_storage_bytes=maximum_storage_bytes,
         replace=replace,
     )
     _validate_observation_output(output_dir)
@@ -869,8 +923,13 @@ def run_public_observation(
     python: str,
     bubblewrap: str,
     runtime_files: tuple[Path, ...],
+    maximum_storage_bytes: int | None = None,
     _controlled_responses: dict[str, bytes] | None = None,
     _approval_provider=None,
+    _session_authority=None,
+    _session_approval=None,
+    _session_deadline: float | None = None,
+    _session_run_number: int | None = None,
 ) -> dict:
     """Run the guarded PUBLIC source path; controlled bytes are test-only."""
     import base64
@@ -886,6 +945,7 @@ def run_public_observation(
         profile,
         max_requests=max_requests,
         max_duration_seconds=max_duration_seconds,
+        maximum_storage_bytes=maximum_storage_bytes,
         replace=replace,
     )
     _validate_observation_output(output_dir)
@@ -918,7 +978,17 @@ def run_public_observation(
             run_id=run_id,
             output_dir=_resolve_observation_output_path(output_dir),
         )
-        if _approval_provider is None:
+        if _session_authority is not None:
+            if _session_deadline is None or _session_run_number is None:
+                approval = None
+            else:
+                approval = authority.approve_from_collection_session(
+                    _session_authority,
+                    _session_approval,
+                    session_deadline=_session_deadline,
+                    run_number=_session_run_number,
+                )
+        elif _approval_provider is None:
             approval = authority.confirm_from_terminal(
                 timeout_seconds=min(
                     30.0,
@@ -1117,6 +1187,7 @@ def _mock_observation_profile(
     *,
     max_requests: int,
     max_duration_seconds: float,
+    maximum_storage_bytes: int | None = None,
     replace,
 ) -> tuple[ObservationProfile, ObservationLimits]:
     if (isinstance(max_requests, bool) or not isinstance(max_requests, int)
@@ -1126,10 +1197,18 @@ def _mock_observation_profile(
             or not math.isfinite(max_duration_seconds)
             or not 0 < max_duration_seconds <= base_profile.limits.maximum_duration_seconds):
         raise ValueError("observation request or duration limit is invalid")
+    storage_limit = (
+        base_profile.limits.maximum_storage_bytes
+        if maximum_storage_bytes is None else maximum_storage_bytes
+    )
+    if (isinstance(storage_limit, bool) or not isinstance(storage_limit, int)
+            or not 1 <= storage_limit <= base_profile.limits.maximum_storage_bytes):
+        raise ValueError("observation storage limit is invalid")
     limits = replace(
         base_profile.limits,
         maximum_http_attempts=max_requests,
         maximum_duration_seconds=float(max_duration_seconds),
+        maximum_storage_bytes=storage_limit,
     )
     return replace(base_profile, limits=limits), limits
 

@@ -1,0 +1,582 @@
+import json
+import hashlib
+import hmac
+import shutil
+import sys
+import tempfile
+import unittest
+import time
+from pathlib import Path
+from oikos.observation import run_mock_observation
+from oikos.public_policy import PublicPolicy
+from oikos.observation import run_public_observation, _mock_public_payloads
+
+from oikos.collection import (
+    CollectionLimits,
+    CollectionOwnerApprovalAuthority,
+    SessionApproval,
+    CollectionSession,
+)
+
+
+def _write_run_manifest(output_dir, run_id, max_requests):
+    output_dir.mkdir(mode=0o700)
+    payload = b'{"test":"offline"}\n'
+    (output_dir / "observations.jsonl").write_bytes(payload)
+    operations = ("ticker", "depth", "circuit_break_info")[:max_requests]
+    manifest = {
+        "run_id": run_id,
+        "source": "MOCK",
+        "status": "COMPLETE",
+        "attempts": max_requests,
+        "broker_requests": max_requests,
+        "transport_attempts": max_requests,
+        "saved_count": max_requests,
+        "failed_count": 0,
+        "operation_counts": {
+            operation: 1 for operation in operations
+        },
+        "files": {
+            "observations.jsonl": {
+                "bytes": len(payload),
+                "sha256": hashlib.sha256(payload).hexdigest(),
+            }
+        },
+    }
+    manifest["manifest_digest"] = hashlib.sha256(
+        json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    (output_dir / "manifest.json").write_text(
+        json.dumps(manifest, sort_keys=True, separators=(",", ":")),
+        encoding="utf-8",
+    )
+    return manifest
+
+
+class CollectionLimitsTests(unittest.TestCase):
+    def test_rejects_limits_above_initial_public_profile(self):
+        with self.assertRaises(ValueError):
+            CollectionLimits(maximum_session_duration_seconds=3601)
+        with self.assertRaises(ValueError):
+            CollectionLimits(maximum_observation_runs=61)
+        with self.assertRaises(ValueError):
+            CollectionLimits(maximum_total_http_attempts=181)
+        with self.assertRaises(ValueError):
+            CollectionLimits(maximum_storage_bytes=16 * 1024 * 1024 + 1)
+
+    def test_session_approval_is_bound_to_profile_path_and_run_budget(self):
+        authority = CollectionOwnerApprovalAuthority(
+            session_id="session-a",
+            source="PUBLIC",
+            profile_digest="profile-a",
+            output_dir=Path.cwd() / "observations" / "session-a",
+            expires_at=100.0,
+            maximum_runs=2,
+            maximum_total_attempts=6,
+            maximum_storage_bytes=1024,
+        )
+        unsigned = SessionApproval(
+            session_id="session-a",
+            source="PUBLIC",
+            profile_digest="profile-a",
+            output_dir=str(Path.cwd() / "observations" / "session-a"),
+            expires_at=100.0,
+            maximum_runs=2,
+            maximum_total_attempts=6,
+            maximum_storage_bytes=1024,
+            signature="",
+        )
+        approval = SessionApproval(
+            **{
+                **unsigned.__dict__,
+                "signature": hmac.new(
+                    authority._key,
+                    authority._payload(unsigned),
+                    hashlib.sha256,
+                ).hexdigest(),
+            }
+        )
+
+        self.assertTrue(
+            authority.permits_run(
+                approval,
+                run_id="session-a-run-001",
+                output_dir=Path.cwd() / "observations" / "session-a" / "runs",
+                profile_digest="profile-a",
+                run_number=1,
+                maximum_attempts=3,
+                maximum_storage_bytes=1024,
+                now=99.0,
+            )
+        )
+        self.assertFalse(
+            authority.permits_run(
+                approval,
+                run_id="other-run",
+                output_dir=Path.cwd() / "observations" / "session-a" / "runs",
+                profile_digest="profile-a",
+                run_number=1,
+                maximum_attempts=3,
+                maximum_storage_bytes=1024,
+                now=99.0,
+            )
+        )
+        self.assertFalse(
+            authority.permits_run(
+                approval,
+                run_id="session-a-run-003",
+                output_dir=Path.cwd() / "observations" / "session-a" / "runs",
+                profile_digest="profile-a",
+                run_number=3,
+                maximum_attempts=3,
+                maximum_storage_bytes=1024,
+                now=99.0,
+            )
+        )
+        self.assertFalse(
+            authority.permits_run(
+                approval,
+                run_id="session-a-run-001",
+                output_dir=Path.cwd() / "observations" / "session-a" / "runs",
+                profile_digest="profile-a",
+                run_number=1,
+                maximum_attempts=4,
+                maximum_storage_bytes=1024,
+                now=99.0,
+            )
+        )
+        self.assertFalse(
+            authority.permits_run(
+                approval,
+                run_id="session-a-run-001",
+                output_dir=Path.cwd() / "observations" / "session-a" / "runs",
+                profile_digest="profile-a",
+                run_number=1,
+                maximum_attempts=3,
+                maximum_storage_bytes=1024,
+                now=100.0,
+            )
+        )
+        restarted_authority = CollectionOwnerApprovalAuthority(
+            session_id="session-a",
+            source="PUBLIC",
+            profile_digest="profile-a",
+            output_dir=Path.cwd() / "observations" / "session-a",
+            expires_at=100.0,
+            maximum_runs=2,
+            maximum_total_attempts=6,
+            maximum_storage_bytes=1024,
+        )
+        self.assertFalse(restarted_authority.verifies(approval))
+
+
+class CollectionSessionTests(unittest.TestCase):
+    def test_ambiguous_run_failure_consumes_reserved_attempts(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
+            root = Path(temporary) / "collection-failed"
+
+            def fail_run(**_):
+                raise RuntimeError("worker cleanup could not be confirmed")
+
+            session = CollectionSession(
+                session_id="collection-failed",
+                output_dir=root,
+                source="MOCK",
+                limits=CollectionLimits(
+                    maximum_session_duration_seconds=120,
+                    maximum_observation_runs=2,
+                    maximum_total_http_attempts=6,
+                ),
+                run_one=fail_run,
+            )
+
+            with self.assertRaisesRegex(RuntimeError, "cleanup"):
+                session.run()
+            manifest = json.loads(
+                (root / "session-manifest.json").read_text(encoding="utf-8")
+            )
+
+            self.assertEqual(manifest["http_attempts"], 3)
+            self.assertEqual(manifest["reserved_http_attempts"], 0)
+            self.assertEqual(manifest["failed_runs"], 1)
+            self.assertEqual(manifest["status"], "INCOMPLETE")
+
+    def test_attempt_budget_is_shared_and_final_run_can_reserve_one_attempt(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
+            root = Path(temporary) / "collection-budget"
+            requests = []
+
+            def run_one(output_dir, run_id, max_requests, **_):
+                requests.append(max_requests)
+                run_manifest = _write_run_manifest(
+                    output_dir, run_id, max_requests
+                )
+                return {"manifest": run_manifest, "runtime_identity": run_id}
+
+            session = CollectionSession(
+                session_id="collection-budget",
+                output_dir=root,
+                source="MOCK",
+                limits=CollectionLimits(
+                    maximum_session_duration_seconds=3600,
+                    maximum_observation_runs=3,
+                    maximum_total_http_attempts=4,
+                ),
+                run_one=run_one,
+                wait=lambda _seconds: None,
+            )
+
+            manifest = session.run()
+
+            self.assertEqual(requests, [3, 1])
+            self.assertEqual(manifest["http_attempts"], 4)
+            self.assertEqual(manifest["started_runs"], 2)
+            self.assertEqual(manifest["status"], "COMPLETE")
+
+    def test_storage_preflight_stops_before_creating_session(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
+            root = Path(temporary) / "must-not-create"
+            starts = []
+            session = CollectionSession(
+                session_id="storage-preflight",
+                output_dir=root,
+                source="MOCK",
+                limits=CollectionLimits(maximum_session_duration_seconds=60),
+                run_one=lambda **kwargs: starts.append(kwargs),
+                minimum_free_storage_bytes=10**20,
+            )
+
+            with self.assertRaisesRegex(OSError, "minimum free storage"):
+                session.run()
+
+            self.assertEqual(starts, [])
+            self.assertFalse(root.exists())
+
+    def test_session_does_not_start_run_without_minimum_run_window(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
+            root = Path(temporary) / "short-window"
+            now = [0.0]
+            starts = []
+
+            def one_slow_run(output_dir, run_id, max_requests, **_):
+                starts.append(run_id)
+                run_manifest = _write_run_manifest(
+                    output_dir, run_id, max_requests
+                )
+                now[0] += 70
+                return {
+                    "manifest": run_manifest,
+                    "runtime_identity": "runtime-one",
+                }
+
+            session = CollectionSession(
+                session_id="short-window",
+                output_dir=root,
+                source="MOCK",
+                limits=CollectionLimits(
+                    maximum_session_duration_seconds=100,
+                    maximum_observation_runs=2,
+                    maximum_total_http_attempts=6,
+                ),
+                run_one=one_slow_run,
+                monotonic=lambda: now[0],
+                wait=lambda seconds: now.__setitem__(0, now[0] + seconds),
+            )
+
+            manifest = session.run()
+
+            self.assertEqual(len(starts), 1)
+            self.assertEqual(manifest["status"], "INCOMPLETE")
+            self.assertEqual(
+                manifest["termination_reason"], "DEADLINE_RUN_WINDOW_TOO_SHORT"
+            )
+            self.assertEqual(manifest["missed_intervals"], 1)
+
+    def test_two_public_source_runs_are_controlled_and_runtime_bound(self):
+        bubblewrap = shutil.which("bwrap")
+        if bubblewrap is None:
+            self.skipTest("Bubblewrap is unavailable")
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
+            root = Path(temporary)
+            output = root / "observations" / "public-control-e2e"
+            output.parent.mkdir(mode=0o700)
+            limits = CollectionLimits(
+                maximum_session_duration_seconds=3600,
+                maximum_observation_runs=2,
+                maximum_attempts_per_run=3,
+                maximum_total_http_attempts=6,
+            )
+            policy_identity = PublicPolicy().digest
+            profile_digest = hashlib.sha256(
+                json.dumps(
+                    {
+                        "provider": "bitbank",
+                        "pair": "btc_jpy",
+                        "operations": [
+                            "ticker",
+                            "depth",
+                            "circuit_break_info",
+                        ],
+                        "scheme": "https",
+                        "host": "public.bitbank.cc",
+                        "port": 443,
+                        "method": "GET",
+                        "limits": {
+                            "collection_interval_seconds": 60.0,
+                            "maximum_session_duration_seconds": 3600,
+                            "maximum_observation_runs": 2,
+                            "maximum_attempts_per_run": 3,
+                            "maximum_total_http_attempts": 6,
+                            "maximum_storage_bytes": 16 * 1024 * 1024,
+                            "minimum_free_storage_bytes": 10 * 1024 * 1024 * 1024,
+                        },
+                        "application_identity": "oikos.collection.v1",
+                        "policy_identity": policy_identity,
+                        "real_orders": False,
+                        "virtual_orders": False,
+                        "llm_inference": False,
+                        "paid_fallback": False,
+                    },
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode()
+            ).hexdigest()
+            expires_at = time.monotonic() + 3600
+            authority = CollectionOwnerApprovalAuthority(
+                session_id="public-control-e2e",
+                source="PUBLIC",
+                profile_digest=profile_digest,
+                output_dir=output,
+                expires_at=expires_at,
+                maximum_runs=2,
+                maximum_total_attempts=6,
+                maximum_storage_bytes=limits.maximum_storage_bytes,
+                policy_identity=policy_identity,
+            )
+            unsigned = SessionApproval(
+                session_id="public-control-e2e",
+                source="PUBLIC",
+                profile_digest=profile_digest,
+                output_dir=str(output.resolve()),
+                expires_at=expires_at,
+                maximum_runs=2,
+                maximum_total_attempts=6,
+                maximum_storage_bytes=limits.maximum_storage_bytes,
+                signature="",
+            )
+            approval = SessionApproval(
+                **{
+                    **unsigned.__dict__,
+                    "signature": hmac.new(
+                        authority._key,
+                        authority._payload(unsigned),
+                        hashlib.sha256,
+                    ).hexdigest(),
+                }
+            )
+
+            def run_one(**kwargs):
+                return run_public_observation(
+                    app_root=Path.cwd(),
+                    python=sys.executable,
+                    bubblewrap=bubblewrap,
+                    runtime_files=(),
+                    _controlled_responses=_mock_public_payloads(),
+                    **{
+                        key: value
+                        for key, value in kwargs.items()
+                        if key not in {
+                            "session_authority",
+                            "session_approval",
+                            "session_deadline",
+                            "session_run_number",
+                        }
+                    },
+                    _session_authority=kwargs["session_authority"],
+                    _session_approval=kwargs["session_approval"],
+                    _session_deadline=kwargs["session_deadline"],
+                    _session_run_number=kwargs["session_run_number"],
+                )
+
+            session = CollectionSession(
+                session_id="public-control-e2e",
+                output_dir=output,
+                source="PUBLIC",
+                limits=limits,
+                run_one=run_one,
+                approval_authority=authority,
+                approval=approval,
+                policy_identity=policy_identity,
+                wait=lambda _seconds: None,
+            )
+
+            manifest = session.run()
+
+            self.assertEqual(manifest["status"], "COMPLETE")
+            self.assertEqual(manifest["completed_runs"], 2)
+            self.assertEqual(manifest["http_attempts"], 6)
+            self.assertEqual(manifest["broker_requests"], 6)
+            self.assertEqual(manifest["transport_attempts"], 6)
+            self.assertEqual(manifest["saved_count"], 6)
+            self.assertEqual(len({run["runtime_identity"] for run in manifest["runs"]}), 2)
+
+    def test_two_real_bubblewrap_mock_runs_have_distinct_runtime_receipts(self):
+        bubblewrap = shutil.which("bwrap")
+        if bubblewrap is None:
+            self.skipTest("Bubblewrap is unavailable")
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
+            root = Path(temporary)
+            output = root / "observations" / "collection-e2e"
+            output.parent.mkdir(mode=0o700)
+            now = [0.0]
+
+            def run_one(**kwargs):
+                return run_mock_observation(
+                    app_root=Path.cwd(),
+                    python=sys.executable,
+                    bubblewrap=bubblewrap,
+                    runtime_files=(),
+                    **kwargs,
+                )
+
+            session = CollectionSession(
+                session_id="collection-e2e",
+                output_dir=output,
+                source="MOCK",
+                limits=CollectionLimits(
+                    maximum_session_duration_seconds=3600,
+                    maximum_observation_runs=2,
+                    maximum_attempts_per_run=3,
+                    maximum_total_http_attempts=6,
+                ),
+                run_one=run_one,
+                monotonic=lambda: now[0],
+                wait=lambda _seconds: None,
+            )
+
+            manifest = session.run()
+            runs = manifest["runs"]
+
+            self.assertEqual(manifest["status"], "COMPLETE")
+            self.assertEqual(manifest["completed_runs"], 2)
+            self.assertEqual(manifest["http_attempts"], 6)
+            self.assertEqual(manifest["saved_count"], 6)
+            self.assertEqual(len({item["runtime_identity"] for item in runs}), 2)
+            self.assertEqual([item["worker_returncode"] for item in runs], [0, 0])
+            self.assertTrue(
+                all(
+                    json.loads(
+                        (output / item["manifest_path"]).read_text(
+                            encoding="utf-8"
+                        )
+                    )["status"] == "COMPLETE"
+                    for item in runs
+                )
+            )
+
+    def test_runs_sequentially_and_writes_digested_session_manifest(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
+            root = Path(temporary) / "collection-test"
+            starts = []
+
+            def run_one(output_dir: Path, run_id: str, max_requests: int, **_):
+                starts.append(run_id)
+                run_manifest = _write_run_manifest(
+                    output_dir, run_id, max_requests
+                )
+                return {
+                    "manifest": run_manifest,
+                    "runtime_identity": f"runtime-{run_id}",
+                }
+
+            now = [0.0]
+            session = CollectionSession(
+                session_id="collection-test",
+                output_dir=root,
+                source="MOCK",
+                limits=CollectionLimits(
+                    collection_interval_seconds=60,
+                    maximum_session_duration_seconds=3600,
+                    maximum_observation_runs=3,
+                    maximum_attempts_per_run=3,
+                    maximum_total_http_attempts=9,
+                ),
+                run_one=run_one,
+                monotonic=lambda: now[0],
+                wait=lambda seconds: now.__setitem__(0, now[0] + seconds),
+            )
+
+            result = session.run()
+            manifest = json.loads(
+                (root / "session-manifest.json").read_text(encoding="utf-8")
+            )
+
+            self.assertEqual(starts, ["collection-test-run-001"] * 1
+                             + ["collection-test-run-002"]
+                             + ["collection-test-run-003"])
+            self.assertEqual(result["status"], "COMPLETE")
+            self.assertEqual(manifest["completed_runs"], 3)
+            self.assertEqual(manifest["http_attempts"], 9)
+            self.assertEqual(len(manifest["runs"]), 3)
+            self.assertTrue(all(item["manifest_sha256"] for item in manifest["runs"]))
+            unsigned = dict(manifest)
+            digest = unsigned.pop("manifest_digest")
+            self.assertEqual(
+                digest,
+                hashlib.sha256(
+                    json.dumps(
+                        unsigned, sort_keys=True, separators=(",", ":")
+                    ).encode()
+                ).hexdigest(),
+            )
+            self.assertEqual(manifest["storage_bytes"], sum(
+                path.stat().st_size
+                for path in root.rglob("*")
+                if path.is_file()
+            ))
+
+    def test_stops_without_catch_up_burst_after_late_run(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
+            root = Path(temporary) / "collection-late"
+            now = [0.0]
+            started = []
+
+            def late_run(output_dir: Path, run_id: str, max_requests: int, **_):
+                started.append((run_id, now[0]))
+                now[0] += 2.5
+                run_manifest = _write_run_manifest(
+                    output_dir, run_id, max_requests
+                )
+                return {
+                    "manifest": run_manifest,
+                    "runtime_identity": f"runtime-{run_id}",
+                }
+
+            session = CollectionSession(
+                session_id="collection-late",
+                output_dir=root,
+                source="MOCK",
+                limits=CollectionLimits(
+                    collection_interval_seconds=60,
+                    maximum_session_duration_seconds=120,
+                    maximum_observation_runs=4,
+                    maximum_attempts_per_run=3,
+                    maximum_total_http_attempts=12,
+                ),
+                run_one=late_run,
+                monotonic=lambda: now[0],
+                wait=lambda seconds: now.__setitem__(0, now[0] + seconds),
+            )
+
+            result = session.run()
+
+            self.assertEqual(len(started), 2)
+            self.assertGreaterEqual(started[1][1] - started[0][1], 60)
+            self.assertEqual(result["status"], "INCOMPLETE")
+            self.assertEqual(
+                result["termination_reason"], "DEADLINE_RUN_WINDOW_TOO_SHORT"
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
