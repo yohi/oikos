@@ -811,6 +811,40 @@ class CollectionSessionTests(unittest.TestCase):
                         self.assertEqual(started, [])
                         self.assertEqual(manifest["reserved_http_attempts"], 3)
 
+    def test_fallback_manifest_write_failure_is_logged(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
+            root = Path(temporary) / "fallback-manifest-failure"
+
+            class FailingFallbackSession(CollectionSession):
+                write_count = 0
+
+                def _write_manifest(self, manifest):
+                    self.write_count += 1
+                    if self.write_count == 3:
+                        raise OSError("primary manifest failure")
+                    if self.write_count == 4:
+                        raise OSError("fallback manifest failure")
+                    return super()._write_manifest(manifest)
+
+            session = FailingFallbackSession(
+                session_id="fallback-manifest-failure",
+                output_dir=root,
+                source="MOCK",
+                limits=CollectionLimits(
+                    maximum_session_duration_seconds=120,
+                    maximum_observation_runs=1,
+                    maximum_total_http_attempts=3,
+                ),
+                run_one=lambda **_: None,
+                minimum_free_storage_bytes=0,
+            )
+
+            with self.assertLogs("oikos.collection", level="ERROR") as captured:
+                with self.assertRaisesRegex(OSError, "primary manifest failure"):
+                    session.run()
+
+        self.assertIn("fallback manifest failure", captured.output[0])
+
     def test_terminal_manifest_sync_failure_downgrades_visible_status(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
             root = Path(temporary) / "terminal-manifest-sync-failure"
@@ -1053,6 +1087,71 @@ class CollectionSessionTests(unittest.TestCase):
             self.assertEqual(
                 manifest["termination_reason"], "SCHEDULED_RUN_MISSED"
             )
+
+    def test_small_wakeup_jitter_does_not_count_the_started_run_as_missed(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
+            root = Path(temporary) / "wakeup-jitter"
+            now = [0.0]
+            started_at = []
+
+            def one_run(output_dir, run_id, max_requests, **_):
+                started_at.append(now[0])
+                run_manifest = _write_run_manifest(output_dir, run_id, max_requests)
+                return {"manifest": run_manifest, "runtime_identity": run_id}
+
+            def jittered_wait(seconds):
+                now[0] += seconds + 0.001
+
+            session = CollectionSession(
+                session_id="wakeup-jitter",
+                output_dir=root,
+                source="MOCK",
+                limits=CollectionLimits(
+                    maximum_session_duration_seconds=240,
+                    maximum_observation_runs=2,
+                    maximum_total_http_attempts=6,
+                ),
+                run_one=one_run,
+                monotonic=lambda: now[0],
+                wait=jittered_wait,
+                minimum_free_storage_bytes=0,
+            )
+
+            manifest = session.run()
+
+        self.assertEqual(len(started_at), 2)
+        self.assertAlmostEqual(started_at[1], 60.001)
+        self.assertEqual(manifest["missed_intervals"], 0)
+        self.assertEqual(manifest["missing_runs"], 0)
+        self.assertEqual(manifest["status"], "COMPLETE")
+
+    def test_none_run_result_uses_verified_manifest_without_result_fields(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
+            root = Path(temporary) / "none-run-result"
+
+            def one_run(output_dir, run_id, max_requests, **_):
+                _write_run_manifest(output_dir, run_id, max_requests)
+                return None
+
+            session = CollectionSession(
+                session_id="none-run-result",
+                output_dir=root,
+                source="MOCK",
+                limits=CollectionLimits(
+                    maximum_session_duration_seconds=120,
+                    maximum_observation_runs=1,
+                    maximum_total_http_attempts=3,
+                ),
+                run_one=one_run,
+                minimum_free_storage_bytes=0,
+            )
+
+            manifest = session.run()
+
+        self.assertEqual(manifest["completed_runs"], 1)
+        self.assertIsNone(manifest["runs"][0]["runtime_identity"])
+        self.assertIsNone(manifest["runs"][0]["worker_returncode"])
+        self.assertEqual(manifest["status"], "COMPLETE")
 
     def test_reservation_persistence_time_cannot_shrink_run_window(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
@@ -1434,7 +1533,7 @@ class CollectionSessionTests(unittest.TestCase):
             self.assertEqual(saved_manifest["status"], "INCOMPLETE")
             self.assertEqual(manifest["termination_reason"], "SCHEDULED_RUN_MISSED")
 
-    def test_repeated_slight_wait_delays_still_start_runs_and_record_misses(self):
+    def test_repeated_slight_wait_delays_do_not_count_started_runs_as_missed(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
             root = Path(temporary) / "repeated-wait-delay"
             now = [0.0]
@@ -1467,10 +1566,9 @@ class CollectionSessionTests(unittest.TestCase):
             self.assertEqual(len(started), 3)
             self.assertAlmostEqual(started[1] - started[0], 60.25)
             self.assertAlmostEqual(started[2] - started[1], 60.25)
-            self.assertEqual(manifest["missed_intervals"], 2)
-            self.assertEqual(manifest["missing_runs"], 2)
-            self.assertEqual(manifest["status"], "INCOMPLETE")
-            self.assertEqual(manifest["termination_reason"], "SCHEDULED_RUN_MISSED")
+            self.assertEqual(manifest["missed_intervals"], 0)
+            self.assertEqual(manifest["missing_runs"], 0)
+            self.assertEqual(manifest["status"], "COMPLETE")
 
     def test_slow_final_run_does_not_create_an_unplanned_missing_slot(self):
         for maximum_runs, maximum_attempts in ((1, 3), (3, 3)):

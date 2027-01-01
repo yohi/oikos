@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import logging
 import math
 import os
 import re
@@ -18,6 +19,7 @@ from pathlib import Path
 from typing import Callable
 
 
+_LOGGER = logging.getLogger(__name__)
 _MARKET_OPERATIONS = frozenset({"ticker", "depth", "circuit_break_info"})
 _OPERATION_LABEL = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
 
@@ -584,7 +586,10 @@ class CollectionSession:
                 raise
 
         def record_missed_intervals(
-            scheduled_start: float, observed_at: float
+            scheduled_start: float,
+            observed_at: float,
+            *,
+            include_scheduled_start: bool = True,
         ) -> None:
             latest_eligible_start = deadline - 60
             schedulable_until = min(observed_at, latest_eligible_start)
@@ -595,7 +600,7 @@ class CollectionSession:
                         (schedulable_until - scheduled_start)
                         // self.limits.collection_interval_seconds
                     )
-                    + 1
+                    + int(include_scheduled_start)
                 )
             available_followup_runs = max(
                 0,
@@ -634,7 +639,9 @@ class CollectionSession:
                     self.wait(min(next_start - now, deadline - now))
                     now = self.monotonic()
                     if now > next_start:
-                        record_missed_intervals(next_start, now)
+                        record_missed_intervals(
+                            next_start, now, include_scheduled_start=False
+                        )
                         persist_manifest()
                     if now >= deadline:
                         reason, status = "DEADLINE_EXCEEDED", "INCOMPLETE"
@@ -840,8 +847,16 @@ class CollectionSession:
                     "transport_attempts": run_manifest.get("transport_attempts"),
                     "saved_count": run_manifest.get("saved_count", 0),
                     "failed_count": run_manifest.get("failed_count", 0),
-                    "runtime_identity": result.get("runtime_identity"),
-                    "worker_returncode": result.get("worker_returncode"),
+                    "runtime_identity": (
+                        result.get("runtime_identity")
+                        if isinstance(result, dict)
+                        else None
+                    ),
+                    "worker_returncode": (
+                        result.get("worker_returncode")
+                        if isinstance(result, dict)
+                        else None
+                    ),
                     "manifest_path": str(run_manifest_path.relative_to(self.output_dir)),
                     "manifest_sha256": hashlib.sha256(
                         run_manifest_path.read_bytes()
@@ -911,7 +926,7 @@ class CollectionSession:
                 manifest["termination_reason"] = reason
                 try:
                     self._write_manifest(manifest)
-                except BaseException:
-                    pass
+                except OSError:
+                    _LOGGER.exception("Fallback session manifest write failed")
                 raise
         return manifest
