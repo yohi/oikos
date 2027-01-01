@@ -276,6 +276,9 @@ def _run_collection(args: argparse.Namespace) -> int:
         session_approval=None,
         session_deadline: float | None = None,
         session_run_number: int | None = None,
+        session_reserved_run_output_dir: Path | None = None,
+        session_reserved_attempts: int | None = None,
+        session_reserved_storage_bytes: int | None = None,
     ) -> dict:
         kwargs = {
             "output_dir": output_dir,
@@ -295,6 +298,11 @@ def _run_collection(args: argparse.Namespace) -> int:
                     "_session_approval": session_approval,
                     "_session_deadline": session_deadline,
                     "_session_run_number": session_run_number,
+                    "_session_reserved_run_output_dir": (
+                        session_reserved_run_output_dir
+                    ),
+                    "_session_reserved_attempts": session_reserved_attempts,
+                    "_session_reserved_storage_bytes": session_reserved_storage_bytes,
                 }
             )
         return run_observation(**kwargs)

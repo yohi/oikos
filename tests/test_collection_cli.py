@@ -11,6 +11,36 @@ from oikos.__main__ import main
 
 
 class CollectionCliTests(unittest.TestCase):
+    def test_incomplete_session_manifest_uses_incomplete_exit_status(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
+            root = Path(temporary)
+            (root / "observations").mkdir()
+            stdout = io.StringIO()
+            original = Path.cwd()
+            os.chdir(root)
+            try:
+                with (
+                    patch("sys.stdout", stdout),
+                    patch(
+                        "oikos.collection.CollectionSession.run",
+                        return_value={"status": "INCOMPLETE"},
+                    ),
+                ):
+                    result = main([
+                        "collect",
+                        "--mock",
+                        "--session-id", "incomplete-session",
+                        "--output-dir", "observations/incomplete-session",
+                        "--max-duration-seconds", "120",
+                        "--max-runs", "2",
+                        "--max-requests", "6",
+                    ])
+            finally:
+                os.chdir(original)
+
+            self.assertEqual(result, 3)
+            self.assertEqual(json.loads(stdout.getvalue())["status"], "INCOMPLETE")
+
     def test_collect_mock_never_falls_back_to_public_source(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
             root = Path(temporary)

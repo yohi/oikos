@@ -556,8 +556,18 @@ class CollectionSession:
         reason = "RUN_BUDGET_EXHAUSTED"
         status = "COMPLETE"
         reserved_total = 0
+
+        def persist_manifest() -> dict:
+            nonlocal reason, status
+            try:
+                return self._write_manifest(manifest)
+            except BaseException:
+                status = "INCOMPLETE"
+                reason = "SESSION_MANIFEST_WRITE_FAILED"
+                raise
+
         try:
-            self._write_manifest(manifest)
+            persist_manifest()
             while manifest["started_runs"] < self.limits.maximum_observation_runs:
                 now = self.monotonic()
                 if now >= deadline:
@@ -576,6 +586,12 @@ class CollectionSession:
                     now = self.monotonic()
                     if now >= deadline:
                         reason, status = "DEADLINE_EXCEEDED", "INCOMPLETE"
+                        break
+                    if deadline - now < self.limits.collection_interval_seconds:
+                        reason, status = (
+                            "DEADLINE_RUN_WINDOW_TOO_SHORT",
+                            "INCOMPLETE",
+                        )
                         break
                 remaining = (
                     self.limits.maximum_total_http_attempts
@@ -615,18 +631,29 @@ class CollectionSession:
                 ):
                     reason, status = "OWNER_APPROVAL_EXPIRED", "INCOMPLETE"
                     break
-                run_started_at = self.monotonic()
                 reserved_total += run_attempts
                 manifest["started_runs"] += 1
                 manifest["reserved_http_attempts"] = reserved_total
-                self._write_manifest(manifest)
+                persist_manifest()
+                now = self.monotonic()
+                if now >= deadline:
+                    manifest["missing_runs"] += 1
+                    reason, status = "DEADLINE_EXCEEDED", "INCOMPLETE"
+                    break
+                if deadline - now < self.limits.collection_interval_seconds:
+                    manifest["missing_runs"] += 1
+                    reason, status = (
+                        "DEADLINE_RUN_WINDOW_TOO_SHORT",
+                        "INCOMPLETE",
+                    )
+                    break
                 try:
                     run_kwargs = dict(
                         output_dir=run_dir,
                         run_id=run_id,
                         max_requests=run_attempts,
                         max_duration_seconds=min(
-                            120.0, max(0.001, deadline - self.monotonic())
+                            120.0, max(0.001, deadline - now)
                         ),
                         maximum_storage_bytes=run_storage_limit,
                     )
@@ -637,8 +664,29 @@ class CollectionSession:
                                 "session_approval": self.approval,
                                 "session_deadline": deadline,
                                 "session_run_number": run_number,
+                                "session_reserved_run_output_dir": run_dir,
+                                "session_reserved_attempts": run_attempts,
+                                "session_reserved_storage_bytes": run_storage_limit,
                             }
                         )
+                    run_started_at = self.monotonic()
+                    if run_started_at >= deadline:
+                        manifest["missing_runs"] += 1
+                        reason, status = "DEADLINE_EXCEEDED", "INCOMPLETE"
+                        break
+                    if (
+                        deadline - run_started_at
+                        < self.limits.collection_interval_seconds
+                    ):
+                        manifest["missing_runs"] += 1
+                        reason, status = (
+                            "DEADLINE_RUN_WINDOW_TOO_SHORT",
+                            "INCOMPLETE",
+                        )
+                        break
+                    run_kwargs["max_duration_seconds"] = min(
+                        120.0, deadline - run_started_at
+                    )
                     result = self.run_one(**run_kwargs)
                 except BaseException:
                     manifest["failed_runs"] += 1
@@ -726,7 +774,7 @@ class CollectionSession:
                         )
                 if manifest["storage_bytes"] > self.limits.maximum_storage_bytes:
                     reason, status = "STORAGE_GUARD", "INCOMPLETE"
-                self._write_manifest(manifest)
+                persist_manifest()
                 if status != "COMPLETE":
                     break
                 run_ended_at = self.monotonic()
@@ -753,6 +801,9 @@ class CollectionSession:
         except KeyboardInterrupt:
             reason, status = "OWNER_STOPPED", "INCOMPLETE"
         finally:
+            if status == "COMPLETE" and manifest["missed_intervals"]:
+                status = "INCOMPLETE"
+                reason = "SCHEDULED_RUN_MISSED"
             if status != "COMPLETE":
                 manifest["missing_runs"] = min(
                     self.limits.maximum_observation_runs,
@@ -766,5 +817,16 @@ class CollectionSession:
             manifest["ended_at"] = self.utc_now().astimezone(timezone.utc).isoformat()
             manifest["status"] = status
             manifest["termination_reason"] = reason
-            self._write_manifest(manifest)
+            try:
+                persist_manifest()
+            except BaseException:
+                status = "INCOMPLETE"
+                reason = "SESSION_MANIFEST_WRITE_FAILED"
+                manifest["status"] = status
+                manifest["termination_reason"] = reason
+                try:
+                    self._write_manifest(manifest)
+                except BaseException:
+                    pass
+                raise
         return manifest

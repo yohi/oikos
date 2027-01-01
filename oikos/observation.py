@@ -88,7 +88,13 @@ class ObservationProfile:
 class ObservationBudget:
     """A monotonic, finite HTTP-attempt budget shared by a runtime."""
 
-    def __init__(self, limits: ObservationLimits, *, started_at: float):
+    def __init__(
+        self,
+        limits: ObservationLimits,
+        *,
+        started_at: float,
+        absolute_deadline: float | None = None,
+    ):
         if isinstance(started_at, bool) or not isinstance(started_at, (int, float)):
             raise ValueError("start time must be a nonnegative monotonic value")
         try:
@@ -99,14 +105,27 @@ class ObservationBudget:
             ) from exc
         if not math.isfinite(start_time) or start_time < 0:
             raise ValueError("start time must be a nonnegative monotonic value")
+        if absolute_deadline is not None:
+            if (
+                isinstance(absolute_deadline, bool)
+                or not isinstance(absolute_deadline, (int, float))
+                or not math.isfinite(absolute_deadline)
+                or absolute_deadline < 0
+            ):
+                raise ValueError("absolute deadline must be a nonnegative monotonic value")
+            absolute_deadline = float(absolute_deadline)
         self.limits = limits
         self.started_at = start_time
+        self.absolute_deadline = absolute_deadline
         self.attempts = 0
         self._last_attempt_at: float | None = None
 
     @property
     def deadline(self) -> float:
-        return self.started_at + self.limits.maximum_duration_seconds
+        run_deadline = self.started_at + self.limits.maximum_duration_seconds
+        if self.absolute_deadline is None:
+            return run_deadline
+        return min(run_deadline, self.absolute_deadline)
 
     def begin_attempt(self, *, now: float) -> Result[int]:
         if isinstance(now, bool) or not isinstance(now, (int, float)) or now < 0:
@@ -406,12 +425,30 @@ class OwnerApprovalAuthority:
         *,
         session_deadline: float,
         run_number: int,
+        reserved_run_output_dir: Path,
+        reserved_maximum_attempts: int,
+        reserved_maximum_storage_bytes: int,
     ) -> OwnerApproval | None:
         """Mint a one-runtime approval only under a live in-memory session grant."""
         from .collection import CollectionOwnerApprovalAuthority
 
         now = time.monotonic()
-        if (not isinstance(session_authority, CollectionOwnerApprovalAuthority)
+        if not isinstance(session_authority, CollectionOwnerApprovalAuthority):
+            return None
+        try:
+            expected_run_dir = (
+                Path(session_authority.output_dir) / "runs" / self.run_id
+            ).resolve()
+            actual_run_dir = Path(self.output_dir).resolve()
+            reserved_run_dir = Path(reserved_run_output_dir).resolve()
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return None
+        if (
+                actual_run_dir != expected_run_dir
+                or reserved_run_dir != expected_run_dir
+                or reserved_maximum_attempts != self.profile.limits.maximum_http_attempts
+                or reserved_maximum_storage_bytes
+                != self.profile.limits.maximum_storage_bytes
                 or not self.identity.is_current()
                 or now >= session_deadline
                 or not session_authority.permits_run(
@@ -420,10 +457,11 @@ class OwnerApprovalAuthority:
                     output_dir=Path(session_authority.output_dir) / "runs",
                     profile_digest=session_approval.profile_digest,
                     run_number=run_number,
-                    maximum_attempts=self.profile.limits.maximum_http_attempts,
-                    maximum_storage_bytes=self.profile.limits.maximum_storage_bytes,
+                    maximum_attempts=reserved_maximum_attempts,
+                    maximum_storage_bytes=reserved_maximum_storage_bytes,
                     now=now,
-                )):
+                )
+        ):
             return None
         unsigned = OwnerApproval(
             runtime_digest=self.identity.digest,
@@ -930,6 +968,9 @@ def run_public_observation(
     _session_approval=None,
     _session_deadline: float | None = None,
     _session_run_number: int | None = None,
+    _session_reserved_run_output_dir: Path | None = None,
+    _session_reserved_attempts: int | None = None,
+    _session_reserved_storage_bytes: int | None = None,
 ) -> dict:
     """Run the guarded PUBLIC source path; controlled bytes are test-only."""
     import base64
@@ -950,11 +991,25 @@ def run_public_observation(
     )
     _validate_observation_output(output_dir)
     started_at = time.monotonic()
+    absolute_deadline = started_at + limits.maximum_duration_seconds
+    if _session_authority is not None:
+        if _session_deadline is None or _session_approval is None:
+            raise PermissionError("OWNER_APPROVAL_REQUIRED: session deadline is missing")
+        absolute_deadline = min(
+            absolute_deadline,
+            _session_deadline,
+            _session_approval.expires_at,
+        )
     startup_deadline = min(
         started_at + limits.maximum_duration_seconds,
         started_at + _RUNTIME_STARTUP_TIMEOUT_SECONDS,
+        absolute_deadline,
     )
-    budget = ObservationBudget(limits, started_at=started_at)
+    budget = ObservationBudget(
+        limits,
+        started_at=started_at,
+        absolute_deadline=absolute_deadline,
+    )
     policy = PublicPolicy()
     transport = (
         HTTPSPublicTransport(policy, budget=budget)
@@ -979,7 +1034,13 @@ def run_public_observation(
             output_dir=_resolve_observation_output_path(output_dir),
         )
         if _session_authority is not None:
-            if _session_deadline is None or _session_run_number is None:
+            if (
+                _session_deadline is None
+                or _session_run_number is None
+                or _session_reserved_run_output_dir is None
+                or _session_reserved_attempts is None
+                or _session_reserved_storage_bytes is None
+            ):
                 approval = None
             else:
                 approval = authority.approve_from_collection_session(
@@ -987,6 +1048,9 @@ def run_public_observation(
                     _session_approval,
                     session_deadline=_session_deadline,
                     run_number=_session_run_number,
+                    reserved_run_output_dir=_session_reserved_run_output_dir,
+                    reserved_maximum_attempts=_session_reserved_attempts,
+                    reserved_maximum_storage_bytes=_session_reserved_storage_bytes,
                 )
         elif _approval_provider is None:
             approval = authority.confirm_from_terminal(

@@ -207,6 +207,61 @@ class PublicPolicyTests(unittest.TestCase):
             self.assertTrue(result_holder[0].ok)
             self.assertTrue(second_marker.exists())
 
+    def test_transport_rejects_response_after_absolute_session_deadline(self):
+        import base64
+        import json
+
+        class EnabledPolicy(PublicPolicy):
+            boundary_verified = True
+
+        class Guard:
+            def allow_https(self, method, host, path):
+                return True
+
+        class CompletedProcess:
+            returncode = 0
+
+            def poll(self):
+                return self.returncode
+
+            def communicate(self, input=None, timeout=None):
+                response = {
+                    "ok": True,
+                    "body_b64": base64.b64encode(b"{}").decode("ascii"),
+                }
+                return json.dumps(response).encode("utf-8"), b""
+
+        class FinishedTransport(HTTPSPublicTransport):
+            def _start_network_process(
+                self, request, *, timeout_seconds, max_response_bytes
+            ):
+                return CompletedProcess()
+
+        budget = ObservationBudget(
+            ObservationLimits(
+                maximum_http_attempts=1,
+                maximum_duration_seconds=100,
+                request_timeout_seconds=5,
+            ),
+            started_at=10.0,
+            absolute_deadline=15.0,
+        )
+        policy = EnabledPolicy()
+        transport = FinishedTransport(policy, Guard(), budget=budget)
+        request = policy.resolve(PublicRequest("ticker", "btc_jpy")).value
+        with patch(
+            "oikos.public_data.time.monotonic",
+            side_effect=(10.0, 10.0, 10.0, 10.0, 16.0),
+        ):
+            result = transport.get(
+                request,
+                timeout_seconds=5,
+                max_response_bytes=1024,
+            )
+
+        self.assertEqual(result.code, "DEADLINE_EXCEEDED")
+        self.assertEqual(budget.attempts, 1)
+
     def test_transport_does_not_send_request_after_deadline_during_process_start(self):
         class EnabledPolicy(PublicPolicy):
             boundary_verified = True

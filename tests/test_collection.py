@@ -169,6 +169,139 @@ class CollectionLimitsTests(unittest.TestCase):
         )
         self.assertFalse(restarted_authority.verifies(approval))
 
+    def test_runtime_approval_rejects_run_path_or_reservation_mismatch(self):
+        import hmac
+        from dataclasses import replace
+        from unittest.mock import patch
+
+        from oikos.observation import (
+            ObservationLimits,
+            ObservationProfile,
+            OwnerApprovalAuthority,
+            RuntimeIdentity,
+        )
+
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
+            root = Path(temporary) / "session"
+            session_authority = CollectionOwnerApprovalAuthority(
+                session_id="session-a",
+                source="PUBLIC",
+                profile_digest="session-profile",
+                output_dir=root,
+                expires_at=100.0,
+                maximum_runs=2,
+                maximum_total_attempts=6,
+                maximum_storage_bytes=4096,
+            )
+            unsigned = SessionApproval(
+                session_id="session-a",
+                source="PUBLIC",
+                profile_digest="session-profile",
+                output_dir=str(root.resolve()),
+                expires_at=100.0,
+                maximum_runs=2,
+                maximum_total_attempts=6,
+                maximum_storage_bytes=4096,
+                signature="",
+            )
+            session_approval = SessionApproval(
+                **{
+                    **unsigned.__dict__,
+                    "signature": hmac.new(
+                        session_authority._key,
+                        session_authority._payload(unsigned),
+                        hashlib.sha256,
+                    ).hexdigest(),
+                }
+            )
+            identity = RuntimeIdentity(
+                session_id="runtime-session",
+                application_identity="sha256:application",
+                policy_digest="sha256:policy",
+                broker_pid=1,
+                broker_start_time="not-live",
+                sandbox_pid=2,
+                sandbox_start_time="not-live",
+                network_namespace="net:[100]",
+                socket_path="/nonexistent/oikos-test.sock",
+                socket_device=3,
+                socket_inode=4,
+                mount_digest="sha256:mounts",
+            )
+            run_id = "session-a-run-001"
+            expected_run_dir = root / "runs" / run_id
+            mismatch_cases = (
+                (
+                    "path",
+                    Path(temporary) / "other-run",
+                    3,
+                    1024,
+                    expected_run_dir,
+                    3,
+                    1024,
+                ),
+                (
+                    "attempts",
+                    expected_run_dir,
+                    3,
+                    1024,
+                    expected_run_dir,
+                    1,
+                    1024,
+                ),
+                (
+                    "storage",
+                    expected_run_dir,
+                    3,
+                    1024,
+                    expected_run_dir,
+                    3,
+                    512,
+                ),
+            )
+            for (
+                mismatch,
+                actual_run_dir,
+                actual_attempts,
+                actual_storage,
+                reserved_run_dir,
+                reserved_attempts,
+                reserved_storage,
+            ) in mismatch_cases:
+                with self.subTest(mismatch=mismatch):
+                    profile = ObservationProfile.initial_public_observation()
+                    profile = replace(
+                        profile,
+                        limits=replace(
+                            profile.limits,
+                            maximum_http_attempts=actual_attempts,
+                            maximum_storage_bytes=actual_storage,
+                        ),
+                    )
+                    runtime_authority = OwnerApprovalAuthority(
+                        identity,
+                        profile,
+                        run_id=run_id,
+                        output_dir=actual_run_dir,
+                    )
+                    with (
+                        patch.object(
+                            RuntimeIdentity, "is_current", return_value=True
+                        ),
+                        patch("oikos.observation.time.monotonic", return_value=1.0),
+                    ):
+                        approval = runtime_authority.approve_from_collection_session(
+                            session_authority,
+                            session_approval,
+                            session_deadline=90.0,
+                            run_number=1,
+                            reserved_run_output_dir=reserved_run_dir,
+                            reserved_maximum_attempts=reserved_attempts,
+                            reserved_maximum_storage_bytes=reserved_storage,
+                        )
+
+                    self.assertIsNone(approval)
+
 
 class CollectionSessionTests(unittest.TestCase):
     def test_ambiguous_run_failure_consumes_reserved_attempts(self):
@@ -201,6 +334,36 @@ class CollectionSessionTests(unittest.TestCase):
             self.assertEqual(manifest["failed_runs"], 1)
             self.assertEqual(manifest["status"], "INCOMPLETE")
 
+    def test_keyboard_interrupt_after_reservation_persists_incomplete_session(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
+            root = Path(temporary) / "collection-interrupted"
+
+            def interrupt_run(**_):
+                raise KeyboardInterrupt
+
+            session = CollectionSession(
+                session_id="collection-interrupted",
+                output_dir=root,
+                source="MOCK",
+                limits=CollectionLimits(
+                    maximum_session_duration_seconds=120,
+                    maximum_observation_runs=2,
+                    maximum_total_http_attempts=6,
+                ),
+                run_one=interrupt_run,
+            )
+
+            manifest = session.run()
+            saved_manifest = json.loads(
+                (root / "session-manifest.json").read_text(encoding="utf-8")
+            )
+
+            self.assertEqual(manifest["status"], "INCOMPLETE")
+            self.assertEqual(manifest["termination_reason"], "OWNER_STOPPED")
+            self.assertEqual(manifest["http_attempts"], 3)
+            self.assertEqual(manifest["reserved_http_attempts"], 0)
+            self.assertEqual(saved_manifest["status"], "INCOMPLETE")
+
     def test_attempt_budget_is_shared_and_final_run_can_reserve_one_attempt(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
             root = Path(temporary) / "collection-budget"
@@ -232,6 +395,101 @@ class CollectionSessionTests(unittest.TestCase):
             self.assertEqual(manifest["http_attempts"], 4)
             self.assertEqual(manifest["started_runs"], 2)
             self.assertEqual(manifest["status"], "COMPLETE")
+
+    def test_manifest_write_failures_never_produce_complete_session(self):
+        for fail_on_write in range(1, 5):
+            with self.subTest(fail_on_write=fail_on_write):
+                with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
+                    root = Path(temporary) / f"manifest-failure-{fail_on_write}"
+                    started = []
+
+                    class FailingManifestSession(CollectionSession):
+                        write_count = 0
+
+                        def _write_manifest(self, manifest):
+                            self.write_count += 1
+                            if self.write_count == fail_on_write:
+                                raise OSError("injected session manifest write failure")
+                            return super()._write_manifest(manifest)
+
+                    def run_one(output_dir, run_id, max_requests, **_):
+                        started.append(run_id)
+                        run_manifest = _write_run_manifest(
+                            output_dir, run_id, max_requests
+                        )
+                        return {
+                            "manifest": run_manifest,
+                            "runtime_identity": run_id,
+                        }
+
+                    session = FailingManifestSession(
+                        session_id=f"manifest-failure-{fail_on_write}",
+                        output_dir=root,
+                        source="MOCK",
+                        limits=CollectionLimits(
+                            maximum_session_duration_seconds=120,
+                            maximum_observation_runs=1,
+                            maximum_total_http_attempts=3,
+                        ),
+                        run_one=run_one,
+                    )
+
+                    with self.assertRaisesRegex(OSError, "injected"):
+                        session.run()
+
+                    manifest = json.loads(
+                        (root / "session-manifest.json").read_text(encoding="utf-8")
+                    )
+                    self.assertNotEqual(manifest["status"], "COMPLETE")
+                    if fail_on_write < 4:
+                        self.assertEqual(
+                            manifest["termination_reason"],
+                            "SESSION_MANIFEST_WRITE_FAILED",
+                        )
+                    if fail_on_write == 2:
+                        self.assertEqual(started, [])
+                        self.assertEqual(manifest["reserved_http_attempts"], 3)
+
+    def test_terminal_manifest_sync_failure_downgrades_visible_status(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
+            root = Path(temporary) / "terminal-manifest-sync-failure"
+
+            class PostReplaceFailureSession(CollectionSession):
+                write_count = 0
+
+                def _write_manifest(self, manifest):
+                    self.write_count += 1
+                    result = super()._write_manifest(manifest)
+                    if self.write_count == 4:
+                        raise OSError("injected directory sync failure")
+                    return result
+
+            def run_one(output_dir, run_id, max_requests, **_):
+                run_manifest = _write_run_manifest(output_dir, run_id, max_requests)
+                return {"manifest": run_manifest, "runtime_identity": run_id}
+
+            session = PostReplaceFailureSession(
+                session_id="terminal-manifest-sync-failure",
+                output_dir=root,
+                source="MOCK",
+                limits=CollectionLimits(
+                    maximum_session_duration_seconds=120,
+                    maximum_observation_runs=1,
+                    maximum_total_http_attempts=3,
+                ),
+                run_one=run_one,
+            )
+
+            with self.assertRaisesRegex(OSError, "directory sync"):
+                session.run()
+
+            manifest = json.loads(
+                (root / "session-manifest.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(manifest["status"], "INCOMPLETE")
+            self.assertEqual(
+                manifest["termination_reason"], "SESSION_MANIFEST_WRITE_FAILED"
+            )
 
     def test_storage_preflight_stops_before_creating_session(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
@@ -291,6 +549,86 @@ class CollectionSessionTests(unittest.TestCase):
                 manifest["termination_reason"], "DEADLINE_RUN_WINDOW_TOO_SHORT"
             )
             self.assertEqual(manifest["missed_intervals"], 1)
+
+    def test_wait_that_leaves_less_than_minimum_run_window_does_not_start(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
+            root = Path(temporary) / "wait-short-window"
+            now = [0.0]
+            started = []
+
+            def one_run(output_dir, run_id, max_requests, **_):
+                started.append(run_id)
+                run_manifest = _write_run_manifest(output_dir, run_id, max_requests)
+                now[0] += 40
+                return {"manifest": run_manifest, "runtime_identity": run_id}
+
+            session = CollectionSession(
+                session_id="wait-short-window",
+                output_dir=root,
+                source="MOCK",
+                limits=CollectionLimits(
+                    maximum_session_duration_seconds=100,
+                    maximum_observation_runs=3,
+                    maximum_total_http_attempts=9,
+                ),
+                run_one=one_run,
+                monotonic=lambda: now[0],
+                wait=lambda seconds: now.__setitem__(0, now[0] + seconds),
+            )
+
+            manifest = session.run()
+
+            self.assertEqual(started, ["wait-short-window-run-001"])
+            self.assertEqual(manifest["status"], "INCOMPLETE")
+            self.assertEqual(
+                manifest["termination_reason"], "DEADLINE_RUN_WINDOW_TOO_SHORT"
+            )
+
+    def test_reservation_persistence_time_cannot_shrink_run_window(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
+            root = Path(temporary) / "reservation-short-window"
+            now = [0.0]
+            started = []
+
+            class SlowReservationSession(CollectionSession):
+                def _write_manifest(self, manifest):
+                    result = super()._write_manifest(manifest)
+                    if (
+                        manifest["started_runs"] == 2
+                        and manifest["reserved_http_attempts"] == 3
+                    ):
+                        now[0] += 1
+                    return result
+
+            def one_run(output_dir, run_id, max_requests, **_):
+                started.append(run_id)
+                run_manifest = _write_run_manifest(output_dir, run_id, max_requests)
+                if len(started) == 1:
+                    now[0] += 59
+                return {"manifest": run_manifest, "runtime_identity": run_id}
+
+            session = SlowReservationSession(
+                session_id="reservation-short-window",
+                output_dir=root,
+                source="MOCK",
+                limits=CollectionLimits(
+                    maximum_session_duration_seconds=120,
+                    maximum_observation_runs=2,
+                    maximum_total_http_attempts=6,
+                ),
+                run_one=one_run,
+                monotonic=lambda: now[0],
+                wait=lambda seconds: now.__setitem__(0, now[0] + seconds),
+            )
+
+            manifest = session.run()
+
+            self.assertEqual(started, ["reservation-short-window-run-001"])
+            self.assertEqual(manifest["reserved_http_attempts"], 3)
+            self.assertEqual(manifest["status"], "INCOMPLETE")
+            self.assertEqual(
+                manifest["termination_reason"], "DEADLINE_RUN_WINDOW_TOO_SHORT"
+            )
 
     def test_two_public_source_runs_are_controlled_and_runtime_bound(self):
         bubblewrap = shutil.which("bwrap")
@@ -390,12 +728,22 @@ class CollectionSessionTests(unittest.TestCase):
                             "session_approval",
                             "session_deadline",
                             "session_run_number",
+                            "session_reserved_run_output_dir",
+                            "session_reserved_attempts",
+                            "session_reserved_storage_bytes",
                         }
                     },
                     _session_authority=kwargs["session_authority"],
                     _session_approval=kwargs["session_approval"],
                     _session_deadline=kwargs["session_deadline"],
                     _session_run_number=kwargs["session_run_number"],
+                    _session_reserved_run_output_dir=kwargs[
+                        "session_reserved_run_output_dir"
+                    ],
+                    _session_reserved_attempts=kwargs["session_reserved_attempts"],
+                    _session_reserved_storage_bytes=kwargs[
+                        "session_reserved_storage_bytes"
+                    ],
                 )
 
             session = CollectionSession(
@@ -576,6 +924,45 @@ class CollectionSessionTests(unittest.TestCase):
             self.assertEqual(
                 result["termination_reason"], "DEADLINE_RUN_WINDOW_TOO_SHORT"
             )
+
+    def test_success_after_missed_interval_keeps_session_incomplete(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
+            root = Path(temporary) / "late-then-success"
+            now = [0.0]
+            started = []
+
+            def run_one(output_dir, run_id, max_requests, **_):
+                started.append(run_id)
+                run_manifest = _write_run_manifest(output_dir, run_id, max_requests)
+                if len(started) == 1:
+                    now[0] += 70
+                return {"manifest": run_manifest, "runtime_identity": run_id}
+
+            session = CollectionSession(
+                session_id="late-then-success",
+                output_dir=root,
+                source="MOCK",
+                limits=CollectionLimits(
+                    maximum_session_duration_seconds=240,
+                    maximum_observation_runs=2,
+                    maximum_total_http_attempts=6,
+                ),
+                run_one=run_one,
+                monotonic=lambda: now[0],
+                wait=lambda seconds: now.__setitem__(0, now[0] + seconds),
+            )
+
+            manifest = session.run()
+            saved_manifest = json.loads(
+                (root / "session-manifest.json").read_text(encoding="utf-8")
+            )
+
+            self.assertEqual(len(started), 2)
+            self.assertEqual(saved_manifest["missed_intervals"], 1)
+            self.assertEqual(saved_manifest["missing_runs"], 1)
+            self.assertEqual(manifest["status"], "INCOMPLETE")
+            self.assertEqual(saved_manifest["status"], "INCOMPLETE")
+            self.assertEqual(manifest["termination_reason"], "SCHEDULED_RUN_MISSED")
 
 
 if __name__ == "__main__":
