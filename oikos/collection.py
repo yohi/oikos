@@ -782,12 +782,28 @@ class CollectionSession:
                     run_started_at + self.limits.collection_interval_seconds
                 )
                 if run_ended_at > scheduled_next:
-                    missed_intervals = (
-                        int(
-                            (run_ended_at - scheduled_next)
-                            // self.limits.collection_interval_seconds
+                    schedulable_until = min(run_ended_at, deadline)
+                    elapsed_intervals = 0
+                    if schedulable_until > scheduled_next:
+                        elapsed_intervals = (
+                            int(
+                                (schedulable_until - scheduled_next)
+                                // self.limits.collection_interval_seconds
+                            )
+                            + 1
                         )
-                        + 1
+                    available_followup_runs = max(
+                        0,
+                        min(
+                            self.limits.maximum_observation_runs
+                            - manifest["started_runs"],
+                            self.limits.maximum_total_http_attempts
+                            - manifest["http_attempts"]
+                            - reserved_total,
+                        ),
+                    )
+                    missed_intervals = min(
+                        elapsed_intervals, available_followup_runs
                     )
                     manifest["missed_intervals"] += missed_intervals
                     manifest["missing_runs"] += missed_intervals
@@ -800,6 +816,10 @@ class CollectionSession:
                 reason = "RUN_BUDGET_EXHAUSTED"
         except KeyboardInterrupt:
             reason, status = "OWNER_STOPPED", "INCOMPLETE"
+        except BaseException:
+            if status == "COMPLETE":
+                reason, status = "SESSION_EXCEPTION", "INCOMPLETE"
+            raise
         finally:
             if status == "COMPLETE" and manifest["missed_intervals"]:
                 status = "INCOMPLETE"

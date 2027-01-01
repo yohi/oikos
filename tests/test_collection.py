@@ -333,6 +333,136 @@ class CollectionSessionTests(unittest.TestCase):
             self.assertEqual(manifest["reserved_http_attempts"], 0)
             self.assertEqual(manifest["failed_runs"], 1)
             self.assertEqual(manifest["status"], "INCOMPLETE")
+            self.assertEqual(manifest["termination_reason"], "RUN_FAILED")
+
+    def test_unexpected_pre_run_io_failure_persists_incomplete_session(self):
+        from unittest.mock import patch
+
+        from oikos import collection
+
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
+            root = Path(temporary) / "pre-run-io"
+            original_disk_usage = collection.shutil.disk_usage
+            calls = [0]
+
+            def fail_run_preflight(path):
+                calls[0] += 1
+                if calls[0] == 2:
+                    raise OSError("injected run preflight I/O failure")
+                return original_disk_usage(path)
+
+            session = CollectionSession(
+                session_id="pre-run-io",
+                output_dir=root,
+                source="MOCK",
+                limits=CollectionLimits(
+                    maximum_session_duration_seconds=120,
+                    maximum_observation_runs=1,
+                    maximum_total_http_attempts=3,
+                ),
+                run_one=lambda **_: self.fail("Run must not start"),
+                minimum_free_storage_bytes=0,
+            )
+
+            with (
+                patch(
+                    "oikos.collection.shutil.disk_usage",
+                    side_effect=fail_run_preflight,
+                ),
+                self.assertRaisesRegex(OSError, "run preflight"),
+            ):
+                session.run()
+
+            manifest = json.loads(
+                (root / "session-manifest.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(manifest["status"], "INCOMPLETE")
+            self.assertEqual(manifest["termination_reason"], "SESSION_EXCEPTION")
+            self.assertEqual(manifest["started_runs"], 0)
+            self.assertEqual(manifest["reserved_http_attempts"], 0)
+
+    def test_unexpected_post_run_io_failure_persists_incomplete_session(self):
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
+            root = Path(temporary) / "post-run-io"
+
+            def run_one(output_dir, run_id, max_requests, **_):
+                run_manifest = _write_run_manifest(output_dir, run_id, max_requests)
+                return {"manifest": run_manifest, "runtime_identity": "mock-runtime"}
+
+            session = CollectionSession(
+                session_id="post-run-io",
+                output_dir=root,
+                source="MOCK",
+                limits=CollectionLimits(
+                    maximum_session_duration_seconds=120,
+                    maximum_observation_runs=1,
+                    maximum_total_http_attempts=3,
+                ),
+                run_one=run_one,
+                minimum_free_storage_bytes=0,
+            )
+            original_read_bytes = Path.read_bytes
+
+            def fail_run_manifest_digest(path):
+                if path.name == "manifest.json" and path.parent.name.endswith(
+                    "-run-001"
+                ):
+                    raise OSError("injected post-run I/O failure")
+                return original_read_bytes(path)
+
+            with (
+                patch.object(Path, "read_bytes", fail_run_manifest_digest),
+                self.assertRaisesRegex(OSError, "post-run"),
+            ):
+                session.run()
+
+            manifest = json.loads(
+                (root / "session-manifest.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(manifest["status"], "INCOMPLETE")
+            self.assertEqual(manifest["termination_reason"], "SESSION_EXCEPTION")
+            self.assertEqual(manifest["started_runs"], 1)
+            self.assertEqual(manifest["completed_runs"], 0)
+            self.assertEqual(manifest["http_attempts"], 3)
+            self.assertEqual(manifest["reserved_http_attempts"], 0)
+
+    def test_unexpected_failure_after_reservation_keeps_attempts_reserved(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
+            root = Path(temporary) / "reserved-run-io"
+            monotonic_calls = [0]
+
+            def fail_after_reservation():
+                monotonic_calls[0] += 1
+                if monotonic_calls[0] == 3:
+                    raise OSError("injected post-reservation I/O failure")
+                return 0.0
+
+            session = CollectionSession(
+                session_id="reserved-run-io",
+                output_dir=root,
+                source="MOCK",
+                limits=CollectionLimits(
+                    maximum_session_duration_seconds=120,
+                    maximum_observation_runs=1,
+                    maximum_total_http_attempts=3,
+                ),
+                run_one=lambda **_: self.fail("Run must not start"),
+                monotonic=fail_after_reservation,
+                minimum_free_storage_bytes=0,
+            )
+
+            with self.assertRaisesRegex(OSError, "post-reservation"):
+                session.run()
+
+            manifest = json.loads(
+                (root / "session-manifest.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(manifest["status"], "INCOMPLETE")
+            self.assertEqual(manifest["termination_reason"], "SESSION_EXCEPTION")
+            self.assertEqual(manifest["reserved_http_attempts"], 3)
+            self.assertEqual(manifest["http_attempts"], 0)
 
     def test_keyboard_interrupt_after_reservation_persists_incomplete_session(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
@@ -963,6 +1093,113 @@ class CollectionSessionTests(unittest.TestCase):
             self.assertEqual(manifest["status"], "INCOMPLETE")
             self.assertEqual(saved_manifest["status"], "INCOMPLETE")
             self.assertEqual(manifest["termination_reason"], "SCHEDULED_RUN_MISSED")
+
+    def test_slow_final_run_does_not_create_an_unplanned_missing_slot(self):
+        for maximum_runs, maximum_attempts in ((1, 3), (3, 3)):
+            with self.subTest(
+                maximum_runs=maximum_runs,
+                maximum_attempts=maximum_attempts,
+            ):
+                with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
+                    root = Path(temporary) / "slow-final-run"
+                    now = [0.0]
+
+                    def slow_run(output_dir, run_id, max_requests, **_):
+                        run_manifest = _write_run_manifest(
+                            output_dir, run_id, max_requests
+                        )
+                        now[0] += 70
+                        return {
+                            "manifest": run_manifest,
+                            "runtime_identity": "mock-runtime",
+                        }
+
+                    session = CollectionSession(
+                        session_id="slow-final-run",
+                        output_dir=root,
+                        source="MOCK",
+                        limits=CollectionLimits(
+                            maximum_session_duration_seconds=3600,
+                            maximum_observation_runs=maximum_runs,
+                            maximum_total_http_attempts=maximum_attempts,
+                        ),
+                        run_one=slow_run,
+                        monotonic=lambda: now[0],
+                        wait=lambda _seconds: None,
+                        minimum_free_storage_bytes=0,
+                    )
+
+                    manifest = session.run()
+
+                    self.assertEqual(manifest["status"], "COMPLETE")
+                    self.assertEqual(manifest["completed_runs"], 1)
+                    self.assertEqual(manifest["missed_intervals"], 0)
+                    self.assertEqual(manifest["missing_runs"], 0)
+
+    def test_overrun_gap_count_is_bounded_by_remaining_attempt_budget(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
+            root = Path(temporary) / "budget-bounded-gap"
+            now = [0.0]
+            request_budgets = []
+
+            def run_one(output_dir, run_id, max_requests, **_):
+                request_budgets.append(max_requests)
+                run_manifest = _write_run_manifest(output_dir, run_id, max_requests)
+                if len(request_budgets) == 1:
+                    now[0] += 130
+                return {"manifest": run_manifest, "runtime_identity": "mock-runtime"}
+
+            session = CollectionSession(
+                session_id="budget-bounded-gap",
+                output_dir=root,
+                source="MOCK",
+                limits=CollectionLimits(
+                    maximum_session_duration_seconds=3600,
+                    maximum_observation_runs=3,
+                    maximum_total_http_attempts=4,
+                ),
+                run_one=run_one,
+                monotonic=lambda: now[0],
+                wait=lambda seconds: now.__setitem__(0, now[0] + seconds),
+                minimum_free_storage_bytes=0,
+            )
+
+            manifest = session.run()
+
+            self.assertEqual(request_budgets, [3, 1])
+            self.assertEqual(manifest["missed_intervals"], 1)
+            self.assertEqual(manifest["missing_runs"], 1)
+            self.assertEqual(manifest["status"], "INCOMPLETE")
+
+    def test_overrun_gap_count_excludes_slots_after_session_deadline(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
+            root = Path(temporary) / "deadline-bounded-gap"
+            now = [0.0]
+
+            def run_one(output_dir, run_id, max_requests, **_):
+                run_manifest = _write_run_manifest(output_dir, run_id, max_requests)
+                now[0] += 130
+                return {"manifest": run_manifest, "runtime_identity": "mock-runtime"}
+
+            session = CollectionSession(
+                session_id="deadline-bounded-gap",
+                output_dir=root,
+                source="MOCK",
+                limits=CollectionLimits(
+                    maximum_session_duration_seconds=100,
+                    maximum_observation_runs=3,
+                    maximum_total_http_attempts=9,
+                ),
+                run_one=run_one,
+                monotonic=lambda: now[0],
+                wait=lambda _seconds: None,
+                minimum_free_storage_bytes=0,
+            )
+
+            manifest = session.run()
+
+            self.assertEqual(manifest["missed_intervals"], 1)
+            self.assertEqual(manifest["status"], "INCOMPLETE")
 
 
 if __name__ == "__main__":
