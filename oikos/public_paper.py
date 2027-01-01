@@ -15,7 +15,7 @@ from pathlib import Path
 
 from .activation import StorageGuard
 from .data import canonical_json, save_frozen_dataset
-from .domain import Result, RunConfig, RuntimeState, Snapshot
+from .domain import Group, Result, RunConfig, RuntimeState, Snapshot
 from .engine import Engine
 from .ledger import Ledger
 from .observation import _observation_jsonable
@@ -208,8 +208,10 @@ def load_run(run_dir: Path, run_id: str, policy_digest: str) -> Result[RecordedR
         if metadata["sha256"] != _sha256(data) or metadata["bytes"] != len(data):
             raise ValueError("observation file digest mismatch")
         rows = tuple(json.loads(line) for line in data.decode("utf-8").splitlines())
-        if (len(rows) != manifest["saved_count"]
-                or tuple(row["operation"] for row in rows) != _OPERATIONS[:len(rows)]
+        counts = ("attempts", "broker_requests", "transport_attempts", "saved_count")
+        if (any(manifest[name] != len(_OPERATIONS) for name in counts)
+                or manifest["failed_count"] != 0
+                or tuple(row["operation"] for row in rows) != _OPERATIONS
                 or any(row["run_id"] != run_id for row in rows)):
             raise ValueError("observation rows differ from the run manifest")
         return Result(RecordedRun(run_id, rows))
@@ -383,10 +385,41 @@ def export_recorded(
         return Result(None, "INVALID_INPUT", str(exc))
 
 
+def _stopped(state: RuntimeState) -> Result[None]:
+    if state is RuntimeState.PAPER_ACTIVE:
+        return Result(None)
+    if state is RuntimeState.PAPER_PAUSED:
+        return Result(None, "PAPER_PAUSED", "run is durably paused")
+    return Result(None, "HALTED", "run is durably halted")
+
+
+def _stored_state(database: Path, run_id: str) -> RuntimeState | None:
+    """Read the durable run state without creating or changing any file."""
+    # Without a WAL file everything is in the main file, and immutable mode
+    # also keeps SQLite from creating sidecar files.
+    wal = database.with_name(database.name + "-wal")
+    option = "mode=ro" if wal.exists() else "mode=ro&immutable=1"
+    connection = sqlite3.connect(f"{database.resolve().as_uri()}?{option}", uri=True)
+    try:
+        if connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='run'"
+        ).fetchone() is None:
+            return None
+        row = connection.execute(
+            "SELECT runtime_state FROM run WHERE run_id=?", (run_id,)
+        ).fetchone()
+        return None if row is None else RuntimeState(row[0])
+    finally:
+        connection.close()
+
+
 def check_paper_start(
     config: RunConfig, database: Path, *, now: datetime
 ) -> Result[None]:
-    """Refuse a live public paper start before asking for network approval."""
+    """Refuse an obviously impossible start before asking for approval.
+
+    Writes nothing. ``open_paper_ledger`` is the authoritative check.
+    """
     rules = check_public_rules(config.rules, now=now)
     if not rules.ok:
         return rules
@@ -396,25 +429,45 @@ def check_paper_start(
             StorageGuard().check_ledger(database)
         if not database.exists():
             return Result(None)
-        ledger = Ledger(database)
+        state = _stored_state(database, config.run_id)
     except (OSError, ValueError, sqlite3.Error) as exc:
         return Result(None, "UNAVAILABLE", str(exc))
+    return Result(None) if state is None else _stopped(state)
+
+
+def open_paper_ledger(
+    config: RunConfig, database: Path, *, now: datetime
+) -> Result[Ledger]:
+    """After approval and before any request, recheck and take the writer.
+
+    The caller owns the returned ledger. A failed reconciliation records the
+    usual durable halt.
+    """
+    rules = check_public_rules(config.rules, now=now)
+    if not rules.ok:
+        return Result(None, rules.code, rules.reason)
+    ledger = None
+    usable = False
     try:
-        try:
-            state = ledger.state(config.run_id)
-        except KeyError:
-            return Result(None)
-        if state is RuntimeState.PAPER_PAUSED:
-            return Result(None, "PAPER_PAUSED", "run is durably paused")
-        if state is not RuntimeState.PAPER_ACTIVE:
-            return Result(None, "HALTED", "run is durably halted")
-        for check in (ledger.claim_writer, ledger.reconcile, ledger.verify_event_completion):
-            result = check(config.run_id)
-            if not result.ok:
-                return result
-        return Result(None)
+        database = Path(database)
+        if database.parent.is_dir():
+            StorageGuard().check_ledger(database)
+        ledger = Ledger(database)
+        result = ledger.initialize(config, tuple(Group))
+        if result.ok:
+            result = _stopped(ledger.state(config.run_id))
+        for check in (ledger.reconcile, ledger.verify_event_completion):
+            if result.ok:
+                result = check(config.run_id)
+        if not result.ok:
+            return Result(None, result.code, result.reason)
+        usable = True
+        return Result(ledger)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        return Result(None, "UNAVAILABLE", str(exc))
     finally:
-        ledger.close()
+        if ledger is not None and not usable:
+            ledger.close()
 
 
 class _GatedAdapter:

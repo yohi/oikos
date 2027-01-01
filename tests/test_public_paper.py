@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import io
 import json
+import sqlite3
 import sys
 import tempfile
 import time
@@ -16,8 +17,9 @@ from decimal import Decimal
 from pathlib import Path
 from unittest.mock import patch
 
+from oikos.collection import CollectionOwnerApprovalAuthority, CollectionSession
 from oikos.data import load_config, load_frozen_dataset
-from oikos.domain import Group, Mode, RuntimeState
+from oikos.domain import Group, Mode, Result, RuntimeState
 from oikos.engine import Engine
 from oikos.ledger import Ledger
 from oikos.observation import (
@@ -30,6 +32,7 @@ from oikos.public_paper import (
     MarketGate,
     PublicPaperConsumer,
     check_paper_start,
+    open_paper_ledger,
     export_recorded,
     load_session,
 )
@@ -413,12 +416,191 @@ class PaperStartTests(_TempCase):
         ledger = Ledger(database)
         self.assertTrue(ledger.claim_writer("start").ok)
         self.assertTrue(ledger.set_state("start", RuntimeState.PAPER_ACTIVE, "test").ok)
+        # Writer ownership needs a lock file, so it is checked after approval.
         self.assertEqual(
-            check_paper_start(config, database, now=self.now).code, "CONFLICT"
+            open_paper_ledger(config, database, now=self.now).code, "CONFLICT"
         )
         ledger.set_state("start", RuntimeState.HALTED_DATA, "test")
         ledger.close()
         self.assertEqual(check_paper_start(config, database, now=self.now).code, "HALTED")
+
+
+class ApprovalBoundaryTests(_TempCase):
+    """Nothing is written before approval; conditions are rechecked after it."""
+
+    def _ledger(self, name: str, statement: str | None = None) -> Path:
+        database = self.root / f"{name}.sqlite3"
+        ledger = Ledger(database)
+        self.assertTrue(ledger.initialize(_config(name), tuple(Group)).ok)
+        ledger.close()
+        if statement is not None:
+            self._execute(database, statement)
+        return database
+
+    def _execute(self, database: Path, statement: str) -> list:
+        connection = sqlite3.connect(database)
+        try:
+            with connection:
+                return connection.execute(statement).fetchall()
+        finally:
+            connection.close()
+
+    def _paper(self, database: Path, run_id: str, approve, *, rules=None,
+               max_requests: str = "6"):
+        """Run the CLI with a stubbed approval; collection never really starts."""
+        from oikos.__main__ import main
+
+        started = []
+
+        def start(session):
+            started.append(session)
+            raise RuntimeError("stub: collection would start here")
+
+        stderr = io.StringIO()
+        with patch.object(CollectionOwnerApprovalAuthority, "confirm_from_terminal",
+                          lambda authority: approve()), \
+                patch.object(CollectionSession, "__init__", lambda self, **kwargs: None), \
+                patch.object(CollectionSession, "run", start), \
+                patch("oikos.public_paper.check_public_rules",
+                      side_effect=rules or (lambda *args, **kwargs: Result(None))), \
+                contextlib.redirect_stderr(stderr):
+            main([
+                "paper", "--public", "--policy", str(POLICY), "--db", str(database),
+                "--run-id", run_id, "--session-id", "s", "--output-dir",
+                str(self.root / "obs"), "--max-duration-seconds", "180",
+                "--max-runs", "2", "--max-requests", max_requests,
+            ])
+        return json.loads(stderr.getvalue())["error"], bool(started)
+
+    def test_refused_approval_leaves_existing_databases_unchanged(self):
+        foreign = self.root / "foreign.sqlite3"
+        self._execute(foreign, "CREATE TABLE keep (x)")
+        corrupt = self._ledger(
+            "corrupt", "UPDATE portfolio SET cash='1' WHERE group_id='CASH'"
+        )
+        for database in (foreign, corrupt):
+            with self.subTest(database.name):
+                before = _tree(self.root)
+                code, started = self._paper(database, "corrupt", lambda: None)
+                self.assertEqual((code, started), ("OWNER_APPROVAL_REQUIRED", False))
+                self.assertEqual(_tree(self.root), before)
+
+    def test_conditions_that_change_during_approval_stop_before_collection(self):
+        paused = self._ledger("paused")
+        corrupt = self._ledger("broken")
+
+        def pause():
+            self._execute(paused, "UPDATE run SET runtime_state='PAPER_PAUSED'")
+            return object()
+
+        def corrupt_now():
+            self._execute(corrupt, "UPDATE portfolio SET cash='1' WHERE group_id='CASH'")
+            return object()
+
+        self.assertEqual(self._paper(paused, "paused", pause), ("PAPER_PAUSED", False))
+        self.assertEqual(self._paper(corrupt, "broken", corrupt_now), ("HALTED", False))
+        # The permanent halt is still recorded.
+        self.assertEqual(
+            self._execute(corrupt, "SELECT runtime_state FROM run"),
+            [("HALTED_RECONCILIATION",)],
+        )
+
+    def test_rules_that_expire_during_approval_create_nothing(self):
+        database = self.root / "expired.sqlite3"
+        checks = [Result(None), Result(None, "RULES_EXPIRED", "expired while waiting")]
+        outcome = self._paper(
+            database, "expired", object, rules=lambda *a, **k: checks.pop(0)
+        )
+        self.assertEqual(outcome, ("RULES_EXPIRED", False))
+        self.assertFalse(database.exists())
+
+    def test_unchanged_conditions_start_the_session(self):
+        database = self._ledger("normal")
+        self.assertEqual(
+            self._paper(database, "normal", object), ("COLLECTION_FAILED", True)
+        )
+
+    def test_request_budget_must_fill_whole_runs(self):
+        def approve():
+            self.fail("approval must not be requested")
+
+        database = self.root / "budget.sqlite3"
+        self.assertEqual(
+            self._paper(database, "budget", approve, max_requests="5"),
+            ("INVALID_INPUT", False),
+        )
+        self.assertFalse(database.exists())
+
+
+class ProvenanceWithoutSidecarTests(_TempCase):
+    def _report(self, runs: list[dict]) -> dict:
+        session = _write_session(self.root, runs)
+        dataset = self.root / "d.json"
+        result = export_recorded(session, _config("x"), dataset, self.root / "l.json")
+        self.assertTrue(result.ok, result.reason)
+        loaded = load_frozen_dataset(dataset).value
+        config = _config("replay", Mode.REPLAY, loaded.dataset_id)
+        ledger = Ledger(self.root / "replay.sqlite3")
+        self.addCleanup(ledger.close)
+        self.assertTrue(ledger.initialize(config, tuple(Group)).ok)
+        self.assertTrue(Engine(config, ledger).run(
+            loaded.events, frozen_rules=loaded.rules,
+            provenance=dict(loaded.provenance),
+            clock_contract=dict(loaded.clock_contract),
+        ).ok)
+        return build(ledger, "replay", {})
+
+    def test_observations_before_confirmation_stay_conditional(self):
+        report = self._report([{}, {}, {}])
+        self.assertEqual(report["rules_applicability"], "CONDITIONAL_SIMULATION")
+
+    def test_observations_after_confirmation_are_not_conditional(self):
+        report = self._report([{"offset": 7200}, {"offset": 7260}, {"offset": 7320}])
+        self.assertEqual(report["rules_applicability"], "CONFIRMED_BEFORE_OBSERVATION")
+
+    def test_another_rule_record_is_undetermined(self):
+        with patch("oikos.public_rules.source_id", return_value="bitbank-other"):
+            report = self._report([{}, {}, {}])
+        self.assertEqual(report["rules_applicability"], "UNDETERMINED")
+
+
+class CompleteRunTests(_TempCase):
+    def _rewrite(self, session: Path, number: int, rows: int, **counts) -> None:
+        """Re-sign one run so that only its counts are wrong, not its digests."""
+        run_id = f"{session.name}-run-{number:03d}"
+        run_dir = session / "runs" / run_id
+        data = b"".join(
+            (run_dir / "observations.jsonl").read_bytes().splitlines(True)[:rows]
+        )
+        (run_dir / "observations.jsonl").write_bytes(data)
+        manifest = json.loads((run_dir / "manifest.json").read_bytes())
+        manifest.update(saved_count=rows, **counts)
+        manifest["files"]["observations.jsonl"] = {
+            "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)
+        }
+        (run_dir / "manifest.json").write_bytes(_sign(manifest))
+        session_manifest = json.loads((session / "session-manifest.json").read_bytes())
+        session_manifest["runs"][number - 1]["manifest_sha256"] = hashlib.sha256(
+            (run_dir / "manifest.json").read_bytes()
+        ).hexdigest()
+        (session / "session-manifest.json").write_bytes(_sign(session_manifest))
+
+    def test_short_or_inconsistent_complete_runs_are_rejected_alone(self):
+        for name, rows, counts in (
+            ("empty", 0, {}),
+            ("short", 2, {"attempts": 2, "broker_requests": 2, "transport_attempts": 2}),
+            ("attempts", 3, {"attempts": 9}),
+            ("broker", 3, {"broker_requests": 0}),
+            ("transport", 3, {"transport_attempts": 2}),
+            ("failed", 3, {"failed_count": 1}),
+        ):
+            with self.subTest(name):
+                session = _write_session(self.root, [{}, {}], name=name)
+                self._rewrite(session, 2, rows, **counts)
+                loaded = load_session(session).value
+                self.assertEqual([run.run_id for run in loaded.runs], [f"{name}-run-001"])
+                self.assertEqual(loaded.rejected[0]["run_id"], f"{name}-run-002")
+                self.assertEqual(loaded.manifest["status"], "INCOMPLETE")
 
 
 class PublicPaperE2ETests(_TempCase):

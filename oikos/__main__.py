@@ -258,6 +258,9 @@ def _run_public_paper(args: argparse.Namespace) -> int:
         )
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", args.run_id):
         return _error("INVALID_INPUT", "paper run id is invalid")
+    if args.max_requests % 3:
+        # A shorter final run has no complete observation set to trade on.
+        return _error("INVALID_INPUT", "--max-requests must be a multiple of 3")
     config = load_config(args.policy, Mode.PAPER, args.run_id, "live-public-paper-v1")
     if not config.ok or config.value is None:
         return _error("INVALID_INPUT", config.reason or "invalid policy")
@@ -398,17 +401,15 @@ def _run_collection(args: argparse.Namespace, paper=None) -> int:
     ledger = None
     consumer = None
     if paper is not None:
-        # Created only after owner approval, so a refusal leaves no state behind.
-        from .public_paper import PublicPaperConsumer
+        # Written only after owner approval; conditions may have changed since.
+        from datetime import datetime, timezone
 
-        try:
-            ledger = Ledger(args.db)
-        except (OSError, ValueError, sqlite3.Error) as exc:
-            return _error("UNAVAILABLE", str(exc))
-        initialized = ledger.initialize(paper, tuple(Group))
-        if not initialized.ok:
-            ledger.close()
-            return _error(initialized.code, initialized.reason or "cannot initialize run")
+        from .public_paper import PublicPaperConsumer, open_paper_ledger
+
+        opened = open_paper_ledger(paper, args.db, now=datetime.now(timezone.utc))
+        if not opened.ok or opened.value is None:
+            return _error(opened.code, opened.reason or "paper start refused")
+        ledger = opened.value
         consumer = PublicPaperConsumer(
             Engine(paper, ledger), max_polls=limits.maximum_observation_runs
         )

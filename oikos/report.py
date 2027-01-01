@@ -9,7 +9,6 @@ from .broker import modeled_price
 from .data import canonical_json
 from .domain import Fill, Group, Portfolio, Side
 from .ledger import Ledger
-from .public_rules import rule_field_status, source_id
 
 
 def _ceil(value: Decimal) -> Decimal:
@@ -347,15 +346,28 @@ def _build_snapshot(
         else "LIVE_PUBLIC_PAPER" if mode == "PAPER" else "RECORDED_PUBLIC_DATA"
     )
     observed = ledger.snapshots(run_id, Group.CASH)
-    rule_status = {} if not public else {
+    rule_status: dict[str, Any] = {}
+    applicability: dict[str, str] = {}
+    if public:
+        # Imported here because the synthetic sandbox probe ships report.py
+        # without the public rule record.
+        from .public_rules import confirmed_at, rule_field_status, source_id
+
+        current_rules = config["rules"]["source_id"] == source_id()
         # None: the run used a rule record other than the current one.
-        "field_status": (
-            rule_field_status() if config["rules"]["source_id"] == source_id() else None
+        rule_status["field_status"] = rule_field_status() if current_rules else None
+        # Derived from stored observation times so that omitting the lineage
+        # file cannot present conditional results as unconditional.
+        applicability["rules_applicability"] = (
+            "UNDETERMINED" if not current_rules or not observed
+            else "CONDITIONAL_SIMULATION"
+            if min(item.available_at for item in observed) < confirmed_at()
+            else "CONFIRMED_BEFORE_OBSERVATION"
         )
-    }
     return {
         "schema_version": 1,
         "evaluation_mode": evaluation_mode,
+        **applicability,
         "evaluation_window": None if not observed else {
             "first_available_at": observed[0].available_at.isoformat(),
             "last_available_at": observed[-1].available_at.isoformat(),
