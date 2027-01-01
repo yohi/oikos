@@ -159,7 +159,10 @@ def _run_observation(args: argparse.Namespace) -> int:
         if isinstance(exc, RuntimeError) and str(exc).startswith(
             "PUBLIC_OBSERVATION_BLOCKED:"
         ):
-            return _error("PUBLIC_OBSERVATION_BLOCKED", str(exc).split(": ", 1)[1])
+            return _error(
+                "PUBLIC_OBSERVATION_BLOCKED",
+                str(exc).removeprefix("PUBLIC_OBSERVATION_BLOCKED:").lstrip(),
+            )
         return _error("OBSERVATION_FAILED", f"{type(exc).__name__}: {exc}")
     sys.stdout.write(json.dumps(result, sort_keys=True, separators=(",", ":")) + "\n")
     return 0 if result["manifest"]["status"] == "COMPLETE" else 3

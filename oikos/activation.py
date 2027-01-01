@@ -918,7 +918,18 @@ class BrokerServer:
             if idle_timeout_seconds is None
             else time.monotonic() + idle_timeout_seconds
         )
-        while self._listener is not None and self.received_requests < count:
+        received_at_start = self.received_requests
+        while (
+            self._listener is not None
+            and self.received_requests - received_at_start < count
+        ):
+            accept_timeout = self.timeout_seconds
+            if idle_deadline is not None:
+                remaining = idle_deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("broker idle deadline exceeded")
+                accept_timeout = min(accept_timeout, remaining)
+            self._listener.settimeout(accept_timeout)
             received_before = self.received_requests
             try:
                 self.serve_one()
@@ -932,9 +943,11 @@ class BrokerServer:
                     return
                 raise
             else:
-                if (idle_deadline is not None
-                        and self.received_requests > received_before):
-                    idle_deadline = time.monotonic() + idle_timeout_seconds
+                if idle_deadline is not None:
+                    if self.received_requests > received_before:
+                        idle_deadline = time.monotonic() + idle_timeout_seconds
+                    elif time.monotonic() >= idle_deadline:
+                        raise TimeoutError("broker idle deadline exceeded")
 
     @staticmethod
     def _reply(connection, request_id, ok, code, body, reason, receipt=None) -> None:

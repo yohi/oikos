@@ -13,6 +13,37 @@ from oikos.observation import RuntimeIdentity
 
 
 class ObservationCliTests(unittest.TestCase):
+    def test_observe_preserves_blocked_error_without_space_after_prefix(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as directory:
+            root = Path(directory)
+            stderr = io.StringIO()
+            original = Path.cwd()
+            os.chdir(root)
+            try:
+                with (
+                    patch("sys.stderr", stderr),
+                    patch(
+                        "oikos.observation.run_mock_observation",
+                        side_effect=RuntimeError(
+                            "PUBLIC_OBSERVATION_BLOCKED:approval unavailable"
+                        ),
+                    ),
+                ):
+                    exit_code = main([
+                        "observe",
+                        "--mock",
+                        "--run-id", "run-1",
+                        "--output-dir", "observations/run-1",
+                    ])
+            finally:
+                os.chdir(original)
+
+            self.assertEqual(exit_code, 3)
+            self.assertIn(
+                '"message": "approval unavailable"',
+                stderr.getvalue(),
+            )
+
     def test_scope_cli_paths_rejects_output_parent_traversal(self):
         for output_dir in (Path(".."), Path("sub/../..")):
             with self.subTest(output_dir=output_dir):

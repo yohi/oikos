@@ -993,7 +993,7 @@ class ActivationProtocolTests(unittest.TestCase):
             allowed_uid=os.getuid(),
             max_requests=1,
         )
-        broker._listener = object()
+        broker._listener = Mock()
         calls = []
 
         def serve_one():
@@ -1018,7 +1018,7 @@ class ActivationProtocolTests(unittest.TestCase):
             allowed_uid=os.getuid(),
             max_requests=1,
         )
-        broker._listener = object()
+        broker._listener = Mock()
         calls = []
 
         def serve_one():
@@ -1026,11 +1026,64 @@ class ActivationProtocolTests(unittest.TestCase):
             raise socket.timeout()
 
         broker.serve_one = serve_one
-        with patch("oikos.activation.time.monotonic", side_effect=[10.0, 12.0]):
+        with patch(
+            "oikos.activation.time.monotonic",
+            side_effect=[10.0, 10.0, 12.0],
+        ):
             with self.assertRaisesRegex(TimeoutError, "idle deadline"):
                 broker.serve_requests(1, idle_timeout_seconds=2.0)
 
         self.assertEqual(calls, ["accept"])
+        broker._listener.settimeout.assert_called_once_with(2.0)
+
+    def test_broker_idle_deadline_applies_after_non_request_activity(self):
+        import socket
+
+        broker = BrokerServer(
+            Path("unused.sock"),
+            PublicPolicy(),
+            object(),
+            allowed_uid=os.getuid(),
+            max_requests=1,
+        )
+        broker._listener = Mock()
+        calls = []
+
+        def serve_one():
+            calls.append("accept")
+            if len(calls) == 2:
+                raise socket.timeout()
+
+        broker.serve_one = serve_one
+        with patch(
+            "oikos.activation.time.monotonic",
+            side_effect=[10.0, 10.0, 12.0],
+        ):
+            with self.assertRaisesRegex(TimeoutError, "idle deadline"):
+                broker.serve_requests(1, idle_timeout_seconds=2.0)
+
+        self.assertEqual(calls, ["accept"])
+
+    def test_broker_serve_requests_counts_per_call(self):
+        broker = BrokerServer(
+            Path("unused.sock"),
+            PublicPolicy(),
+            object(),
+            allowed_uid=os.getuid(),
+            max_requests=2,
+        )
+        broker._listener = Mock()
+        calls = []
+
+        def serve_one():
+            calls.append("accept")
+            broker.received_requests += 1
+
+        broker.serve_one = serve_one
+        broker.serve_requests(1)
+        broker.serve_requests(1)
+
+        self.assertEqual(calls, ["accept", "accept"])
 
     def test_public_broker_uses_a_finite_idle_deadline(self):
         with patch("oikos.public_broker.BrokerServer") as broker_type:
@@ -1053,7 +1106,7 @@ class ActivationProtocolTests(unittest.TestCase):
             allowed_uid=os.getuid(),
             max_requests=1,
         )
-        broker._listener = object()
+        broker._listener = Mock()
         calls = []
 
         def serve_one():
@@ -1075,7 +1128,7 @@ class ActivationProtocolTests(unittest.TestCase):
             allowed_uid=os.getuid(),
             max_requests=1,
         )
-        broker._listener = object()
+        broker._listener = Mock()
 
         def serve_one():
             broker._listener = None
