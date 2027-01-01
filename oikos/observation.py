@@ -1440,8 +1440,7 @@ def _wait_for_runtime_identity(server, worker, *, deadline: float) -> RuntimeIde
            and worker.poll() is None
            and time.monotonic() < deadline):
         time.sleep(0.01)
-    if (server.runtime_identity is None or worker.poll() is not None
-            or time.monotonic() >= deadline):
+    if server.runtime_identity is None or time.monotonic() >= deadline:
         stdout, stderr = _stop_worker_and_collect(worker)
         raise RuntimeError(
             "RUNTIME_BOUNDARY_UNAVAILABLE: "

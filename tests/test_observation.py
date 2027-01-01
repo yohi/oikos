@@ -1235,6 +1235,28 @@ class ObservationBudgetTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "RUNTIME_BOUNDARY_UNAVAILABLE"):
                 _wait_for_runtime_identity(Server(), Worker(), deadline=5.0)
 
+    def test_startup_identity_is_accepted_when_worker_exits_before_deadline(self):
+        from oikos.observation import _wait_for_runtime_identity
+
+        identity = object()
+
+        class Server:
+            runtime_identity = identity
+
+        class Worker:
+            returncode = 0
+
+            def poll(self):
+                return 0
+
+            def communicate(self, *, timeout):
+                return "", ""
+
+        with patch("oikos.observation.time.monotonic", return_value=4.0):
+            result = _wait_for_runtime_identity(Server(), Worker(), deadline=5.0)
+
+        self.assertIs(result, identity)
+
     def test_startup_launch_finishing_after_deadline_is_cleaned_up(self):
         from oikos.observation import _start_mock_runtime
 
