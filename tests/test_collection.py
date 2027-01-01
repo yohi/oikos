@@ -334,6 +334,7 @@ class CollectionSessionTests(unittest.TestCase):
             self.assertEqual(manifest["failed_runs"], 1)
             self.assertEqual(manifest["status"], "INCOMPLETE")
             self.assertEqual(manifest["termination_reason"], "RUN_FAILED")
+            self.assertEqual(manifest["missing_runs"], 1)
 
     def test_unexpected_pre_run_io_failure_persists_incomplete_session(self):
         from unittest.mock import patch
@@ -678,6 +679,40 @@ class CollectionSessionTests(unittest.TestCase):
             self.assertEqual(
                 manifest["termination_reason"], "DEADLINE_RUN_WINDOW_TOO_SHORT"
             )
+            self.assertEqual(manifest["missed_intervals"], 0)
+            self.assertEqual(manifest["missing_runs"], 0)
+
+    def test_overrun_is_missing_when_exactly_60_seconds_remain(self):
+        with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
+            root = Path(temporary) / "exact-60-second-window"
+            now = [0.0]
+
+            def one_slow_run(output_dir, run_id, max_requests, **_):
+                run_manifest = _write_run_manifest(output_dir, run_id, max_requests)
+                now[0] += 70
+                return {"manifest": run_manifest, "runtime_identity": "runtime-one"}
+
+            session = CollectionSession(
+                session_id="exact-60-second-window",
+                output_dir=root,
+                source="MOCK",
+                limits=CollectionLimits(
+                    maximum_session_duration_seconds=120,
+                    maximum_observation_runs=2,
+                    maximum_total_http_attempts=6,
+                ),
+                run_one=one_slow_run,
+                monotonic=lambda: now[0],
+                wait=lambda _seconds: None,
+            )
+
+            manifest = session.run()
+
+            self.assertEqual(manifest["status"], "INCOMPLETE")
+            self.assertEqual(
+                manifest["termination_reason"], "DEADLINE_RUN_WINDOW_TOO_SHORT"
+            )
+            self.assertEqual(manifest["missing_runs"], 1)
             self.assertEqual(manifest["missed_intervals"], 1)
 
     def test_wait_that_leaves_less_than_minimum_run_window_does_not_start(self):
@@ -713,6 +748,7 @@ class CollectionSessionTests(unittest.TestCase):
             self.assertEqual(
                 manifest["termination_reason"], "DEADLINE_RUN_WINDOW_TOO_SHORT"
             )
+            self.assertEqual(manifest["missing_runs"], 0)
 
     def test_reservation_persistence_time_cannot_shrink_run_window(self):
         with tempfile.TemporaryDirectory(dir=Path.cwd()) as temporary:
@@ -1186,7 +1222,7 @@ class CollectionSessionTests(unittest.TestCase):
                 output_dir=root,
                 source="MOCK",
                 limits=CollectionLimits(
-                    maximum_session_duration_seconds=100,
+                    maximum_session_duration_seconds=150,
                     maximum_observation_runs=3,
                     maximum_total_http_attempts=9,
                 ),
@@ -1199,6 +1235,7 @@ class CollectionSessionTests(unittest.TestCase):
             manifest = session.run()
 
             self.assertEqual(manifest["missed_intervals"], 1)
+            self.assertEqual(manifest["missing_runs"], 1)
             self.assertEqual(manifest["status"], "INCOMPLETE")
 
 

@@ -782,9 +782,12 @@ class CollectionSession:
                     run_started_at + self.limits.collection_interval_seconds
                 )
                 if run_ended_at > scheduled_next:
-                    schedulable_until = min(run_ended_at, deadline)
+                    latest_eligible_start = deadline - 60
+                    schedulable_until = min(
+                        run_ended_at, latest_eligible_start
+                    )
                     elapsed_intervals = 0
-                    if schedulable_until > scheduled_next:
+                    if schedulable_until >= scheduled_next:
                         elapsed_intervals = (
                             int(
                                 (schedulable_until - scheduled_next)
@@ -824,16 +827,6 @@ class CollectionSession:
             if status == "COMPLETE" and manifest["missed_intervals"]:
                 status = "INCOMPLETE"
                 reason = "SCHEDULED_RUN_MISSED"
-            if status != "COMPLETE":
-                manifest["missing_runs"] = min(
-                    self.limits.maximum_observation_runs,
-                    max(
-                        manifest["missing_runs"],
-                        self.limits.maximum_observation_runs
-                        - manifest["started_runs"]
-                        + manifest["failed_runs"],
-                    ),
-                )
             manifest["ended_at"] = self.utc_now().astimezone(timezone.utc).isoformat()
             manifest["status"] = status
             manifest["termination_reason"] = reason
