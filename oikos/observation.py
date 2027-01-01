@@ -257,8 +257,6 @@ class OwnerApprovalAuthority:
                 or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", run_id)):
             raise ValueError("owner approval run id is invalid")
         normalized_output = Path(output_dir).resolve()
-        if not normalized_output.is_absolute():
-            raise ValueError("owner approval output directory must be absolute")
         self.identity = identity
         self.profile = profile
         self.run_id = run_id
